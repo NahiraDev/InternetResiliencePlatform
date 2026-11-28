@@ -11,10 +11,12 @@ BIN_DIR="${BIN_DIR:-/usr/local/bin}"
 for d in apps/daemon apps/cli; do [ -f "$ROOT/$d/dist/index.js" ] || { echo "missing $d/dist; run pnpm build first" >&2; exit 1; }; done
 command -v node >/dev/null || { echo "node is required" >&2; exit 1; }
 
-echo "==> Deploying production trees to $PREFIX"
-rm -rf "$PREFIX.new"; mkdir -p "$PREFIX.new"
-( cd "$ROOT" && CI=true pnpm --filter @irp/daemon deploy --prod --legacy "$PREFIX.new/daemon" \
-  && CI=true pnpm --filter @irp/cli deploy --prod --legacy "$PREFIX.new/cli" )
+command -v pnpm >/dev/null || { echo "pnpm is required" >&2; exit 1; }
+
+rm -rf "$PREFIX.new"
+# Copies everything into the prefix: the installed tree must not depend on this checkout.
+# umask 022 keeps it readable by the unprivileged irp service account.
+( umask 022 && node "$ROOT/scripts/assemble-linux-daemon-package.mjs" "$PREFIX.new" )
 rm -rf "$PREFIX.old"; [ -d "$PREFIX" ] && mv "$PREFIX" "$PREFIX.old"
 mv "$PREFIX.new" "$PREFIX"; rm -rf "$PREFIX.old"
 
