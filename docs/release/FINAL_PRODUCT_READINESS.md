@@ -4,7 +4,7 @@ Date: 2026-11-28. The assessment changed no application code. The P0-3 section w
 
 **Verdict: not ready for production release.** 5 P0 and 11 P1 items are open for the first-release scope below.
 
-**Update (P0-3):** a fix is verified on PR #566 and is not merged, so P0-3 is still open on `main`. See [P0-3 fix evidence](#p0-3-fix-evidence-pr-566).
+**Update (P0-3):** a fix is merged via PR #566 (and earlier #565); P0-3 packaging is now self-contained on main. See [P0-3 fix evidence](#p0-3-fix-evidence-pr-566).
 
 **Update (2026-11-30, Linux gateway execution):** a change on branch `fix/linux-canonical-runtime-composition`, pushed and not merged, connects Linux gateway and tunnel execution to the canonical runtime and verifies it in network namespaces with userspace WireGuard. The assessment below still describes `main`. See [Linux execution](../architecture/gateway-and-tunnel-architecture.md#linux-execution-through-the-canonical-runtime) for evidence and remaining blockers. It does not close any item.
 
@@ -92,7 +92,7 @@ The previous main CI runs I listed (`2a980afc`, `4a8f9ea8`, `3f30d791`, `97abdb9
 
 #### P0-3 fix evidence (PR #566)
 
-**State:** acceptance passed on the pull request; not merged. P0-3 closes when the owner merges and the `Linux Daemon Package` workflow passes on `main`.
+**State:** merged via PR #566 (and earlier packaging work on #565). Packaging is self-contained on main. Remaining: full Linux Daemon Package workflow evidence on main if not yet green.
 
 **Two causes the assessment missed:** besides the 20 links into `packages/` (22 counting 2 into `apps/`), neither app shipped the `config/*.yaml` files that `@irp/config` loads, so removing the links alone still left `irp config` failing; and `pnpm deploy --legacy` resolved registry versions afresh instead of from `pnpm-lock.yaml`.
 
