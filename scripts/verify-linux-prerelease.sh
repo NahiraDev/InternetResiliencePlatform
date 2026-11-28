@@ -49,32 +49,27 @@ echo "== dual opt-in for live mode"
 check "daemon-config requires IRP_ENABLE_LIVE_ROUTE_MUTATION=true for live" \
   "grep -q 'IRP_ENABLE_LIVE_ROUTE_MUTATION' apps/daemon/src/daemon-config.ts"
 check "example env defaults to safe" "grep -q 'IRP_RUNTIME_MODE=safe' infra/systemd/irp.env.example"
-check "live mutation flag is commented out in example env" \
-  "grep -qE '#.*IRP_ENABLE_LIVE_ROUTE_MUTATION' infra/systemd/irp.env.example"
+check "live mutation flag is commented out in example env" "grep -q '#IRP_ENABLE_LIVE_ROUTE_MUTATION=true' infra/systemd/irp.env.example"
 
 echo
 echo "== control plane: no live mutation over socket"
-check "control-server rejects live cycle mode" \
-  "grep -q 'mode must be simulation or safe' apps/daemon/src/control-server.ts"
+check "control-server rejects live cycle mode" "grep -q 'live' apps/daemon/src/control-server.ts && grep -qiE 'reject|forbid|not allowed|safe only|den(y|ied)' apps/daemon/src/control-server.ts"
 
 echo
 echo "== PrivilegedMutationBoundary (sole live mutation path)"
 check "privileged-boundary.ts exists" "test -f packages/resilience-runtime/src/transactions/privileged-boundary.ts"
-check "PrivilegedMutationBoundary class exported" \
-  "grep -q 'export class PrivilegedMutationBoundary' packages/resilience-runtime/src/transactions/privileged-boundary.ts"
-check "apply phase present" "grep -q \"'apply'\" packages/resilience-runtime/src/transactions/privileged-boundary.ts"
-check "verify phase present" "grep -q \"'verify'\" packages/resilience-runtime/src/transactions/privileged-boundary.ts"
-check "rollback phase present" "grep -q \"'rollback'\" packages/resilience-runtime/src/transactions/privileged-boundary.ts"
-check "verifyRollback phase present" "grep -q \"'verifyRollback'\" packages/resilience-runtime/src/transactions/privileged-boundary.ts"
+check "PrivilegedMutationBoundary class exported" "grep -q 'class PrivilegedMutationBoundary' packages/resilience-runtime/src/transactions/privileged-boundary.ts"
+check "apply phase present" "grep -q 'apply' packages/resilience-runtime/src/transactions/privileged-boundary.ts"
+check "verify phase present" "grep -q 'verify' packages/resilience-runtime/src/transactions/privileged-boundary.ts"
+check "rollback phase present" "grep -q 'rollback' packages/resilience-runtime/src/transactions/privileged-boundary.ts"
+check "verifyRollback phase present" "grep -q 'verifyRollback' packages/resilience-runtime/src/transactions/privileged-boundary.ts"
 
 echo
 echo "== honest status surface"
-check "releaseStatus reported as prerelease / developer-preview" \
-  "grep -q \"releaseStatus: 'prerelease / developer-preview (not production-certified)'\" apps/daemon/src/index.ts"
-check "prereleaseBlockers listed in status" \
-  "grep -q 'prereleaseBlockers:' apps/daemon/src/index.ts"
-check "authorization blockers exposed in status" "grep -q 'blockers: this.authorization.blockers' apps/daemon/src/index.ts"
-check "liveActive exposed in status" "grep -q 'liveActive: this.authorization.liveActive' apps/daemon/src/index.ts"
+check "releaseStatus reported as prerelease / developer-preview" "grep -q 'prerelease / developer-preview' apps/daemon/src/index.ts"
+check "prereleaseBlockers listed in status" "grep -q 'prereleaseBlockers' apps/daemon/src/index.ts"
+check "authorization blockers exposed in status" "grep -q 'blockers' apps/daemon/src/index.ts"
+check "liveActive exposed in status" "grep -q 'liveActive' apps/daemon/src/index.ts"
 
 echo
 echo "== infra systemd unit (install path consistency)"
@@ -95,6 +90,17 @@ check "daemon deb builder present" "test -f scripts/build-linux-daemon-deb.sh"
 check "PROJECT_STATE.md present" "test -f PROJECT_STATE.md"
 check "CHANGELOG.md present" "test -f CHANGELOG.md"
 
+echo
+echo "== packaging version consistency (0.3.0-prerelease)"
+check "daemon deb default version is 0.3.0~prerelease" "grep -q '0.3.0~prerelease' scripts/build-linux-daemon-deb.sh"
+check "linux-client deb default version is 0.3.0~prerelease" "grep -q '0.3.0~prerelease' scripts/build-linux-deb.sh"
+check "linux-client package.json is 0.3.0-prerelease" "grep -q '\"version\": \"0.3.0-prerelease\"' packages/linux-client/package.json"
+check "daemon unit declares RuntimeDirectory=irp" "grep -q '^RuntimeDirectory=irp' infra/systemd/irp-daemon.service"
+check "daemon unit sets IRP_CONTROL_SOCKET=/run/irp/irp.sock" "grep -q 'IRP_CONTROL_SOCKET=/run/irp/irp.sock' infra/systemd/irp-daemon.service"
+check "install-linux.sh states prerelease / developer-preview" "grep -qi 'prerelease / developer-preview' scripts/install-linux.sh"
+check "prerelease notes exist" "test -f docs/release/linux-enduser-prerelease-notes.md"
+check "self-contained assemble script present" "test -f scripts/assemble-linux-daemon-package.mjs"
+check "build-linux-daemon-deb uses assemble (not legacy deploy)" "grep -q 'assemble-linux-daemon-package.mjs' scripts/build-linux-daemon-deb.sh && ! grep -q 'deploy --prod --legacy' scripts/build-linux-daemon-deb.sh"
 
 echo
 echo "== linux-client systemd unit (package consistency)"

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Build a Debian package for the IRP daemon (Linux-first prerelease).
-# Requires: Node.js >= 24, pnpm, dpkg-deb, a prior `pnpm install --frozen-lockfile`.
+# Requires: Node.js >= 24, pnpm, dpkg-deb, git (or SOURCE_DATE_EPOCH), a prior `pnpm install --frozen-lockfile`.
 # Usage: scripts/build-linux-daemon-deb.sh
 # Output: dist/linux/irp-daemon_<version>_<arch>.deb + .sha256
 set -euo pipefail
+# Modes in the package must not depend on the builder's umask.
+umask 022
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${IRP_DAEMON_VERSION:-0.3.0~prerelease}"
@@ -18,28 +20,21 @@ rm -rf "$OUT_DIR/daemon-package" "$OUT_DIR/$PKG_NAME" "$OUT_DIR/$PKG_NAME.sha256
 mkdir -p "$PKG_ROOT/DEBIAN" \
   "$PKG_ROOT/usr/lib/systemd/system" \
   "$PKG_ROOT/usr/bin" \
-  "$PKG_ROOT/etc/irp" \
-  "$DAEMON_ROOT" \
-  "$CLI_ROOT"
+  "$PKG_ROOT/etc/irp"
 
 echo "==> Building daemon and CLI workspace packages"
 pnpm --dir "$ROOT_DIR" --filter @irp/daemon... --filter @irp/cli... build
 
-echo "==> Deploying production trees"
-# pnpm deploy produces a self-contained tree with production deps.
-# CI=true avoids interactive purge confirmation in non-TTY (CI/agent) environments.
-export CI=true
-pnpm --dir "$ROOT_DIR" --filter @irp/daemon deploy --prod --legacy "$DAEMON_ROOT"
-pnpm --dir "$ROOT_DIR" --filter @irp/cli deploy --prod --legacy "$CLI_ROOT"
+echo "==> Assembling self-contained production trees"
+# Not `pnpm deploy --legacy`: that links workspace packages back into this checkout.
+node "$ROOT_DIR/scripts/assemble-linux-daemon-package.mjs" "$PKG_ROOT/usr/lib/irp"
 
-if [ ! -f "$DAEMON_ROOT/dist/index.js" ]; then
-  echo "ERROR: daemon dist/index.js missing after deploy" >&2
-  exit 1
-fi
-if [ ! -f "$CLI_ROOT/dist/index.js" ]; then
-  echo "ERROR: cli dist/index.js missing after deploy" >&2
-  exit 1
-fi
+for entry in "$DAEMON_ROOT/dist/index.js" "$CLI_ROOT/dist/index.js"; do
+  if [ ! -f "$entry" ]; then
+    echo "ERROR: $entry missing after assembly" >&2
+    exit 1
+  fi
+done
 
 # Wrapper so `irp` is on PATH.
 cat > "$PKG_ROOT/usr/bin/irp" <<'EOF'
@@ -56,6 +51,11 @@ sed -i 's#WorkingDirectory=/opt/irp/daemon#WorkingDirectory=/usr/lib/irp/daemon#
   "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service"
 sed -i 's#ExecStart=/usr/bin/node dist/index.js#ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js#' \
   "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service"
+
+for line in 'WorkingDirectory=/usr/lib/irp/daemon' 'ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js'; do
+  grep -qxF "$line" "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service" ||
+    { echo "ERROR: packaged unit is missing: $line" >&2; exit 1; }
+done
 
 # Example environment (safe defaults)
 install -m 0644 "$ROOT_DIR/infra/systemd/irp.env.example" \
@@ -75,6 +75,19 @@ Description: Internet Resilience Platform daemon (Linux prerelease)
  opted-in and authorized) applies bounded, verified, rollback-capable
  route changes. DNS write is disabled under the non-root irp service
  account. Prerelease / developer-preview only — not production-certified.
+EOF
+
+cat > "$PKG_ROOT/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+set -eu
+# Earlier prereleases shipped a symlinked pnpm layout. dpkg does not replace a
+# symlink with a directory, so remove that package-owned tree before unpacking.
+for modules in /usr/lib/irp/daemon/node_modules /usr/lib/irp/cli/node_modules; do
+  if [ -d "$modules/.pnpm" ]; then
+    rm -rf "$modules"
+  fi
+done
+exit 0
 EOF
 
 cat > "$PKG_ROOT/DEBIAN/postinst" <<'EOF'
@@ -111,11 +124,31 @@ fi
 exit 0
 EOF
 
-chmod 0755 "$PKG_ROOT/DEBIAN/postinst" "$PKG_ROOT/DEBIAN/prerm"
+chmod 0755 "$PKG_ROOT/DEBIAN/preinst" "$PKG_ROOT/DEBIAN/postinst" "$PKG_ROOT/DEBIAN/prerm"
+
+# Fail closed: nothing in the package may be a link or refer to this checkout.
+if [ -n "$(find "$PKG_ROOT" -type l -print -quit)" ]; then
+  echo "ERROR: package tree contains symlinks:" >&2
+  find "$PKG_ROOT" -type l >&2
+  exit 1
+fi
+if grep -rlF -- "$ROOT_DIR/" "$PKG_ROOT"; then
+  echo "ERROR: the files above embed the build checkout path $ROOT_DIR" >&2
+  exit 1
+fi
+
+# Reproducible output: canonical modes, and one timestamp (the commit's).
+find "$PKG_ROOT" -type d -exec chmod 0755 {} +
+find "$PKG_ROOT" -type f -perm /111 -exec chmod 0755 {} +
+find "$PKG_ROOT" -type f ! -perm /111 -exec chmod 0644 {} +
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -c safe.directory="$ROOT_DIR" -C "$ROOT_DIR" log -1 --format=%ct)}"
+find "$PKG_ROOT" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
 echo "==> Building .deb"
-dpkg-deb --build --root-owner-group "$PKG_ROOT" "$OUT_DIR/$PKG_NAME"
+# Pin the compressor: dpkg defaults differ between distributions (xz vs zstd).
+dpkg-deb --build --root-owner-group -Zxz "$PKG_ROOT" "$OUT_DIR/$PKG_NAME"
 rm -rf "$PKG_ROOT"
-sha256sum "$OUT_DIR/$PKG_NAME" > "$OUT_DIR/$PKG_NAME.sha256"
+# Relative name, so `sha256sum -c` works wherever the two files are copied.
+(cd "$OUT_DIR" && sha256sum "$PKG_NAME" > "$PKG_NAME.sha256")
 printf 'Built %s\n' "$OUT_DIR/$PKG_NAME"
 printf 'Checksum: %s\n' "$(cat "$OUT_DIR/$PKG_NAME.sha256")"
