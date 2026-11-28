@@ -10,7 +10,7 @@ Current main SHA at time of this note: `d6fa748f4526a75845b30c6aa1bdf5e9335cd614
 
 Branch used for continuous tracking: `release/linux-enduser-ready`
 
-Latest continuous verification: 2026-11-28 16:43 UTC (verify-linux-prerelease.sh all contracts green).
+Latest continuous verification: 2026-11-28 19:48 UTC (verify-linux-prerelease.sh all contracts green; independent source review of units, host trust, mutation boundary, status surfaces).
 
 ## What works correctly today on Linux (Debian 13)
 
@@ -29,16 +29,19 @@ Latest continuous verification: 2026-11-28 16:43 UTC (verify-linux-prerelease.sh
 - Linux runtime soak and external validation evidence (#323).
 - PostgreSQL production deployment evidence (#410/#411).
 - exact-SHA CI / release-gate evidence.
-- DNS write under non-root `User=irp` (intentionally disabled; requires root + `resolvectl` or explicit polkit that is not shipped).
+- DNS write under non-root `User=irp` (intentionally disabled; requires root or explicit polkit that is not shipped).
 - Full physical-device acceptance beyond package/CI smoke.
 - Native full-runtime evidence on Windows / macOS / iOS / Android (non-blocking for Linux-first prerelease).
+- Phase 150 certification evidence.
 
 ## Explicit remaining blockers
 
-- #323 Linux runtime soak.
+- #323 Linux runtime soak / external validation.
 - #410/#411 Postgres production evidence.
-- exact-SHA CI evidence.
-- DNS write policy under non-root (by design disabled under the shipped unit).
-- Full production certification / Phase 150 evidence remains open.
+- exact-SHA CI cleanliness.
+- DNS write under non-root User=irp (intentional).
+- Full production certification / Phase 150 evidence.
 
-**Prerelease / developer-preview only.** Do not promote to stable until remaining gates close. Final release approval, tagging, and publish remain exclusively with the repository owner.
+## Note
+
+Final release approval, tagging, and publish remain exclusively with the repository owner.
