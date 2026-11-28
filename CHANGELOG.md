@@ -1,4 +1,12 @@
 ## [0.3.0-prerelease] — 2026-11-28
+### Verified (2026-11-28 20:50 UTC continuous engineer)
+- Continuous re-verification of `release/linux-enduser-ready` against origin/main (`d6fa748f4526a75845b30c6aa1bdf5e9335cd614`).
+  - Branch tip at verification: `f72384ca3bda68eeb9a6a3a46d11756c550875d3`.
+  - `scripts/verify-linux-prerelease.sh` all contracts green.
+  - Independent source review: systemd units, host-authorization fail-closed, dual live opt-in, PrivilegedMutationBoundary sole mutation path, honest status surfaces, packaging 0.3.0-prerelease, operator docs.
+  - Remaining blockers explicit (soak #323, Postgres #410/#411, exact-SHA CI, DNS write under non-root intentional, Phase 150).
+  - Status: prerelease / developer-preview only. Not production-certified. PR #565 open for owner approval.
+
 
 ### Verified (2026-11-28 19:48 UTC continuous engineer)
 - Continuous re-verification of `release/linux-enduser-ready` against origin/main (`d6fa748f4526a75845b30c6aa1bdf5e9335cd614`).

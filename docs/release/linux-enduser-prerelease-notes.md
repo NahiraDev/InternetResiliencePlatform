@@ -10,7 +10,7 @@ Current main SHA at time of this note: `d6fa748f4526a75845b30c6aa1bdf5e9335cd614
 
 Branch used for continuous tracking: `release/linux-enduser-ready`
 
-Latest continuous verification: 2026-11-28 19:48 UTC (verify-linux-prerelease.sh all contracts green; independent source review of units, host trust, mutation boundary, status surfaces).
+Latest continuous verification: 2026-11-28 20:50 UTC (verify-linux-prerelease.sh all contracts green; independent source review of units, host trust, mutation boundary, status surfaces).
 
 ## What works correctly today on Linux (Debian 13)
 
