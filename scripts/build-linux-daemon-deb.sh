@@ -145,7 +145,8 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -c safe.directory="$ROOT_DI
 find "$PKG_ROOT" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
 echo "==> Building .deb"
-dpkg-deb --build --root-owner-group "$PKG_ROOT" "$OUT_DIR/$PKG_NAME"
+# Pin the compressor: dpkg defaults differ between distributions (xz vs zstd).
+dpkg-deb --build --root-owner-group -Zxz "$PKG_ROOT" "$OUT_DIR/$PKG_NAME"
 rm -rf "$PKG_ROOT"
 # Relative name, so `sha256sum -c` works wherever the two files are copied.
 (cd "$OUT_DIR" && sha256sum "$PKG_NAME" > "$PKG_NAME.sha256")
