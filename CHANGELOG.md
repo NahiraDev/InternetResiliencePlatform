@@ -1,4 +1,12 @@
 ## [0.3.0-prerelease] — 2026-11-28
+
+### Verified (2026-11-28 23:40 UTC continuous engineer)
+- Continuous re-verification of `release/linux-enduser-ready` against origin/main (`a5765ecc9276da5b418a858361cb18b0be319a50`).
+- `scripts/verify-linux-prerelease.sh` all contracts green (EXIT 0).
+- Independent review: systemd least-privilege, fail-closed host trust, PrivilegedMutationBoundary sole mutation path (apply→verify→rollback→verifyRollback), honest status surfaces, self-contained packaging, operator docs.
+- Remaining blockers explicit. Status: prerelease / developer-preview only. Not production-certified.
+- PR to be opened for owner approval.
+
 ### Verified (2026-11-28 22:40 UTC continuous engineer)
 - Fast-forwarded branch to latest main (`a5765ecc`, includes merged #565/#566 self-contained packaging).
 - `scripts/verify-linux-prerelease.sh` all contracts green (EXIT 0).
