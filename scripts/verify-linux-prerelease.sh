@@ -99,6 +99,8 @@ check "daemon unit declares RuntimeDirectory=irp" "grep -q '^RuntimeDirectory=ir
 check "daemon unit sets IRP_CONTROL_SOCKET=/run/irp/irp.sock" "grep -q 'IRP_CONTROL_SOCKET=/run/irp/irp.sock' infra/systemd/irp-daemon.service"
 check "install-linux.sh states prerelease / developer-preview" "grep -qi 'prerelease / developer-preview' scripts/install-linux.sh"
 check "prerelease notes exist" "test -f docs/release/linux-enduser-prerelease-notes.md"
+check "self-contained assemble script present" "test -f scripts/assemble-linux-daemon-package.mjs"
+check "build-linux-daemon-deb uses assemble (not legacy deploy)" "grep -q 'assemble-linux-daemon-package.mjs' scripts/build-linux-daemon-deb.sh && ! grep -q 'deploy --prod --legacy' scripts/build-linux-daemon-deb.sh"
 
 echo
 echo "== linux-client systemd unit (package consistency)"

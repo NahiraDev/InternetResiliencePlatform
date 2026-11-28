@@ -1,4 +1,13 @@
 ## [0.3.0-prerelease] — 2026-11-28
+### Verified (2026-11-28 21:40 UTC continuous engineer)
+- Integrated self-contained daemon packaging (P0-3) into `release/linux-enduser-ready`.
+  - Replaced `pnpm deploy --legacy` with `scripts/assemble-linux-daemon-package.mjs` (frozen lockfile flat install + reachable runtime copy + config/*.yaml). Package and source install no longer depend on build checkout symlinks.
+  - Added `scripts/accept-linux-daemon-deb.sh` and Debian 13 systemd acceptance workflow.
+  - `scripts/verify-linux-prerelease.sh` all contracts green.
+  - Independent source review: systemd units, host-authorization fail-closed, dual live opt-in, PrivilegedMutationBoundary sole mutation path, honest status surfaces, packaging 0.3.0-prerelease now self-contained, operator docs.
+  - Remaining blockers explicit (soak #323, Postgres #410/#411, exact-SHA CI, DNS write under non-root intentional, Phase 150).
+  - Status: prerelease / developer-preview only. Not production-certified. PR #565 open for owner approval.
+
 ### Verified (2026-11-28 20:50 UTC continuous engineer)
 - Continuous re-verification of `release/linux-enduser-ready` against origin/main (`d6fa748f4526a75845b30c6aa1bdf5e9335cd614`).
   - Branch tip at verification: `f72384ca3bda68eeb9a6a3a46d11756c550875d3`.
