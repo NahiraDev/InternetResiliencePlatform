@@ -1,3 +1,10 @@
+### Verified (2026-11-29 09:39 UTC continuous engineer)
+- Continuous re-verification of `release/linux-enduser-ready` against origin/main (`a5765ecc9276da5b418a858361cb18b0be319a50`).
+- Branch tip at verification: `474466a1d413a7af1c1e53b780f20930b8ebc4c3`.
+- Independent source review: systemd least-privilege (User=irp + CAP_NET_ADMIN only), fail-closed host trust (dns.write requires euid===0 + resolvectl), dual live opt-in, PrivilegedMutationBoundary sole mutation path (apply→verify→rollback→verifyRollback), honest status surfaces (releaseStatus, prereleaseBlockers, liveActive), self-contained packaging (0.3.0-prerelease), operator docs.
+- Confirmed no second control plane. Open PR #567 for owner approval (up to date).
+- Remaining blockers explicit. Status: prerelease / developer-preview only. Not production-certified.
+
 ### Verified (2026-11-29 08:49 UTC continuous engineer)
 - Independent re-verification of `release/linux-enduser-ready` against origin/main (`a5765ecc9276da5b418a858361cb18b0be319a50`).
 - Branch tip at verification: `34ab8a8254b7ce4fbc53be58355c4133be3ce209`.
