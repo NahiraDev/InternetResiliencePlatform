@@ -57,10 +57,23 @@ and lists each missing requirement under `authorization.blockers`. Mutation auth
 never mutates even on a live-authorized host. An adapter that merely declares `supportsLive` is
 reported as `host-blocked` until the host grants every privileged capability it needs.
 
+## Tunnel and gateway settings
+
+Off by default. Gateway execution needs `IRP_TUNNEL_ENABLED=true`, `IRP_GATEWAY_SELECTION_ENABLED=true`,
+`IRP_GATEWAY_TRUSTED_SOURCE_IDS` (for example `linux-host:eth0`), `IRP_GATEWAY_DESTINATION_HOST` and
+`IRP_GATEWAY_DESTINATION_PORT`, the tunnel settings `IRP_WIREGUARD_ENDPOINT_HOST`, `_ENDPOINT_PORT`,
+`_PEER_PUBLIC_KEY`, `_CREDENTIAL_REF`, `_INTERFACE_NAME`, `_ADDRESS_CIDR`, `_ALLOWED_IPS`,
+`_ROUTING_MODE=split` and optionally `_KEEPALIVE_SECONDS`, `CREDENTIALS_DIRECTORY` holding the file
+named by the credential reference, and `wireguard-tools` on the host. Changing the host also needs the
+live settings below. The shipped package and unit do not provision any of this yet.
+
+See [Linux execution](../architecture/gateway-and-tunnel-architecture.md#linux-execution-through-the-canonical-runtime)
+for behaviour, status fields and limits.
+
 ## State and recovery
 
 State lives in `IRP_STATE_DIR` (`/var/lib/irp` for the service): `decisions.jsonl`, `incidents.jsonl`,
-`route-journal/` and `dns-original.json`. On start the daemon rolls back any route change that was
+`route-journal/`, `dns-original.json` and `gateway-transaction.json`. On start the daemon rolls back any route change that was
 issued but never verified (crash during mutation) and restores resolvers it had replaced. On
 shutdown it restores the original resolvers.
 
