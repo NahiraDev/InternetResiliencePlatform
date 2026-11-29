@@ -73,3 +73,21 @@
   - Full production certification / Phase 150 evidence remains open
 - Honest status: **prerelease / developer-preview only**. Not production-certified.
 - Next: Branch will be pushed; existing Pull Request #565 will be updated for repository owner review and approval. Final release approval, tagging, and publish remain exclusively with the repository owner.
+
+## Autonomous engineer checkpoint (2026-11-29 07:11 +0330 / ~03:41 UTC) — post-merge verification of self-contained packaging; status remains prerelease
+
+- Starting base SHA: `a5765ecc9276da5b418a858361cb18b0be319a50` (origin/main after PR #565/#566 merge)
+- Completed this run:
+  - Confirmed main HEAD is the packaging integration merge. PR #565 (Linux end-user ready prerelease) and follow-up #566 merged.
+  - Re-verified architecture invariants: ResilienceRuntime remains sole mutation authority; no second control plane.
+  - Inspected open blockers: #323 (external validation/Linux soak), #410/#411 (durable Postgres production evidence), #272 (epic), #463 (bandwidth provisioning planned).
+  - Phase 150 certification module present in `packages/resilience-runtime/src/scale/certification.ts`; verdict remains PARTIAL pending exact-SHA CI evidence and live drills.
+  - API durability guards (`requireDurableOrDevelopment`) and Postgres-backed stores exist; production provisioning evidence still open.
+- Remaining blockers (explicit):
+  - Linux runtime soak / external validation evidence (#323)
+  - PostgreSQL production deployment evidence (#410/#411)
+  - exact-SHA CI for phases 94–150
+  - DNS write under non-root User=irp (intentional)
+  - Full production certification / Phase 150
+- Honest status: **prerelease / developer-preview only**. Not production-certified.
+- Next priority: continue focused implementation on durable store completeness and CI evidence recording where possible; external hardware/service evidence remains blocked.
