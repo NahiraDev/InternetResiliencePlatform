@@ -472,6 +472,9 @@ importers:
       '@irp/connectivity':
         specifier: workspace:*
         version: link:../connectivity
+      '@irp/gateway-registry':
+        specifier: workspace:*
+        version: link:../gateway-registry
       '@irp/kernel':
         specifier: workspace:*
         version: link:../kernel

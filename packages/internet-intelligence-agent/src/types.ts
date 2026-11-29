@@ -30,6 +30,11 @@ export interface InternetEvidence {
   ipv6Connectivity: boolean;
   gatewayReachable: boolean;
   internetReachable: boolean;
+  /**
+   * `false` when an independently configured destination that must be reachable was probed and
+   * was not reached. Absent when no such destination is configured.
+   */
+  destinationEgressReachable?: boolean;
   qualityScore: number;
   destination?: string;
   resolver?: string;

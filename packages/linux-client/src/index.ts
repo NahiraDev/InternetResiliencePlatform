@@ -22,6 +22,7 @@ import {
   type RuntimeContext,
   type RuntimeSnapshot,
   resolveStateDirectory,
+  type GatewayPlaneStatus,
 } from '@irp/resilience-runtime';
 import {
   guardRequest,
@@ -31,13 +32,12 @@ import {
   readBoundedBody,
   type GuardVerdict,
 } from './http-guard.js';
-import { createLinuxNetworkControlPlane, type LinuxNetworkControlPlane, type LinuxCanonicalNetworkExtensions } from './linux-network-control-plane.js';
+import { createLinuxNetworkControlPlane, type LinuxNetworkControlPlane, type LinuxCanonicalNetworkExtensions, type LinuxRecoveryReport } from './linux-network-control-plane.js';
 import { LinuxObservationProvider } from './linux-observation-provider.js';
 import { renderLinuxDashboard } from './local-dashboard.js';
 import type { RouteRecoveryReport } from './linux-route-executor.js';
 import { parseDestination } from '@irp/routing';
-import { createLinuxWireGuardIntegrationFromEnvironment } from './linux-wireguard.js';
-import { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
+import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
 import { authorizeLinuxHost, probeLinuxHostFacts, type LinuxHostAuthorization } from './linux-host-authorization.js';
 
 const execFileAsync = promisify(execFile);
@@ -149,6 +149,9 @@ export type LinuxRuntimeStatus = {
   capabilities: readonly RuntimeAdapterDescriptor[];
   capabilityStatus: readonly LinuxCapabilityStatus[];
   routeRecovery?: RouteRecoveryReport;
+  gatewayRecovery?: LinuxRecoveryReport['gateway'];
+  /** Configured, selected, connected and operational are reported separately. */
+  gateway?: GatewayPlaneStatus;
   scheduler?: ReturnType<RuntimeScheduler['status']>;
   tunnelConfigured: boolean;
   tunnelActive: boolean;
@@ -259,6 +262,8 @@ export interface LinuxProductionRuntimeOptions {
   readonly stateDirectory?: string;
   readonly destinationProbe?: { readonly port: number; readonly timeoutMs?: number };
   readonly canonicalExtensions?: LinuxCanonicalNetworkExtensions;
+  readonly wireGuard?: import('./linux-wireguard.js').LinuxWireGuardIntegration;
+  readonly gatewaySelection?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['gatewaySelection'];
   readonly observationProviders?: readonly ObservationProvider[];
   readonly enableGatewaySelection?: boolean;
   readonly scheduler?: Partial<Pick<RuntimeSchedulerConfig, 'cycleIntervalMs' | 'cooldownMs' | 'executionBudgetMs'>>;
@@ -283,6 +288,7 @@ export class LinuxProductionRuntime {
   private autonomousMode = false;
   private lastAutonomyCycle: ClosedLoopResult | undefined;
   private routeRecovery: RouteRecoveryReport | undefined;
+  private gatewayRecovery: LinuxRecoveryReport['gateway'];
   private scheduler: RuntimeScheduler | undefined;
   private readonly schedulerSettings: LinuxSchedulerSettings;
   private readonly schedulerMode: CanonicalExecutionMode;
@@ -311,7 +317,9 @@ export class LinuxProductionRuntime {
       ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),
       ...(options.destinationProbe ? { destinationProbe: options.destinationProbe } : {}),
       ...(options.canonicalExtensions ? { canonicalExtensions: options.canonicalExtensions } : {}),
-      enableGatewaySelection: options.enableGatewaySelection ?? process.env.IRP_GATEWAY_SELECTION_ENABLED === '1',
+      enableGatewaySelection: options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
+      ...(options.wireGuard ? { wireGuard: options.wireGuard } : {}),
+      ...(options.gatewaySelection ? { gatewaySelection: options.gatewaySelection } : {}),
     });
     this.observer = new LinuxObservationProvider(this.controlPlane.connectivity);
     this.composition = options.composition ?? createCanonicalRuntime({
@@ -319,6 +327,7 @@ export class LinuxProductionRuntime {
       observationProviders: [
         new LinuxSnapshotObservationProvider(system),
         this.observer,
+        ...this.controlPlane.observationProviders,
         ...(options.observationProviders ?? []),
       ],
       runtimeId: 'linux-production-runtime',
@@ -331,9 +340,18 @@ export class LinuxProductionRuntime {
   async start(): Promise<void> {
     if (this.started) return;
     // Reconcile interrupted route transactions before collecting new evidence or planning changes.
-    this.routeRecovery = await this.controlPlane.routeExecutor.recoverInterrupted();
-    if (this.routeRecovery.failed.length > 0 || this.routeRecovery.corrupt.length > 0) {
+    // A simulation start must not change the host, so it leaves recovery to a live start.
+    const recovery = await this.controlPlane.recover({
+      recoverRoutes: this.schedulerMode === 'real',
+      allowGatewayMutation: this.schedulerMode === 'real',
+    });
+    this.routeRecovery = recovery.routes;
+    this.gatewayRecovery = recovery.gateway;
+    if (this.routeRecovery && (this.routeRecovery.failed.length > 0 || this.routeRecovery.corrupt.length > 0)) {
       throw new Error(`Linux route recovery incomplete (failed=${this.routeRecovery.failed.length}, corrupt=${this.routeRecovery.corrupt.length})`);
+    }
+    if (this.gatewayRecovery?.outcome === 'failed') {
+      throw new Error(`Linux gateway recovery incomplete: ${this.gatewayRecovery.reason ?? 'unknown'}`);
     }
     await this.composition.runCycle({
       correlationId: 'linux-production-startup',
@@ -377,6 +395,12 @@ export class LinuxProductionRuntime {
     }
     this.scheduler = undefined;
     this.autonomousMode = false;
+    // A stopping client reverts what it established, route and source included.
+    const gateway = this.controlPlane.gatewayPlane;
+    const established = gateway ? (await gateway.status()).committedGatewayId : undefined;
+    if (gateway && established && !(await gateway.rollback(established))) {
+      throw new Error('Linux runtime shutdown failed to revert the established gateway');
+    }
     const tunnel = this.controlPlane.controlPlane.tunnel;
     const managedTunnel = tunnel?.managedTunnel ?? tunnel?.activeTunnel;
     if (tunnel && managedTunnel !== undefined && !(await tunnel.rollback())) {
@@ -386,6 +410,7 @@ export class LinuxProductionRuntime {
 
   async status(): Promise<LinuxRuntimeStatus> {
     const capabilities = this.runtime.capabilities();
+    const gateway = this.controlPlane.gatewayPlane;
     const tunnel = this.controlPlane.controlPlane.tunnel;
     const activeTunnel = tunnel?.activeTunnel;
     const managedTunnel = tunnel?.managedTunnel ?? activeTunnel;
@@ -394,6 +419,8 @@ export class LinuxProductionRuntime {
       autonomousMode: this.autonomousMode,
       ...(this.lastAutonomyCycle ? { lastAutonomyCycle: this.lastAutonomyCycle } : {}),
       ...(this.routeRecovery ? { routeRecovery: this.routeRecovery } : {}),
+      ...(this.gatewayRecovery ? { gatewayRecovery: this.gatewayRecovery } : {}),
+      ...(gateway ? { gateway: await gateway.status() } : {}),
       ...(this.scheduler ? { scheduler: this.scheduler.status() } : {}),
       tunnelConfigured: tunnel?.configured ?? false,
       tunnelActive: activeTunnel !== undefined,
@@ -574,35 +601,18 @@ export async function runLinuxClient(
   const system = new LinuxSystem();
   const stateDirectory = options.stateDirectory ?? resolveStateDirectory(process.env);
   const destination = destinationConfigurationFromEnvironment(process.env);
-  const wireGuardIntegration = options.canonicalExtensions?.tunnel
-    ? undefined
-    : createLinuxWireGuardIntegrationFromEnvironment(process.env);
+  const networking = options.canonicalExtensions?.tunnel
+    ? { errors: [] as string[], wireGuard: undefined, gatewaySelection: undefined }
+    : readLinuxNetworkingEnvironment(process.env);
+  // This client fails closed on a requested capability it cannot configure.
+  if (networking.errors.length > 0) throw new Error(networking.errors.join('; '));
   const hostAuthorization = authorizeLinuxHost(
-    { requestedLive: liveMutationRequested, wireGuardConfigured: wireGuardIntegration !== undefined },
+    { requestedLive: liveMutationRequested, wireGuardConfigured: networking.wireGuard !== undefined },
     probeLinuxHostFacts(process.env),
   );
   const executionMode = hostAuthorization.effectiveMode;
-  const observationProviders = [
-    ...(options.observationProviders ?? []),
-    ...(wireGuardIntegration ? [new LinuxWireGuardObservationProvider({
-      controlPlane: wireGuardIntegration.controlPlane,
-      autoConnect: wireGuardIntegration.configuration.autoConnect,
-      maxRecoveryAttempts: 2,
-    })] : []),
-  ];
-  const routeDiscoveryProviders = [
-    ...(options.routeDiscoveryProviders ?? []),
-    ...(wireGuardIntegration ? [wireGuardIntegration.routeDiscoveryProvider] : []),
-  ];
-  const routeInterfaceMonitors = [
-    ...(options.routeInterfaceMonitors ?? []),
-    ...(wireGuardIntegration ? [wireGuardIntegration.routeDiscoveryProvider.interfaceMonitor] : []),
-  ];
   const canonicalExtensions: LinuxCanonicalNetworkExtensions = {
     ...(options.canonicalExtensions ?? {}),
-    ...(options.canonicalExtensions?.tunnel === undefined && wireGuardIntegration
-      ? { tunnel: wireGuardIntegration.controlPlane }
-      : {}),
     ...(options.canonicalExtensions?.destination === undefined && destination
       ? { destination: destination.destination }
       : {}),
@@ -610,13 +620,12 @@ export async function runLinuxClient(
   const runtime = new LinuxProductionRuntime(system, {
     ...options,
     hostAuthorization,
-    observationProviders,
+    ...(networking.wireGuard ? { wireGuard: networking.wireGuard } : {}),
+    ...(networking.gatewaySelection ? { gatewaySelection: networking.gatewaySelection } : {}),
     enableLiveRouteMutation: hostAuthorization.liveActive,
     executionMode,
     ...(stateDirectory ? { stateDirectory } : {}),
     ...(options.destinationProbe || !destination ? {} : { destinationProbe: destination.probe }),
-    ...(routeDiscoveryProviders.length > 0 ? { routeDiscoveryProviders } : {}),
-    ...(routeInterfaceMonitors.length > 0 ? { routeInterfaceMonitors } : {}),
     ...(Object.keys(canonicalExtensions).length > 0 ? { canonicalExtensions } : {}),
   });
   const controlToken = stateDirectory
@@ -636,3 +645,6 @@ export * from './linux-gateway-selection.js';
 export * from './linux-observation-provider.js';
 export * from './linux-wireguard.js';
 export * from './linux-host-authorization.js';
+export * from './gateway-transaction-store.js';
+export * from './linux-gateway-probe.js';
+export * from './linux-gateway-egress-observation-provider.js';

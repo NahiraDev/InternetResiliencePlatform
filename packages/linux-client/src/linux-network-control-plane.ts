@@ -39,8 +39,17 @@ import { LinuxRouteDiscoveryProvider, type LinuxRouteInterfaceMonitor } from './
 import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import { createLinuxGatewaySelectionPlane } from './linux-gateway-selection.js';
+import { LinuxGatewayEgressObservationProvider } from './linux-gateway-egress-observation-provider.js';
+import { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
+import type { RouteRecoveryReport } from './linux-route-executor.js';
 import type { LinuxWireGuardIntegration } from './linux-wireguard.js';
-import type { CanonicalNetworkControlPlane } from '@irp/resilience-runtime';
+import type {
+  CanonicalNetworkControlPlane,
+  CanonicalTunnelControlPlane,
+  GatewayRecoveryReport,
+  GatewayRegistrySelectionPlane,
+  ObservationProvider,
+} from '@irp/resilience-runtime';
 
 export type LinuxCanonicalNetworkExtensions = Partial<
   Omit<CanonicalNetworkControlPlane, 'connectivity' | 'routing'>
@@ -99,6 +108,11 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly timeoutMs?: number;
   };
   /**
+   * The configured tunnel. Its control plane, route discovery, interface monitor and handshake
+   * observation are all wired from this one object.
+   */
+  readonly wireGuard?: LinuxWireGuardIntegration;
+  /**
    * Gateway selection composition.
    *
    * The gateway plane is only created when the operator has configured a real tunnel, named the
@@ -121,11 +135,60 @@ export interface LinuxNetworkControlPlane {
   readonly routing: RoutingEngine;
   readonly connectivity: ConnectivityManager;
   readonly controlPlane: CanonicalNetworkControlPlane;
-  /** Concrete route executor; call `recoverInterrupted()` once at startup. */
+  /** Concrete route executor. Hosts recover through {@link recover}. */
   readonly routeExecutor: LinuxRouteExecutor;
+  /** The configured tunnel integration, if any. */
+  readonly wireGuard?: LinuxWireGuardIntegration;
+  /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
+  readonly gatewayPlane?: GatewayRegistrySelectionPlane;
+  /** Observation providers this composition needs the runtime to collect from. */
+  readonly observationProviders: readonly ObservationProvider[];
+  /** Reconciles interrupted and committed state once at startup, before any cycle. */
+  recover(options: LinuxRecoveryOptions): Promise<LinuxRecoveryReport>;
   /** The principal authorized for network.route capability. */
   readonly principal: Principal;
 }
+
+export interface LinuxRecoveryOptions {
+  /** False in simulation: nothing on the host may change. */
+  readonly recoverRoutes: boolean;
+  /** Reverting an unfinished gateway needs the same live authority as creating it. */
+  readonly allowGatewayMutation: boolean;
+}
+
+export interface LinuxRecoveryReport {
+  /** Absent when route recovery was not allowed to run. */
+  readonly routes?: RouteRecoveryReport;
+  readonly gateway?: GatewayRecoveryReport;
+}
+
+/**
+ * The tunnel as seen by everything except gateway selection when gateway selection owns it: it can
+ * be observed and verified, never connected or torn down through a second path.
+ */
+const gatewayOwnedTunnel = (
+  tunnel: LinuxWireGuardIntegration['controlPlane'],
+): CanonicalTunnelControlPlane => {
+  const refuse = async (): Promise<never> => {
+    throw new Error('the tunnel lifecycle is owned by gateway selection');
+  };
+  return {
+    get configured() {
+      return tunnel.configured;
+    },
+    get activeTunnel() {
+      return tunnel.activeTunnel;
+    },
+    get managedTunnel() {
+      return tunnel.managedTunnel;
+    },
+    connect: refuse,
+    reconnect: refuse,
+    verify: (tunnelId) => tunnel.verify(tunnelId),
+    // Nothing was established through this view, so there is nothing for it to undo.
+    rollback: async () => true,
+  };
+};
 
 const NETWORK_ROUTE_PRINCIPAL: Principal = {
   id: 'linux-route-operator',
@@ -164,14 +227,22 @@ export function createLinuxNetworkControlPlane(
     ...(metrics ? { metrics } : {}),
   });
 
+  const wireGuard = options.wireGuard ?? options.gatewaySelection?.tunnel;
+  const interfaceMonitors = [
+    ...(options.routeInterfaceMonitors ?? []),
+    ...(wireGuard ? [wireGuard.routeDiscoveryProvider.interfaceMonitor] : []),
+  ];
   const discoveryProvider =
     options.routeDiscoveryProvider ??
     new LinuxRouteDiscoveryProvider({
       ...(netns ? { netns } : {}),
-      ...(options.routeInterfaceMonitors ? { interfaceMonitors: options.routeInterfaceMonitors } : {}),
+      ...(interfaceMonitors.length ? { interfaceMonitors } : {}),
     });
   routing.registerProvider(discoveryProvider);
-  for (const provider of options.routeDiscoveryProviders ?? []) {
+  for (const provider of [
+    ...(options.routeDiscoveryProviders ?? []),
+    ...(wireGuard ? [wireGuard.routeDiscoveryProvider] : []),
+  ]) {
     if (provider.id === discoveryProvider.id) {
       throw new Error('route discovery provider IDs must be unique');
     }
@@ -229,11 +300,10 @@ export function createLinuxNetworkControlPlane(
         'Gateway selection is never created from source discovery alone.',
     );
   }
-  const gatewaySelection =
-    options.canonicalExtensions?.gatewaySelection ??
-    (options.gatewaySelection
+  const gatewayPlane =
+    options.canonicalExtensions?.gatewaySelection === undefined && options.gatewaySelection
       ? createLinuxGatewaySelectionPlane(connectivity, {
-          ...(options.gatewaySelection.tunnel ? { tunnel: options.gatewaySelection.tunnel } : {}),
+          ...(wireGuard ? { tunnel: wireGuard } : {}),
           ...(options.gatewaySelection.trustedSourceIds
             ? { trustedSourceIds: options.gatewaySelection.trustedSourceIds }
             : {}),
@@ -242,14 +312,71 @@ export function createLinuxNetworkControlPlane(
             : {}),
           routing,
           ...(netns ? { netns } : {}),
+          ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),
         })
+      : undefined;
+  const gatewaySelection = options.canonicalExtensions?.gatewaySelection ?? gatewayPlane;
+  const tunnel =
+    options.canonicalExtensions?.tunnel ??
+    (wireGuard
+      ? gatewayPlane
+        ? gatewayOwnedTunnel(wireGuard.controlPlane)
+        : wireGuard.controlPlane
       : undefined);
   const controlPlane: CanonicalNetworkControlPlane = {
     ...options.canonicalExtensions,
     connectivity,
     routing,
+    ...(tunnel ? { tunnel } : {}),
     ...(gatewaySelection ? { gatewaySelection } : {}),
     ...(verifyDestination ? { verifyDestination } : {}),
+  };
+
+  // One owner of the tunnel lifecycle: the gateway when it exists, otherwise the handshake observer.
+  const observationProviders: ObservationProvider[] = [];
+  const gatewayDestination = options.gatewaySelection?.destination;
+  if (gatewayPlane && gatewayDestination) {
+    const probeDestination = createLinuxDestinationVerifier({
+      port: gatewayDestination.port ?? 443,
+      ...(netns ? { netns } : {}),
+    });
+    observationProviders.push(
+      new LinuxGatewayEgressObservationProvider(gatewayDestination, async (destination, context) => {
+        const outcome = await probeDestination(destination, context);
+        gatewayPlane.recordDestinationObservation(outcome);
+        return outcome;
+      }),
+    );
+  } else if (wireGuard) {
+    observationProviders.push(
+      new LinuxWireGuardObservationProvider({
+        controlPlane: wireGuard.controlPlane,
+        autoConnect: wireGuard.configuration.autoConnect,
+        maxRecoveryAttempts: 2,
+      }),
+    );
+  }
+
+  const recover = async (recovery: LinuxRecoveryOptions): Promise<LinuxRecoveryReport> => {
+    let retain: string | undefined;
+    try {
+      retain = gatewayPlane?.committedRoutePlanId();
+    } catch {
+      // An unreadable record is reported by the gateway recovery below.
+    }
+    // Routes first: an unverified route is undone before the interface under it is touched.
+    const routes = recovery.recoverRoutes
+      ? await routeExecutor.recoverInterrupted(Date.now, new Set(retain ? [retain] : []))
+      : undefined;
+    const gateway =
+      gatewayPlane && wireGuard
+        ? await gatewayPlane.recover({
+            allowMutation: recovery.allowGatewayMutation && enableLiveRouteMutation,
+            adopt: () => wireGuard.controlPlane.adopt(),
+            discardOrphan: () => wireGuard.controlPlane.discardOrphan(),
+          })
+        : undefined;
+    return { ...(routes ? { routes } : {}), ...(gateway ? { gateway } : {}) };
   };
 
   return {
@@ -259,6 +386,10 @@ export function createLinuxNetworkControlPlane(
     controlPlane,
     routeExecutor,
     principal: NETWORK_ROUTE_PRINCIPAL,
+    ...(wireGuard ? { wireGuard } : {}),
+    ...(gatewayPlane ? { gatewayPlane } : {}),
+    observationProviders,
+    recover,
   };
 }
 

@@ -120,7 +120,11 @@ export interface PrivilegedBoundaryPorts {
     plan: ActionPlan,
     context: RuntimeContext,
     snapshot: MutationSnapshot,
+    /** What `apply` returned; verification of the outcome may depend on it. */
+    execution?: ActionExecution,
   ) => Promise<VerificationResult>;
+  /** Makes a verified mutation durable. A throw fails the commit and compensates. */
+  readonly commit?: (plan: ActionPlan, context: RuntimeContext) => Promise<void>;
   /** Compensates a partially applied mutation. */
   readonly compensate: (
     plan: ActionPlan,
@@ -486,10 +490,22 @@ export class PrivilegedMutationBoundary {
       }
 
       // --- verify ----------------------------------------------------------
-      if (cancelled())
-        return this.cancelledOutcome(phases, 'verify', startedAt, snapshot, execution);
-      if (timeout()) return this.timedOutOutcome(phases, 'verify', startedAt, snapshot, execution);
-      const verification = await this.ports.verify(plan, context, snapshot);
+      // The mutation is applied from here on: giving up must compensate it, never abandon it.
+      if (cancelled() || timeout()) {
+        const reason = cancelled() ? 'cancelled-after-apply' : 'timeout-after-apply';
+        this.record(phases, 'verify', 'skipped', [reason], startedAt);
+        return this.failurePath(
+          phases,
+          plan,
+          context,
+          snapshot,
+          [reason],
+          startedAt,
+          transactionId,
+          execution,
+        );
+      }
+      const verification = await this.ports.verify(plan, context, snapshot, execution);
       if (!verification.verified) {
         return this.failurePath(
           phases,
@@ -505,6 +521,22 @@ export class PrivilegedMutationBoundary {
       this.record(phases, 'verify', 'passed', [], startedAt);
 
       // --- commit ----------------------------------------------------------
+      try {
+        await this.ports.commit?.(plan, context);
+      } catch (error) {
+        const reason = `commit-failed:${error instanceof Error ? error.message : 'unknown'}`;
+        this.record(phases, 'commit', 'failed', [reason], startedAt);
+        return this.failurePath(
+          phases,
+          plan,
+          context,
+          snapshot,
+          [reason],
+          startedAt,
+          transactionId,
+          execution,
+        );
+      }
       await this.ports.events.emit('runtime.mutation.committed', {
         correlationId: context.correlationId,
         transactionId,
@@ -759,13 +791,26 @@ export function createPrivilegedMutationBoundary(ports: {
           requiredCapabilities: plan.requiredCapabilities,
         };
       },
-      verify: async (plan: ActionPlan, context: RuntimeContext, _snapshot: MutationSnapshot) => {
+      verify: async (
+        plan: ActionPlan,
+        context: RuntimeContext,
+        _snapshot: MutationSnapshot,
+        applied?: ActionExecution,
+      ) => {
         const verifier = new RuntimeActionVerifier(ports.adapters);
-        const execution: ActionExecution = { status: 'success' } as ActionExecution;
+        // A live check judges what was really applied. A simulated apply has nothing to inspect.
+        const execution: ActionExecution =
+          context.mode === 'live' && applied
+            ? applied
+            : ({ status: 'success', metadata: {} } as unknown as ActionExecution);
         const result = await verifier.verify(plan, execution, context);
         const isNoop = plan.selectedAction.intent === 'noop';
         const isVerified = result.status === 'success' || (isNoop && result.status === 'skipped');
         return { verified: isVerified, reasons: isVerified ? [] : ['verification-failed'] };
+      },
+      commit: async (plan: ActionPlan, context: RuntimeContext) => {
+        const adapter = ports.adapters.findForAction(plan.selectedAction.intent, plan.requiredCapabilities);
+        await adapter?.commit?.(plan, context);
       },
       compensate: async (plan: ActionPlan, context: RuntimeContext, snapshot: MutationSnapshot) => {
         const rollbackExecution = await ports.safetyKernel.rollbackCheckpoint(plan, context, snapshot.previousState.checkpoint);

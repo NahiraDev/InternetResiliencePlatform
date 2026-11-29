@@ -85,20 +85,6 @@ declare module '@irp/gateway-registry' {
     retiredAt?: string;
   }
 
-  export interface GatewayFleetCapacity {
-    readonly limit: number;
-    readonly allocated: number;
-    readonly reserved: number;
-    readonly available: number;
-    readonly checkedAt: string;
-  }
-
-  export interface GatewayFleetManager {
-    getCapacity(gatewayId: string): GatewayFleetCapacity | undefined;
-    reserveCapacity(gatewayId: string, amount: number): GatewayFleetRecord;
-    releaseCapacity(gatewayId: string, amount: number): GatewayFleetRecord;
-  }
-
   export interface GatewayRegistrySelectionPlaneOptions {
     enabled?: boolean;
     policy?: Partial<GatewaySelectionPolicy>;

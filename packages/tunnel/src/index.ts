@@ -234,6 +234,16 @@ export interface TunnelProvider {
   connect(tunnel: Tunnel): Promise<TunnelConnection>;
   disconnect(connection: TunnelConnection, timeoutMs: number): Promise<void>;
   destroy(tunnel: Tunnel): Promise<void>;
+  /**
+   * Takes ownership of a tunnel that an earlier process established and that is still present on
+   * the host. Read-only: it must fail unless the existing tunnel matches this configuration.
+   */
+  adopt?(tunnel: Tunnel): Promise<TunnelConnection>;
+  /**
+   * Removes a tunnel left behind by an interrupted establishment. Resolves false when there is
+   * nothing to remove and throws when the leftover cannot be proven to belong to this provider.
+   */
+  discardOrphan?(): Promise<boolean>;
 }
 export interface PlatformTunnelAdapter {
   readonly platform: 'linux' | 'windows' | 'macos' | 'unknown';
@@ -591,6 +601,30 @@ export class TunnelManager implements RecoveryTunnelActions {
         error: error instanceof TunnelError ? error.code : 'unknown',
       });
       throw error;
+    } finally {
+      this.locks.delete(tunnelId);
+    }
+  }
+  /** Resumes management of a tunnel that is already established on the host. */
+  async adopt(tunnelId: string): Promise<TunnelConnection> {
+    if (this.shuttingDown) throw tunnelErrors.state('Tunnel manager is shutting down');
+    if (this.locks.has(tunnelId)) throw tunnelErrors.state('Concurrent tunnel operation rejected');
+    this.locks.add(tunnelId);
+    try {
+      const tunnel = this.mustTunnel(tunnelId);
+      const provider = this.mustProvider(tunnel.providerId);
+      if (!provider.adopt)
+        throw tunnelErrors.unsupported('Tunnel provider cannot adopt an existing tunnel');
+      if (tunnel.state !== 'configured')
+        throw tunnelErrors.state('Only a newly configured tunnel can adopt an existing one', {
+          tunnelId,
+          state: tunnel.state,
+        });
+      const connection = await provider.adopt(tunnel);
+      this.tunnels.set(tunnelId, { ...tunnel, state: 'connected' });
+      this.connections.set(connection.id, connection);
+      await this.publish('tunnel.connected', tunnelId, { connectionId: connection.id });
+      return connection;
     } finally {
       this.locks.delete(tunnelId);
     }

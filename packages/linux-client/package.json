@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@irp/connectivity": "workspace:*",
+    "@irp/gateway-registry": "workspace:*",
     "@irp/kernel": "workspace:*",
     "@irp/resilience-runtime": "workspace:*",
     "@irp/routing": "workspace:*",

@@ -507,6 +507,17 @@ export class ConnectivityManager {
     if (this.active && sid(this.active) === resourceId) this.active = undefined;
     await this.audit('connectivity.source.deactivated', { sourceId: resourceId });
   }
+  /**
+   * Forgets the active selection without asking the provider to change anything. Used to restore
+   * the "no source selected" state, including for resources that cannot be deactivated.
+   */
+  async releaseSource(resourceId: string): Promise<void> {
+    await this.enqueue(async () => {
+      if (!this.active || sid(this.active) !== resourceId) return;
+      this.active = undefined;
+      await this.audit('connectivity.source.deactivated', { sourceId: resourceId, released: true });
+    });
+  }
   async switchSource(
     resourceId: string,
     reason: TransitionReason = 'manual-request',

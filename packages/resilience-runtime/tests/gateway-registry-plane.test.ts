@@ -17,7 +17,11 @@ import type {
   GatewayIdentityAttestation,
   GatewayIdentityAttestationPayload,
 } from '@irp/gateway-registry';
-import { canonicalSecurityPayload, InMemoryGatewayRegistry } from '@irp/gateway-registry';
+import {
+  canonicalSecurityPayload,
+  InMemoryGatewayFleetManager,
+  InMemoryGatewayRegistry,
+} from '@irp/gateway-registry';
 import type { RoutePlan, RoutingEngine } from '@irp/routing';
 import type { CanonicalTunnelControlPlane } from '../src/canonical-network-adapter.js';
 
@@ -178,12 +182,12 @@ const createFleetManager = (overrides: Partial<Record<string, unknown>> = {}) =>
     updatedAt: new Date().toISOString(),
   };
   const manager = {
-    getCapacity: vi.fn().mockReturnValue({ limit: 100, allocated: 10, reserved: 5, available: 85, checkedAt: new Date().toISOString() }),
+    get: vi.fn().mockReturnValue(record),
     reserveCapacity: vi.fn().mockReturnValue(record),
     releaseCapacity: vi.fn().mockReturnValue(record),
     ...overrides,
   } as unknown as GatewayFleetManager & {
-    getCapacity: ReturnType<typeof vi.fn>;
+    get: ReturnType<typeof vi.fn>;
     reserveCapacity: ReturnType<typeof vi.fn>;
     releaseCapacity: ReturnType<typeof vi.fn>;
   };
@@ -649,12 +653,12 @@ describe('GatewayRegistrySelectionPlane — capacity provisioning', () => {
       updatedAt: new Date().toISOString(),
     };
     const manager = {
-      getCapacity: vi.fn().mockReturnValue({ limit: 100, allocated: 10, reserved: 5, available: 85, checkedAt: new Date().toISOString() }),
+      get: vi.fn().mockReturnValue(record),
       reserveCapacity: vi.fn().mockReturnValue(record),
       releaseCapacity: vi.fn().mockReturnValue(record),
       ...overrides,
     } as GatewayFleetManager & {
-      getCapacity: ReturnType<typeof vi.fn>;
+      get: ReturnType<typeof vi.fn>;
       reserveCapacity: ReturnType<typeof vi.fn>;
       releaseCapacity: ReturnType<typeof vi.fn>;
     };
@@ -878,7 +882,7 @@ describe('GatewayRegistrySelectionPlane — capacity provisioning', () => {
 
   it('uses real capacity evidence in evaluation', async () => {
     const fleetManager = createFleetManager({
-      getCapacity: vi.fn().mockReturnValue({ limit: 100, allocated: 50, reserved: 10, available: 40, checkedAt: new Date().toISOString() }),
+      get: vi.fn().mockReturnValue({ capacity: { limit: 100, allocated: 50, reserved: 10, available: 40, checkedAt: new Date().toISOString() } }),
     });
     const plane = new GatewayRegistrySelectionPlane(
       createMockConnectivity(),
@@ -888,7 +892,7 @@ describe('GatewayRegistrySelectionPlane — capacity provisioning', () => {
 
     const decision = await plane.evaluate();
 
-    expect(fleetManager.getCapacity).toHaveBeenCalledWith('gw-1');
+    expect(fleetManager.get).toHaveBeenCalledWith('gw-1');
     const candidate = decision.candidates.find((c) => c.gatewayId === 'gw-1');
     // The gateway has 60% utilization (50+10)/100, so it should still be eligible but ranked lower
     expect(candidate).toBeDefined();
@@ -896,7 +900,7 @@ describe('GatewayRegistrySelectionPlane — capacity provisioning', () => {
 
   it('uses real capacity evidence in probeAndEvaluate', async () => {
     const fleetManager = createFleetManager({
-      getCapacity: vi.fn().mockReturnValue({ limit: 100, allocated: 50, reserved: 10, available: 40, checkedAt: new Date().toISOString() }),
+      get: vi.fn().mockReturnValue({ capacity: { limit: 100, allocated: 50, reserved: 10, available: 40, checkedAt: new Date().toISOString() } }),
     });
     const probe: GatewayHealthProbe = {
       probe: vi.fn().mockResolvedValue({ reachable: true, evidence: 'transport', latencyMs: 5 }),
@@ -919,7 +923,7 @@ describe('GatewayRegistrySelectionPlane — capacity provisioning', () => {
 
     const decision = await plane.probeAndEvaluate();
 
-    expect(fleetManager.getCapacity).toHaveBeenCalledWith('gw-1');
+    expect(fleetManager.get).toHaveBeenCalledWith('gw-1');
     const candidate = decision.candidates.find((c) => c.gatewayId === 'gw-1');
     expect(candidate).toBeDefined();
   });
@@ -1511,5 +1515,21 @@ describe('GatewayRegistrySelectionPlane — capacity provisioning', () => {
       expect(establishmentError.compensationResult.errors.length).toBeGreaterThanOrEqual(0);
       expect(establishmentError.message).toContain('compensation');
     });
+  });
+});
+
+describe('gateway capacity from the real fleet manager', () => {
+  // Hand-written mocks once agreed with a method the class never had; use the class itself.
+  it('evaluates against InMemoryGatewayFleetManager without a hand-written stand-in', async () => {
+    const registry = new InMemoryGatewayRegistry();
+    const fleetManager = new InMemoryGatewayFleetManager(registry);
+    const plane = new GatewayRegistrySelectionPlane(
+      createMockConnectivity(),
+      baseOptions({ registry, fleetManager }),
+    );
+    await plane.synchronize();
+
+    await expect(plane.evaluate()).resolves.toMatchObject({ candidates: [{ gatewayId: 'gw-1' }] });
+    expect(fleetManager.get('gw-1')?.capacity.limit).toBe(1);
   });
 });

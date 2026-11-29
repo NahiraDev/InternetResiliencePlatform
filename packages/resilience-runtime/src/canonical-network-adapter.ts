@@ -128,6 +128,12 @@ export interface CanonicalGatewaySelectionPlane {
   apply(gatewayId: string, context?: RuntimeContext): Promise<CanonicalGatewayApplyResult>;
   /** Reverts an established gateway (source switch, route and tunnel). */
   rollback?(gatewayId: string): Promise<boolean>;
+  /** Re-proves an established gateway: tunnel health and the external destination through it. */
+  verify?(gatewayId: string, context?: RuntimeContext): Promise<boolean>;
+  /** Confirms a verified gateway so that a restart keeps it instead of reverting it. */
+  commit?(gatewayId: string): Promise<void>;
+  /** Proves from observed state that nothing of the last establishment is left behind. */
+  verifyRollback?(gatewayId: string): Promise<boolean>;
 }
 
 export interface CanonicalDestinationOutcome {
@@ -198,6 +204,9 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
   private readonly appliedRoutePlans = new Map<string, RoutePlan>();
   private readonly rolledBackRoutePlans = new Map<string, RoutePlan>();
   private readonly appliedGateways = new Map<string, CanonicalGatewayApplyResult>();
+  /** Gateways whose establishment was started, whether or not it succeeded. */
+  private readonly attemptedGateways = new Map<string, string>();
+  private readonly previousSources = new Map<string, string>();
 
   readonly descriptor: RuntimeAdapterDescriptor = {
     adapterId: 'canonical-network-control-plane',
@@ -267,10 +276,14 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
                 ? await gatewaySelection.probeAndEvaluate()
                 : await gatewaySelection.evaluate();
             if (!decision.selectedGatewayId)
-              return createAdapterExecution(plan, context, false, 'failed');
+              return {
+                ...createAdapterExecution(plan, context, false, 'failed'),
+                error: decision.reason,
+              };
             const current = this.controlPlane.connectivity.getActiveSource()?.sourceId;
             // The gateway is always established, even when it is already the active source: a
             // gateway must never be reported operational merely because a source was selected.
+            this.attemptedGateways.set(plan.selectedAction.id, decision.selectedGatewayId);
             const applied = await gatewaySelection.apply(decision.selectedGatewayId, context);
             this.appliedGateways.set(plan.selectedAction.id, applied);
             const execution = createAdapterExecution(plan, context, false, 'success');
@@ -302,6 +315,7 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
           const selected = evaluation.selected?.source;
           if (!selected) return createAdapterExecution(plan, context, false, 'failed');
           const current = evaluation.current?.sourceId;
+          if (current !== undefined) this.previousSources.set(plan.selectedAction.id, current);
           if (selected.sourceId !== current)
             await this.controlPlane.connectivity.switchSource(selected.sourceId);
           const execution = createAdapterExecution(plan, context, false, 'success');
@@ -409,6 +423,12 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
             return createAdapterVerification(plan, context, 'failed');
           if (!applied.egressVerified)
             return createAdapterVerification(plan, context, 'failed');
+          const gatewaySelection = this.controlPlane.gatewaySelection;
+          if (gatewaySelection.verify) {
+            // The gateway plane proves its own tunnel and its own configured destination.
+            const proven = await gatewaySelection.verify(selectedGatewayId, context);
+            return createAdapterVerification(plan, context, proven ? 'success' : 'failed');
+          }
           if (applied.tunnelId) {
             const tunnelHealthy = await this.controlPlane.tunnel
               ?.verify(applied.tunnelId)
@@ -497,8 +517,37 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
+  async commit(plan: ActionPlan, context: RuntimeContext): Promise<void> {
+    if (context.mode !== 'live') return;
+    const applied = this.appliedGateways.get(plan.selectedAction.id);
+    if (applied) await this.controlPlane.gatewaySelection?.commit?.(applied.gatewayId);
+  }
+
+  /** The gateway plane, when it can prove its own rollback for this failover plan. */
+  private provableGatewayPlane(plan: ActionPlan): CanonicalGatewaySelectionPlane | undefined {
+    const intent = plan.selectedAction.intent;
+    if (intent !== 'connectivity_failover' && intent !== 'provider_switch') return undefined;
+    const gatewaySelection = this.controlPlane.gatewaySelection;
+    return gatewaySelection?.configured && gatewaySelection.rollback && gatewaySelection.verifyRollback
+      ? gatewaySelection
+      : undefined;
+  }
+
   async verifyRollback(plan: ActionPlan, context: RuntimeContext): Promise<ActionVerification> {
     if (context.mode !== 'live') return createAdapterVerification(plan, context, 'success');
+    const gatewayPlane = this.provableGatewayPlane(plan);
+    if (gatewayPlane) {
+      const gatewayId = this.attemptedGateways.get(plan.selectedAction.id);
+      // No establishment was started, so there is nothing that could have been left behind.
+      if (gatewayId === undefined) return createAdapterVerification(plan, context, 'success');
+      try {
+        const proven = await gatewayPlane.verifyRollback!(gatewayId);
+        if (proven) this.attemptedGateways.delete(plan.selectedAction.id);
+        return createAdapterVerification(plan, context, proven ? 'success' : 'failed');
+      } catch {
+        return createAdapterVerification(plan, context, 'failed');
+      }
+    }
     if (plan.selectedAction.intent === 'route_change') {
       // A rollback is proven by the system's own state, not by the rollback call returning.
       const routePlan = this.rolledBackRoutePlans.get(plan.selectedAction.id);
@@ -518,12 +567,28 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
   async rollback(plan: ActionPlan, context: RuntimeContext): Promise<ActionExecution> {
     if (context.mode !== 'live') return createAdapterExecution(plan, context, true);
 
+    const gatewayPlane = this.provableGatewayPlane(plan);
+    if (gatewayPlane) {
+      const gatewayId = this.attemptedGateways.get(plan.selectedAction.id);
+      if (gatewayId === undefined) return createAdapterExecution(plan, context, false, 'success');
+      try {
+        // The gateway plane owns the source, the route and the tunnel it established.
+        const reverted = await gatewayPlane.rollback!(gatewayId);
+        if (reverted) this.appliedGateways.delete(plan.selectedAction.id);
+        return createAdapterExecution(plan, context, false, reverted ? 'success' : 'failed');
+      } catch {
+        return createAdapterExecution(plan, context, false, 'failed');
+      }
+    }
+
     if (
       plan.selectedAction.intent === 'connectivity_failover' ||
       plan.selectedAction.intent === 'provider_switch'
     ) {
       try {
-        const previousSourceId = plan.selectedAction.metadata.previousSourceId;
+        const previousSourceId =
+          plan.selectedAction.metadata.previousSourceId ??
+          this.previousSources.get(plan.selectedAction.id);
         if (typeof previousSourceId !== 'string')
           return createAdapterExecution(plan, context, false, 'failed');
         // The gateway transition owns the tunnel and the route as well as the source switch, so

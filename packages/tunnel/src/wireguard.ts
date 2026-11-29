@@ -271,6 +271,63 @@ export class WireGuardProvider implements TunnelProvider {
       throw sanitizeWireGuardError(error);
     }
   }
+  async adopt(tunnel: Tunnel): Promise<TunnelConnection> {
+    this.assertTunnel(tunnel);
+    const peers = await this.existingPeers();
+    if (peers === undefined)
+      throw tunnelErrors.state(`WireGuard interface ${this.interfaceName} does not exist`);
+    if (peers.length !== 1 || peers[0] !== this.peer.publicKey)
+      throw tunnelErrors.configuration(
+        `WireGuard interface ${this.interfaceName} is not configured with the expected peer`,
+      );
+    const connectedAt = new Date().toISOString();
+    const connectionId = `wg-conn-${randomUUID()}`;
+    this.runtime.set(tunnel.id, { interfaceName: this.interfaceName, connectionId, connectedAt });
+    return {
+      id: connectionId,
+      tunnelId: tunnel.id,
+      state: 'connected',
+      establishedAt: connectedAt,
+      statistics: {
+        bytesSent: 0,
+        bytesReceived: 0,
+        packetsSent: 0,
+        packetsReceived: 0,
+        handshakeCount: 0,
+        reconnectCount: 0,
+        uptimeMs: 0,
+      },
+    };
+  }
+  async discardOrphan(): Promise<boolean> {
+    const peers = await this.existingPeers();
+    if (peers === undefined) return false;
+    // No peer at all means the process died between creating and configuring the interface.
+    if (peers.some((key) => key !== this.peer.publicKey))
+      throw tunnelErrors.configuration(
+        `WireGuard interface ${this.interfaceName} has a foreign peer; it is left untouched`,
+      );
+    await this.runIp(['link', 'del', 'dev', this.interfaceName]);
+    return true;
+  }
+  /** Peers of the managed interface name; undefined when no such interface exists. */
+  private async existingPeers(): Promise<string[] | undefined> {
+    const link = await this.commandRunner.run(
+      IP_COMMAND,
+      ['link', 'show', 'dev', this.interfaceName],
+      { timeoutMs: this.commandTimeoutMs },
+    );
+    if (link.exitCode !== 0) {
+      if (/does not exist|cannot find device/i.test(link.stderr)) return undefined;
+      throw new Error(link.stderr || 'WireGuard interface lookup failed');
+    }
+    const show = await this.commandRunner.run(WG_COMMAND, ['show', this.interfaceName, 'peers'], {
+      timeoutMs: this.commandTimeoutMs,
+    });
+    if (show.exitCode !== 0)
+      throw tunnelErrors.configuration(`${this.interfaceName} is not a WireGuard interface`);
+    return show.stdout.split(/\s+/).filter(Boolean);
+  }
   async disconnect(connection: TunnelConnection, _timeoutMs: number): Promise<void> {
     const entry = [...this.runtime.entries()].find(
       ([, value]) => value.connectionId === connection.id,

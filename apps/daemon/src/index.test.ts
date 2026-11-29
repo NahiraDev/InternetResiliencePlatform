@@ -62,8 +62,13 @@ describe('RuntimeDaemonHost', () => {
     process.env.IRP_GATEWAY_SELECTION_ENABLED = '1';
     process.env.IRP_TUNNEL_ENABLED = '1';
     const host = createRuntimeDaemonHost();
-    expect(host.gatewaySelection.configured).toBe(true);
-    expect(host.tunnelPlane.configured).toBe(false);
+    // Asking is not configuring: without a tunnel, trusted sources and a destination there is no
+    // gateway plane, and health says which of those is missing.
+    const health = await host.health();
+    expect(health.gatewaySelection).toMatchObject({ requested: true, configured: false });
+    expect(health.tunnel).toMatchObject({ requested: true, configured: false, connected: false });
+    expect(health.configurationErrors.join('; ')).toMatch(/tunnel: |gateway selection: /);
+    expect(host.gatewaySelection).toBeUndefined();
     expect(host.plugins.isRunning).toBe(false);
     await host.plugins.start();
     expect(host.plugins.isRunning).toBe(true);
@@ -327,4 +332,13 @@ describe('control port before startup completes', () => {
     await expect(port.cycle('safe')).resolves.toBeDefined();
     await host.stop();
   }, 60_000);
+});
+
+describe('daemon network composition', () => {
+  it('hands the runtime the Linux composition itself, with no second tunnel or gateway object', () => {
+    const host = createRuntimeDaemonHost();
+    expect(host.networkControlPlane).toBe(host.linuxPlane?.controlPlane);
+    expect(host.tunnelPlane).toBe(host.linuxPlane?.wireGuard?.controlPlane);
+    expect(host.gatewaySelection).toBe(host.linuxPlane?.gatewayPlane);
+  });
 });
