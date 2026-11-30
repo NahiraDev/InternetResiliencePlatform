@@ -1,3 +1,14 @@
+## [0.3.0-prerelease] — 2026-11-30 08:49 UTC
+
+### Verified
+- Continuous re-verification of Linux end-user path: `scripts/verify-linux-prerelease.sh` green.
+- systemd User=irp least-privilege, fail-closed host trust, PrivilegedMutationBoundary sole mutation path, honest status surfaces, self-contained packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and status.
+
+### Notes
+- Still prerelease / developer-preview. Not production-certified.
+- PR #567 open for repository owner approval.
+
 ## [0.3.0-prerelease] — 2026-11-30 07:40 UTC
 
 ### Verified
