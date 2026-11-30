@@ -1,3 +1,18 @@
+## Autonomous engineer checkpoint (2026-11-30 07:11 +0330 / ~03:41 UTC) — live state review; Linux prerelease PR #567 checks mostly green, Vercel blocked; Phase 150 remains PARTIAL
+
+- Starting base SHA: `a5765ecc9276da5b418a858361cb18b0be319a50` (origin/main)
+- Inspected open PR #567 (release/linux-enduser-ready, head `f61fe38f7c81959bbdd8e5f772f182d59e077cad`): 16 check runs, majority success (Validate repository, Architecture contract, Linux primary device, Debian 13 install under systemd, Build irp-daemon .deb, network-namespace E2E, Dependency Review, platform clients, code analysis). Combined status failure due to Vercel deployments blocked. mergeable_state: unstable. No reviews requested/approved yet.
+- Phase documents 94–150 present on main. Phase 150 certification (`packages/resilience-runtime/src/scale/certification.ts`) implemented as pure derived-verdict function; unit tests in phase-146-150-scale.test.ts cover missing CI → PARTIAL, violated invariants → NOT-READY, stale drills. Status remains PARTIAL pending exact-SHA CI evidence and external runtime/production validation.
+- Confirmed no second control plane; ResilienceRuntime remains sole production mutation authority.
+- Remaining blockers (explicit):
+  - Linux runtime soak / external validation evidence (#323)
+  - PostgreSQL production deployment evidence (#410/#411)
+  - exact-SHA CI cleanliness / full Phase 150 evidence
+  - DNS write under non-root User=irp (intentionally disabled)
+  - Planned capacity provisioning (#463)
+- Honest status: **prerelease / developer-preview only**. Not production-certified. Verdict remains PENDING/BLOCKED for full Phase 150.
+- Next: Await owner review/approval on PR #567; continue independent evidence collection or implementable gaps where capacity allows. Do not declare completion.
+
 ## Autonomous engineer checkpoint (2026-11-28 21:40 UTC) — self-contained daemon packaging integrated; Linux end-user path ready for owner approval
 
 - Starting base SHA: `d6fa748f4526a75845b30c6aa1bdf5e9335cd614` (origin/main)
