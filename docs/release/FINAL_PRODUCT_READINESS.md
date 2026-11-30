@@ -6,7 +6,7 @@ Date: 2026-11-28. The assessment changed no application code. The P0-3 section w
 
 **Update (P0-3):** a fix is verified on PR #566 and is not merged, so P0-3 is still open on `main`. See [P0-3 fix evidence](#p0-3-fix-evidence-pr-566).
 
-**Update (2026-11-29, Linux gateway execution):** a change on the local branch `fix/linux-canonical-runtime-composition`, not pushed and not merged, connects Linux gateway and tunnel execution to the canonical runtime and verifies it in network namespaces with userspace WireGuard. The assessment below still describes `main`. See [Linux execution](../architecture/gateway-and-tunnel-architecture.md#linux-execution-through-the-canonical-runtime) for evidence and remaining blockers. It does not close any item.
+**Update (2026-11-30, Linux gateway execution):** a change on branch `fix/linux-canonical-runtime-composition`, pushed and not merged, connects Linux gateway and tunnel execution to the canonical runtime and verifies it in network namespaces with userspace WireGuard. The assessment below still describes `main`. See [Linux execution](../architecture/gateway-and-tunnel-architecture.md#linux-execution-through-the-canonical-runtime) for evidence and remaining blockers. It does not close any item.
 
 ## 0. Scope and method
 
