@@ -50,6 +50,11 @@ export interface RuntimeAdapter {
    * rollback of a mutation that failed verification.
    */
   verifyRollback?(plan: ActionPlan, context: RuntimeContext): Promise<ActionVerification>;
+  /**
+   * Makes a verified mutation durable. Called by the privileged boundary in its commit phase,
+   * only after `verify` succeeded; a throw is a failed commit and the mutation is compensated.
+   */
+  commit?(plan: ActionPlan, context: RuntimeContext): Promise<void>;
 }
 export class RuntimeAdapterRegistry {
   private readonly adapters = new Map<string, RuntimeAdapter>();

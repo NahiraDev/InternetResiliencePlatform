@@ -11,18 +11,17 @@ import {
   parseDestination,
   pathFailureDomains,
   type NetworkPath,
+  type RoutingDestination,
 } from '@irp/routing';
-import { TunnelProviderRegistry } from '@irp/tunnel';
 import {
   createLinuxNetworkControlPlane,
   LinuxObservationProvider,
-  createLinuxWireGuardIntegrationFromEnvironment,
-  readLinuxGatewaySelectionEnvironment,
-  createLinuxDestinationVerifier,
+  readLinuxNetworkingEnvironment,
+  type LinuxNetworkingEnvironment,
+  type LinuxRecoveryReport,
 } from '@irp/linux-client';
 import {
   BoundedClosedLoopController,
-  GatewayRegistrySelectionPlane,
   CanonicalDecisionProvider,
   createCanonicalRuntime,
   type Observation,
@@ -37,7 +36,7 @@ import {
   PostgresIncidentStore,
   type DecisionStore,
   type IncidentStore,
-  TunnelRegistryControlPlane,
+  type CanonicalNetworkControlPlane,
   type ClosedLoopOptions,
   type PathStrategyEvidence,
   type RuntimeContext,
@@ -75,61 +74,6 @@ const configuredDestination = configuredDestinationUrl
     })()
   : undefined;
 
-// ── WireGuard integration from environment (only when explicitly enabled) ────
-const wireGuardIntegration =
-  process.env.IRP_TUNNEL_ENABLED === '1'
-    ? (() => {
-        try {
-          return createLinuxWireGuardIntegrationFromEnvironment(process.env);
-        } catch {
-          return undefined;
-        }
-      })()
-    : undefined;
-
-// ── Gateway selection environment (only when a tunnel is available) ──────────
-const gatewaySelectionEnv = wireGuardIntegration
-  ? (() => {
-      try {
-        return readLinuxGatewaySelectionEnvironment(process.env);
-      } catch {
-        return { enabled: false, trustedSourceIds: [], destination: undefined };
-      }
-    })()
-  : { enabled: false, trustedSourceIds: [], destination: undefined };
-
-// ── Destination probe + canonical verifyDestination from IRP_DESTINATION_URL ─
-const destinationProbeConfig = process.env.IRP_DESTINATION_URL
-  ? (() => {
-      try {
-        const url = new URL(process.env.IRP_DESTINATION_URL);
-        return {
-          port: url.port ? Number(url.port) : 443,
-          timeoutMs: 5000,
-        };
-      } catch {
-        return undefined;
-      }
-    })()
-  : undefined;
-
-const canonicalExtensions = process.env.IRP_DESTINATION_URL
-  ? (() => {
-      try {
-        const url = new URL(process.env.IRP_DESTINATION_URL);
-        return {
-          destination: parseDestination(url.hostname),
-          verifyDestination: createLinuxDestinationVerifier({
-            port: url.port ? Number(url.port) : 443,
-            timeoutMs: 5000,
-          }),
-        };
-      } catch {
-        return undefined;
-      }
-    })()
-  : undefined;
-
 /** Longest the daemon waits for a running cycle to finish before exiting. */
 const SHUTDOWN_DRAIN_MS = 20_000;
 
@@ -149,34 +93,60 @@ export class RuntimeDaemonHost {
     probeHostFacts(),
   );
   /**
-   * On Linux the daemon observes and routes through the real host composition: interface and
-   * route discovery via iproute2, route mutation through the kernel contract (only when live
-   * mutation is explicitly enabled) and an on-disk rollback journal. Other platforms keep an
-   * empty manager, which reports "no sources" rather than inventing any.
+   * Tunnel and gateway configuration, read once. Anything requested but not configurable is kept
+   * as an error and reported by health; it is never silently treated as "not requested".
    */
-  private readonly linuxPlane =
+  readonly networking: LinuxNetworkingEnvironment =
+    process.platform === 'linux' ? readLinuxNetworkingEnvironment(process.env) : { errors: [] };
+  readonly dnsProviders = createAllBuiltinProviders();
+  readonly dns = new IntelligentDnsEngine(this.dnsProviders, {
+    check: async (provider) => provider.health(),
+  });
+  readonly destinationProbe = configuredDestinationUrl
+    ? new HttpAvailabilityProbe({ url: configuredDestinationUrl, timeoutMs: 5_000 })
+    : undefined;
+  /** The ports every host adds to the network control plane. */
+  private readonly canonicalExtensions = {
+    dns: {
+      engine: this.dns,
+      getActiveProviderId: () => this.dns.status().activeProviderId,
+      applyProvider: async (provider: { id: string }) => this.applyDnsProvider(provider.id),
+    },
+    ...(configuredDestination
+      ? { destination: parseDestination(configuredDestination.hostname) }
+      : {}),
+    verifyDestination: async (destination: RoutingDestination) =>
+      this.verifyRoutedDestination(destination),
+  };
+  /**
+   * On Linux this one composition owns connectivity, routing, tunnel and gateway selection:
+   * interface and route discovery via iproute2, route mutation through the kernel contract (only
+   * when live mutation is explicitly enabled) and on-disk rollback records. Other platforms keep
+   * empty managers, which report "no sources" rather than inventing any.
+   */
+  readonly linuxPlane =
     process.platform === 'linux'
       ? createLinuxNetworkControlPlane({
           enableLiveRouteMutation: this.authorization.liveActive,
           registerStarlink: process.env.IRP_STARLINK_ENABLED === '1',
           ...(this.stateDirectory ? { stateDirectory: this.stateDirectory } : {}),
-          ...(wireGuardIntegration
-            ? {
-                gatewaySelection: {
-                  tunnel: wireGuardIntegration,
-                  trustedSourceIds: gatewaySelectionEnv.trustedSourceIds,
-                  ...(gatewaySelectionEnv.destination
-                    ? { destination: gatewaySelectionEnv.destination }
-                    : {}),
-                },
-              }
+          ...(this.networking.wireGuard ? { wireGuard: this.networking.wireGuard } : {}),
+          ...(this.networking.gatewaySelection
+            ? { gatewaySelection: this.networking.gatewaySelection }
             : {}),
-          ...(destinationProbeConfig ? { destinationProbe: destinationProbeConfig } : {}),
-          ...(canonicalExtensions ? { canonicalExtensions } : {}),
+          canonicalExtensions: this.canonicalExtensions,
         })
       : undefined;
   readonly connectivity = this.linuxPlane?.connectivity ?? new ConnectivityManager();
   readonly routing = this.linuxPlane?.routing ?? new RoutingEngine();
+  readonly networkControlPlane: CanonicalNetworkControlPlane = this.linuxPlane?.controlPlane ?? {
+    connectivity: this.connectivity,
+    routing: this.routing,
+    ...this.canonicalExtensions,
+  };
+  /** The configured tunnel; absent when none is configured. */
+  readonly tunnelPlane = this.linuxPlane?.wireGuard?.controlPlane;
+  readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
   private readonly dnsJournal = new DnsRestoreJournal(
     this.stateDirectory ? join(this.stateDirectory, 'dns-original.json') : undefined,
     async (file, args) => execFileAsync(file, [...args], { timeout: 5_000, maxBuffer: 64 * 1024 }),
@@ -236,24 +206,12 @@ export class RuntimeDaemonHost {
       ? new FileIncidentStore(join(this.stateDirectory, 'incidents.jsonl'))
       : undefined;
   }
-  routeRecovery: Awaited<ReturnType<NonNullable<typeof this.linuxPlane>['routeExecutor']['recoverInterrupted']>> | undefined;
+  routeRecovery: LinuxRecoveryReport['routes'];
+  gatewayRecovery: LinuxRecoveryReport['gateway'];
   /** Logical customer device ID → network source ID mapping. */
   private readonly deviceSessions = new Map<string, string>();
   private controlServer: ControlServer | undefined;
-  readonly dnsProviders = createAllBuiltinProviders();
-  readonly dns = new IntelligentDnsEngine(this.dnsProviders, {
-    check: async (provider) => provider.health(),
-  });
   readonly observer = new LinuxObservationProvider(this.connectivity);
-  readonly tunnelPlane = new TunnelRegistryControlPlane(new TunnelProviderRegistry(), {
-    enabled: process.env.IRP_TUNNEL_ENABLED === '1',
-  });
-  readonly gatewaySelection = new GatewayRegistrySelectionPlane(this.connectivity, {
-    enabled: process.env.IRP_GATEWAY_SELECTION_ENABLED === '1',
-  });
-  readonly destinationProbe = configuredDestinationUrl
-    ? new HttpAvailabilityProbe({ url: configuredDestinationUrl, timeoutMs: 5_000 })
-    : undefined;
   readonly decisionProvider = new CanonicalDecisionProvider(undefined, {
     pathEvidence: {
       evaluate: async (context) => this.evaluatePathEvidence(context),
@@ -261,54 +219,13 @@ export class RuntimeDaemonHost {
   });
   readonly composition = createCanonicalRuntime({
     executionMode: 'real',
-    observationProviders: [this.observer],
+    observationProviders: [this.observer, ...(this.linuxPlane?.observationProviders ?? [])],
     runtimeId: 'daemon-runtime',
     hostTrust: this.authorization.trust,
     decisionProvider: this.decisionProvider,
     ...(this.decisionStore ? { decisionStore: this.decisionStore } : {}),
     ...(this.incidentStore ? { incidentStore: this.incidentStore } : {}),
-    networkControlPlane: {
-      connectivity: this.connectivity,
-      routing: this.routing,
-      dns: {
-        engine: this.dns,
-        getActiveProviderId: () => this.dns.status().activeProviderId,
-        applyProvider: async (provider) => this.applyDnsProvider(provider.id),
-      },
-      tunnel: this.tunnelPlane,
-      gatewaySelection: this.gatewaySelection,
-      ...(configuredDestination
-        ? { destination: parseDestination(configuredDestination.hostname) }
-        : {}),
-      verifyDestination: async (destination, _context) => {
-        if (!this.destinationProbe || !configuredDestination)
-          return { status: 'unknown' as const, reason: 'IRP_DESTINATION_URL is not configured' };
-        if (destination.kind === 'hostname' && destination.value !== configuredDestination.hostname)
-          return {
-            status: 'failed' as const,
-            reason: 'destination is outside configured probe scope',
-          };
-        const controller = new AbortController();
-        try {
-          const result = await withOperationTimeout(
-            'destination-probe',
-            this.destinationProbe.execute({
-              signal: controller.signal,
-              now: () => new Date().toISOString(),
-            }),
-            5_000,
-            controller.signal,
-          );
-          return {
-            status: result.success ? ('reachable' as const) : ('failed' as const),
-            latencyMs: result.latencyMs,
-            ...(result.error ? { reason: result.error } : {}),
-          };
-        } finally {
-          controller.abort();
-        }
-      },
-    },
+    networkControlPlane: this.networkControlPlane,
   });
   readonly runtime = this.composition.runtime;
   readonly plugins = new PluginHost([]);
@@ -373,10 +290,9 @@ export class RuntimeDaemonHost {
     };
 
     // Create kill switch adapter that wraps the tunnel's nftables kill switch
-    const tunnelKillSwitch = this.tunnelPlane.configured
-      ? this.tunnelPlane.getKillSwitch()
-      : undefined;
-    this.killSwitchAdapter = tunnelKillSwitch
+    const tunnelPlane = this.tunnelPlane;
+    const tunnelKillSwitch = tunnelPlane?.configured ? tunnelPlane.getKillSwitch() : undefined;
+    this.killSwitchAdapter = tunnelKillSwitch && tunnelPlane
       ? {
           prepare: async () => {
             const status = await tunnelKillSwitch.status('daemon-tunnel');
@@ -385,7 +301,7 @@ export class RuntimeDaemonHost {
             return 'unavailable' as const;
           },
           enable: async () => {
-            const activeTunnel = this.tunnelPlane.activeTunnel;
+            const activeTunnel = tunnelPlane.activeTunnel;
             if (activeTunnel) {
               await tunnelKillSwitch.enable(activeTunnel);
               return 'enabled' as const;
@@ -393,7 +309,7 @@ export class RuntimeDaemonHost {
             return 'failed' as const;
           },
           disable: async () => {
-            const activeTunnel = this.tunnelPlane.activeTunnel;
+            const activeTunnel = tunnelPlane.activeTunnel;
             if (activeTunnel) {
               await tunnelKillSwitch.disable(activeTunnel);
               return 'disabled' as const;
@@ -401,7 +317,7 @@ export class RuntimeDaemonHost {
             return 'unavailable' as const;
           },
           status: async () => {
-            const activeTunnel = this.tunnelPlane.activeTunnel;
+            const activeTunnel = tunnelPlane.activeTunnel;
             if (activeTunnel) {
               const status = await tunnelKillSwitch.status(activeTunnel);
               if (status === 'enabled') return 'enabled' as const;
@@ -411,7 +327,7 @@ export class RuntimeDaemonHost {
             return 'disabled' as const;
           },
           validate: async () => {
-            const activeTunnel = this.tunnelPlane.activeTunnel;
+            const activeTunnel = tunnelPlane.activeTunnel;
             if (!activeTunnel) return false;
             const status = await tunnelKillSwitch.status(activeTunnel);
             return status === 'enabled';
@@ -578,6 +494,35 @@ export class RuntimeDaemonHost {
       ],
     };
   }
+  /** Destination verification for route and failover changes, scoped to the configured URL. */
+  private async verifyRoutedDestination(destination: RoutingDestination) {
+    if (!this.destinationProbe || !configuredDestination)
+      return { status: 'unknown' as const, reason: 'IRP_DESTINATION_URL is not configured' };
+    if (destination.kind === 'hostname' && destination.value !== configuredDestination.hostname)
+      return {
+        status: 'failed' as const,
+        reason: 'destination is outside configured probe scope',
+      };
+    const controller = new AbortController();
+    try {
+      const result = await withOperationTimeout(
+        'destination-probe',
+        this.destinationProbe.execute({
+          signal: controller.signal,
+          now: () => new Date().toISOString(),
+        }),
+        5_000,
+        controller.signal,
+      );
+      return {
+        status: result.success ? ('reachable' as const) : ('failed' as const),
+        latencyMs: result.latencyMs,
+        ...(result.error ? { reason: result.error } : {}),
+      };
+    } finally {
+      controller.abort();
+    }
+  }
   private async applyDnsProvider(providerId: string): Promise<void> {
     const provider = this.dnsProviders.find((candidate) => candidate.id === providerId);
     if (!provider) throw new Error(`Unknown DNS provider: ${providerId}`);
@@ -683,20 +628,9 @@ export class RuntimeDaemonHost {
       await (this.incidentStore as { initialize: () => Promise<void> }).initialize();
     }
 
-    // Before anything observes or mutates: undo any route change that was issued but never
-    // verified because the previous process died. Failures are surfaced, not swallowed.
-    await this.restoreDns('startup-recovery');
-    if (this.linuxPlane) {
-      this.routeRecovery = await this.linuxPlane.routeExecutor.recoverInterrupted();
-      const r = this.routeRecovery;
-      if (r.rolledBack.length || r.failed.length || r.corrupt.length || r.pruned.length)
-        await this.runtime.events.emit('daemon.route-recovery', {
-          rolledBack: r.rolledBack,
-          failed: r.failed,
-          corrupt: r.corrupt,
-          pruned: r.pruned,
-        });
-    }
+    // Before anything observes or mutates: reconcile what a previous process left behind.
+    // Failures are surfaced, not swallowed.
+    await this.recoverInterruptedState();
 
     // Startup must remain observable even when the host has no network or a platform
     // probe hangs. Bound discovery and DNS evaluation independently and run them in
@@ -726,6 +660,43 @@ export class RuntimeDaemonHost {
       runStartupProbe('dns-evaluation', () => this.dns.evaluate()),
     ]);
     this.lifecycle = 'ready';
+  }
+  /**
+   * Undoes changes that were issued but never verified, and re-adopts a committed gateway. A
+   * simulation start changes nothing and leaves both records for a later start.
+   */
+  private async recoverInterruptedState(): Promise<void> {
+    for (const error of this.networking.errors) this.startupWarnings.push(`configuration: ${error}`);
+    const mayChangeHost = this.authorization.effectiveMode !== 'simulation';
+    if (mayChangeHost) await this.restoreDns('startup-recovery');
+    if (!this.linuxPlane) return;
+    try {
+      const recovery = await this.linuxPlane.recover({
+        recoverRoutes: mayChangeHost,
+        allowGatewayMutation: this.authorization.liveActive,
+      });
+      this.routeRecovery = recovery.routes;
+      this.gatewayRecovery = recovery.gateway;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.startupWarnings.push(`recovery: ${reason}`);
+      await this.runtime.events.emit('daemon.recovery-failed', { error: reason });
+      return;
+    }
+    const r = this.routeRecovery;
+    if (r && (r.rolledBack.length || r.failed.length || r.corrupt.length || r.pruned.length))
+      await this.runtime.events.emit('daemon.route-recovery', {
+        rolledBack: r.rolledBack,
+        failed: r.failed,
+        corrupt: r.corrupt,
+        pruned: r.pruned,
+      });
+    const gateway = this.gatewayRecovery;
+    if (gateway && gateway.outcome !== 'none') {
+      if (gateway.outcome === 'failed' || gateway.outcome === 'pending')
+        this.startupWarnings.push(`gateway recovery ${gateway.outcome}: ${gateway.reason ?? ''}`);
+      await this.runtime.events.emit('daemon.gateway-recovery', { ...gateway });
+    }
   }
   async start() {
     if (this.lifecycle === 'created') await this.initialize();
@@ -936,7 +907,7 @@ export class RuntimeDaemonHost {
             resolvers: dnsStatus.providers.map((p) => ({ id: p.provider.id, active: p.provider.id === dnsStatus.activeProviderId })),
             activeProviderId: dnsStatus.activeProviderId,
           },
-          tunnels: this.tunnelPlane.configured ? [{ id: this.tunnelPlane.activeTunnel ?? 'none', state: this.tunnelPlane.activeTunnel ? 'connected' : 'disconnected', type: 'tunnel' }] : [],
+          tunnels: this.tunnelPlane?.configured ? [{ id: this.tunnelPlane.activeTunnel ?? 'none', state: this.tunnelPlane.activeTunnel ? 'connected' : 'disconnected', type: 'tunnel' }] : [],
           providers: providers.map((p) => ({ id: p.id, type: 'provider', state: 'available' })),
           gateway: active ? { id: active.sourceId, gateway: active.gateway, interface: active.interfaceName } : null,
         };
@@ -970,7 +941,8 @@ export class RuntimeDaemonHost {
       (await this.runtime.whenIdle(SHUTDOWN_DRAIN_MS));
     if (!drained)
       await this.runtime.events.emit('daemon.shutdown-with-active-cycle', { waitedMs: SHUTDOWN_DRAIN_MS });
-    await this.restoreDns('shutdown');
+    // A committed gateway deliberately survives a service restart; the next start re-adopts it.
+    if (this.authorization.effectiveMode !== 'simulation') await this.restoreDns('shutdown');
     await this.plugins.stop();
     this.decisionStore?.close?.();
     this.incidentStore?.close?.();
@@ -1010,6 +982,39 @@ export class RuntimeDaemonHost {
     });
     return { ...health, failureClass };
   }
+  /** Requested, configured, selected, connected and operational are separate facts. */
+  private async networkingStatus() {
+    const plane = this.gatewaySelection;
+    const gateway = plane ? await plane.status() : undefined;
+    const activeTunnel = this.tunnelPlane?.activeTunnel;
+    const connected =
+      activeTunnel !== undefined &&
+      (await this.tunnelPlane?.verify(activeTunnel).catch(() => false)) === true;
+    return {
+      configurationErrors: [...this.networking.errors],
+      gatewaySelection: {
+        requested: this.networking.gatewaySelectionRequested ?? false,
+        configured: plane?.configured ?? false,
+        currentGatewayId: plane?.currentGatewayId,
+        gateways: plane?.gateways().length ?? 0,
+        trustedGatewayIds: gateway?.trustedGatewayIds ?? [],
+        selectedGatewayId: gateway?.selectedGatewayId,
+        connectedGatewayId: gateway?.connectedGatewayId,
+        operationalGatewayId: gateway?.operationalGatewayId,
+        committedGatewayId: gateway?.committedGatewayId,
+        lastVerification: gateway?.lastVerification,
+        unreconciled: gateway?.unreconciled,
+        unaddressableSources: gateway?.unaddressableSources ?? {},
+      },
+      tunnel: {
+        requested: process.env.IRP_TUNNEL_ENABLED === '1',
+        configured: this.tunnelPlane?.configured ?? false,
+        activeTunnel,
+        connected,
+      },
+    };
+  }
+
   async health() {
     return {
       releaseStatus: 'prerelease / developer-preview (not production-certified)',
@@ -1031,15 +1036,7 @@ export class RuntimeDaemonHost {
         providers: this.dnsProviders.map((provider) => provider.id),
         activeProviderId: this.dns.status().activeProviderId,
       },
-      gatewaySelection: {
-        configured: this.gatewaySelection.configured,
-        currentGatewayId: this.gatewaySelection.currentGatewayId,
-        gateways: this.gatewaySelection.gateways().length,
-      },
-      tunnel: {
-        configured: this.tunnelPlane.configured,
-        activeTunnel: this.tunnelPlane.activeTunnel,
-      },
+      ...(await this.networkingStatus()),
       plugins: this.plugins.status(),
       autoOptimization: { bound: true, enabled: this.autoOptimization.enabled },
       self: this.selfHealth(),
@@ -1067,6 +1064,7 @@ export class RuntimeDaemonHost {
         routeJournalEnabled: this.linuxPlane !== undefined && this.stateDirectory !== undefined,
         // Evidence from this process's startup recovery pass, not a promise about the future.
         lastStartupRouteRecovery: this.routeRecovery ?? null,
+        lastStartupGatewayRecovery: this.gatewayRecovery ?? null,
         dnsRestorePending: this.dnsJournal.pending(),
       },
       capabilities: this.runtime.capabilities(),
@@ -1075,7 +1073,7 @@ export class RuntimeDaemonHost {
   }
 
   private async buildSecurityStatus() {
-    const observed = this.buildObservedNetworkState();
+    const observed = await this.buildObservedNetworkState();
     const validation = await this.securityEngine.validateProtection({
       policy: this.trafficProtectionPolicy,
       observed,
@@ -1105,7 +1103,8 @@ export class RuntimeDaemonHost {
     };
   }
 
-  private buildObservedNetworkState(): ObservedNetworkState {
+  private async buildObservedNetworkState(): Promise<ObservedNetworkState> {
+    const activeTunnel = this.tunnelPlane?.activeTunnel;
     const activeSource = this.connectivity.getActiveSource();
     const activeInterfaces = activeSource?.interfaceName ? [activeSource.interfaceName] : [];
     const activeRoutes = activeSource
@@ -1114,7 +1113,7 @@ export class RuntimeDaemonHost {
             destination: '0.0.0.0/0',
             ...(activeSource.interfaceName !== undefined ? { interface: activeSource.interfaceName } : {}),
             route: activeSource.gateway ?? '',
-            tunnel: this.tunnelPlane.activeTunnel ?? '',
+            tunnel: activeTunnel ?? '',
             securityProfile: 'secure' as const,
             state: 'protected' as const,
             family: 'ipv4' as const,
@@ -1124,8 +1123,10 @@ export class RuntimeDaemonHost {
     const dnsStatus = this.dns.status();
     const dnsResolvers = dnsStatus.providers.map((p) => p.provider.id);
     const dnsTransport = dnsStatus.activeProviderId ?? 'unknown';
-    const tunnelState = this.tunnelPlane.activeTunnel ? 'connected' : 'disconnected';
-    const killSwitchState = this.tunnelPlane.activeTunnel ? 'enabled' : 'disabled';
+    const tunnelState = activeTunnel ? 'connected' : 'disconnected';
+    // An active tunnel says nothing about the kill switch: ask it.
+    const killSwitch = await this.killSwitchAdapter.status().catch(() => 'unavailable' as const);
+    const killSwitchState = killSwitch === 'unavailable' ? 'disabled' : killSwitch;
 
     const defaultRoute = activeRoutes[0] ?? {
       destination: '0.0.0.0/0',
@@ -1141,7 +1142,8 @@ export class RuntimeDaemonHost {
       activeRoutes,
       dnsResolvers,
       dnsTransport,
-      dnsThroughTunnel: this.tunnelPlane.activeTunnel !== undefined,
+      // Gateway and tunnel routes are split-tunnel; nothing here moves DNS into the tunnel.
+      dnsThroughTunnel: false,
       tunnelState,
       ipv4Enabled: true,
       ipv6Enabled: true,
@@ -1149,17 +1151,17 @@ export class RuntimeDaemonHost {
       timestamp: new Date().toISOString(),
     };
 
-    if (activeSource?.interfaceName !== undefined && defaultRoute && this.tunnelPlane.activeTunnel) {
-      return { ...baseObserved, dnsInterface: activeSource.interfaceName, defaultRoute, tunnelId: this.tunnelPlane.activeTunnel };
+    if (activeSource?.interfaceName !== undefined && defaultRoute && activeTunnel) {
+      return { ...baseObserved, dnsInterface: activeSource.interfaceName, defaultRoute, tunnelId: activeTunnel };
     }
     if (activeSource?.interfaceName !== undefined && defaultRoute) {
       return { ...baseObserved, dnsInterface: activeSource.interfaceName, defaultRoute };
     }
-    if (activeSource?.interfaceName !== undefined && this.tunnelPlane.activeTunnel) {
-      return { ...baseObserved, dnsInterface: activeSource.interfaceName, tunnelId: this.tunnelPlane.activeTunnel };
+    if (activeSource?.interfaceName !== undefined && activeTunnel) {
+      return { ...baseObserved, dnsInterface: activeSource.interfaceName, tunnelId: activeTunnel };
     }
-    if (defaultRoute && this.tunnelPlane.activeTunnel) {
-      return { ...baseObserved, defaultRoute, tunnelId: this.tunnelPlane.activeTunnel };
+    if (defaultRoute && activeTunnel) {
+      return { ...baseObserved, defaultRoute, tunnelId: activeTunnel };
     }
     if (activeSource?.interfaceName !== undefined) {
       return { ...baseObserved, dnsInterface: activeSource.interfaceName };
@@ -1167,8 +1169,8 @@ export class RuntimeDaemonHost {
     if (defaultRoute) {
       return { ...baseObserved, defaultRoute };
     }
-    if (this.tunnelPlane.activeTunnel) {
-      return { ...baseObserved, tunnelId: this.tunnelPlane.activeTunnel };
+    if (activeTunnel) {
+      return { ...baseObserved, tunnelId: activeTunnel };
     }
     return baseObserved;
   }
@@ -1199,6 +1201,8 @@ if (process.argv[1]?.endsWith('index.js')) {
     controlSocket: controlSocket ?? 'disabled',
     connectivitySources: host.connectivity.getAvailableSources().map((x) => x.sourceId),
     routeRecovery: host.routeRecovery ?? null,
+    gatewayRecovery: host.gatewayRecovery ?? null,
+    configurationErrors: host.networking.errors,
   });
   // Issue #11 / Phase 78: when IRP_LOOP_* is set, the production entrypoint
   // drives the canonical bounded closed loop. It is cooperative: SIGTERM/SIGINT

@@ -463,6 +463,11 @@ const toInternetEvidence = (batch: ObservationBatch): InternetEvidence => {
     ipv6Connectivity,
     gatewayReachable,
     internetReachable,
+    ...(batch.observations.some(
+      (item) => item.metric === 'destination_egress_reachable' && item.value === false,
+    )
+      ? { destinationEgressReachable: false }
+      : {}),
     qualityScore,
   };
 };

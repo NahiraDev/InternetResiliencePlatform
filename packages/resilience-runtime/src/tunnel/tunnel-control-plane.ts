@@ -119,6 +119,25 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     }
   }
 
+  /**
+   * Resumes management of a tunnel established by an earlier process. Reads host state only.
+   */
+  async adopt(configuration?: TunnelConfiguration): Promise<{ tunnelId: string }> {
+    if (!this.configured) throw new Error('Tunnel control plane is not configured');
+    if (this.managedTunnelId !== undefined) return { tunnelId: this.managedTunnelId };
+    const tunnel = await this.manager.configure(this.providerId!, configuration ?? this.configuration!);
+    await this.manager.adopt(tunnel.id);
+    this.managedTunnelId = tunnel.id;
+    this.activeTunnelId = tunnel.id;
+    return { tunnelId: tunnel.id };
+  }
+
+  /** Removes an unmanaged leftover of an interrupted establishment. */
+  async discardOrphan(): Promise<boolean> {
+    if (this.managedTunnelId !== undefined) throw new Error('A managed tunnel is not an orphan');
+    return (await this.provider?.discardOrphan?.()) ?? false;
+  }
+
   async rollback(): Promise<boolean> {
     const tunnelId = this.managedTunnelId;
     if (tunnelId === undefined) return true;

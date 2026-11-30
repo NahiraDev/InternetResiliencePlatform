@@ -19,6 +19,18 @@ export function analyzeInternetEvidence(
       now,
     );
   }
+  if (current.destinationEgressReachable === false) {
+    // A measured failure of the configured destination is egress evidence on its own: it does
+    // not depend on DNS or TLS samples (the destination may be an IP literal over plain TCP).
+    return recommendation(
+      'upstream_or_egress_issue',
+      'defer_to_decision_engine',
+      0.9,
+      'The configured destination is not reachable over the current path.',
+      ['destination-egress-unreachable'],
+      now,
+    );
+  }
   if (!current.internetReachable) {
     if (current.dnsLookupMs === null) {
       return recommendation(

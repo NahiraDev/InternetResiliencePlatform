@@ -640,7 +640,11 @@ export class LinuxRouteExecutor {
    * retention window are pruned. Failures are reported, never swallowed, and the entry is kept
    * so the next start retries.
    */
-  async recoverInterrupted(now: () => number = Date.now): Promise<RouteRecoveryReport> {
+  async recoverInterrupted(
+    now: () => number = Date.now,
+    /** Plan ids whose snapshot is still needed (an established gateway): never pruned. */
+    retain: ReadonlySet<string> = new Set(),
+  ): Promise<RouteRecoveryReport> {
     const { entries, corrupt } = this.journal.list();
     const rolledBack: string[] = [];
     const failed: { planId: string; error: string }[] = [];
@@ -648,7 +652,7 @@ export class LinuxRouteExecutor {
     const retention = this.options.verifiedRetentionMs ?? 24 * 60 * 60 * 1000;
     for (const entry of entries) {
       if (entry.state === 'verified') {
-        if (now() - Date.parse(entry.updatedAt) > retention) {
+        if (!retain.has(entry.planId) && now() - Date.parse(entry.updatedAt) > retention) {
           this.forget(entry.planId);
           pruned.push(entry.planId);
         }

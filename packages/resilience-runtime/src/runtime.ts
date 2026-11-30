@@ -339,7 +339,9 @@ export class ResilienceRuntime {
     const before = this.state.current();
     this.counters = { ...this.counters, cyclesTotal: this.counters.cyclesTotal + 1 };
     await this.events.emit('runtime.cycle.started', { correlationId: context.correlationId });
-    await this.state.transition('observing', context.correlationId);
+    // A recovered cycle already left the runtime observing again.
+    if (this.state.current() !== 'observing')
+      await this.state.transition('observing', context.correlationId);
     const observations = await new ObservationAggregator(this.providers).collect(context);
     context = createRuntimeContext({ ...context, observationSnapshot: observations });
     await this.events.emit('runtime.observation.updated', {

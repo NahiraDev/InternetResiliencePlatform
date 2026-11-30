@@ -6,6 +6,8 @@ Date: 2026-11-28. The assessment changed no application code. The P0-3 section w
 
 **Update (P0-3):** a fix is verified on PR #566 and is not merged, so P0-3 is still open on `main`. See [P0-3 fix evidence](#p0-3-fix-evidence-pr-566).
 
+**Update (2026-11-30, Linux gateway execution):** a change on branch `fix/linux-canonical-runtime-composition`, pushed and not merged, connects Linux gateway and tunnel execution to the canonical runtime and verifies it in network namespaces with userspace WireGuard. The assessment below still describes `main`. See [Linux execution](../architecture/gateway-and-tunnel-architecture.md#linux-execution-through-the-canonical-runtime) for evidence and remaining blockers. It does not close any item.
+
 ## 0. Scope and method
 
 **Assumed first-release scope** (owner to confirm): the hosted control-plane API plus the Linux device package. `PROJECT_STATE.md` and `docs/release/linux-primary-platform.md` name Linux as the first production target. Android, iOS, Windows and macOS are listed separately in section 4. `ROADMAP.md` describes full clients on all five platforms; if all must ship at once, the platform items in section 4 become release blockers too.

@@ -288,6 +288,9 @@ export async function createGatewayEgressLab(
     if (listener && listener.exitCode === null && listener.signalCode === null)
       listener.kill('SIGKILL');
     listener = undefined;
+    // A userspace WireGuard device would otherwise outlive the peer namespace's process.
+    if (peerProcess?.pid)
+      await quietly('nsenter', ['-t', String(peerProcess.pid), '-n', 'ip', 'link', 'del', 'dev', peerTunnelInterface]);
     if (peerProcess && peerProcess.exitCode === null && peerProcess.signalCode === null)
       peerProcess.kill('SIGKILL');
     peerProcess = undefined;

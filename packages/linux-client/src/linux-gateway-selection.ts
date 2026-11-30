@@ -19,7 +19,15 @@
  */
 
 import { isIP } from 'node:net';
+import { join } from 'node:path';
 import type { ConnectivityManager } from '@irp/connectivity';
+import { InMemoryGatewayFleetManager, InMemoryGatewayRegistry } from '@irp/gateway-registry';
+import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
+import {
+  createLinuxInterfaceRemovedCheck,
+  createLinuxRouteUsesInterfaceCheck,
+  LinuxUnderlayGatewayProbe,
+} from './linux-gateway-probe.js';
 import type {
   CanonicalDestinationOutcome,
   GatewayEndpointResolver,
@@ -30,7 +38,12 @@ import type { RoutingDestination, RoutingEngine } from '@irp/routing';
 import {
   GatewayRegistrySelectionPlane as CanonicalGatewaySelectionPlane,
 } from '@irp/resilience-runtime';
-import type { LinuxWireGuardConfiguration, LinuxWireGuardIntegration } from './linux-wireguard.js';
+import {
+  createLinuxWireGuardIntegrationFromEnvironment,
+  type LinuxWireGuardConfiguration,
+  type LinuxWireGuardIntegration,
+  type LinuxWireGuardIntegrationDependencies,
+} from './linux-wireguard.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 
 export interface LinuxGatewaySelectionOptions {
@@ -50,7 +63,11 @@ export interface LinuxGatewaySelectionOptions {
   readonly netns?: string;
   /** Probe timeout for the external destination. */
   readonly destinationTimeoutMs?: number;
+  /** Durable state root. With it, an establishment can be recovered after a restart. */
+  readonly stateDirectory?: string;
 }
+
+export const GATEWAY_TRANSACTION_FILE = 'gateway-transaction.json';
 
 export interface LinuxGatewaySelectionEnvironment {
   readonly IRP_GATEWAY_SELECTION_ENABLED?: string;
@@ -153,8 +170,22 @@ export function createLinuxGatewaySelectionPlane(
     ...(options.netns ? { netns: options.netns } : {}),
   });
 
+  // One registry, shared with the fleet manager that accounts for the single tunnel's capacity.
+  const registry = new InMemoryGatewayRegistry();
   return new CanonicalGatewaySelectionPlane(connectivity, {
     enabled: true,
+    registry,
+    fleetManager: new InMemoryGatewayFleetManager(registry),
+    probe: new LinuxUnderlayGatewayProbe(connectivity, options.netns),
+    tunnelRemoved: createLinuxInterfaceRemovedCheck(options.netns),
+    routeUsesInterface: createLinuxRouteUsesInterfaceCheck(options.netns),
+    ...(options.stateDirectory
+      ? {
+          transactionStore: new FileGatewayTransactionStore(
+            join(options.stateDirectory, GATEWAY_TRANSACTION_FILE),
+          ),
+        }
+      : {}),
     endpointResolver: createLinuxGatewayEndpointResolver(configuration),
     trustedGatewayIds: [...trustedSourceIds],
     tunnelControlPlane: tunnel.controlPlane,
@@ -190,4 +221,65 @@ export function readLinuxGatewaySelectionEnvironment(
     env.IRP_GATEWAY_DESTINATION_PORT,
   );
   return { enabled, trustedSourceIds, destination };
+}
+
+export interface LinuxNetworkingEnvironment {
+  readonly wireGuard?: LinuxWireGuardIntegration;
+  /** Present only when gateway selection was enabled and every input it needs is valid. */
+  readonly gatewaySelection?: {
+    readonly trustedSourceIds: readonly string[];
+    readonly destination: RoutingDestination;
+  };
+  /** The operator asked for gateway selection, whether or not it could be configured. */
+  readonly gatewaySelectionRequested?: boolean;
+  /** Why something the operator asked for is not configured. Never contains key material. */
+  readonly errors: readonly string[];
+}
+
+/**
+ * The one reader of tunnel and gateway configuration for every Linux host. A mistake is returned
+ * as an error the host must surface; it is never silently treated as "not requested".
+ */
+export function readLinuxNetworkingEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  dependencies: LinuxWireGuardIntegrationDependencies = {},
+): LinuxNetworkingEnvironment {
+  const errors: string[] = [];
+  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  let wireGuard: LinuxWireGuardIntegration | undefined;
+  try {
+    wireGuard = createLinuxWireGuardIntegrationFromEnvironment(env, dependencies);
+  } catch (error) {
+    errors.push(`tunnel: ${message(error)}`);
+  }
+  let gatewaySelection: LinuxNetworkingEnvironment['gatewaySelection'];
+  const gatewaySelectionRequested = TRUE_VALUES.has(
+    (env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase(),
+  );
+  try {
+    const selection = readLinuxGatewaySelectionEnvironment(env);
+    if (selection.enabled) {
+      const missing = [
+        ...(wireGuard ? [] : ['a valid WireGuard configuration (IRP_TUNNEL_ENABLED=1)']),
+        ...(selection.trustedSourceIds.length ? [] : ['IRP_GATEWAY_TRUSTED_SOURCE_IDS']),
+        ...(selection.destination
+          ? []
+          : ['IRP_GATEWAY_DESTINATION_HOST and IRP_GATEWAY_DESTINATION_PORT']),
+      ];
+      if (missing.length) errors.push(`gateway selection: requires ${missing.join(', ')}`);
+      else
+        gatewaySelection = {
+          trustedSourceIds: selection.trustedSourceIds,
+          destination: selection.destination!,
+        };
+    }
+  } catch (error) {
+    errors.push(`gateway selection: ${message(error)}`);
+  }
+  return {
+    ...(wireGuard ? { wireGuard } : {}),
+    ...(gatewaySelection ? { gatewaySelection } : {}),
+    gatewaySelectionRequested,
+    errors,
+  };
 }
