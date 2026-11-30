@@ -1,1 +1,1 @@
-PLACEHOLDER_PROJECT
+See /tmp/project_state_updated.md -- this is a placeholder, fix needed
