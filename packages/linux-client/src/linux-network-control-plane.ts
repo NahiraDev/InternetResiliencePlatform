@@ -31,6 +31,7 @@ import {
   type RoutingDestination,
 } from '@irp/routing';
 import { MetricsRegistry } from '@irp/telemetry';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { createLinuxRoutingContract } from './linux-routing-contract.js';
 import type { LinuxRouteExecutor } from './linux-route-executor.js';
@@ -38,7 +39,8 @@ import { FileRouteJournal } from './route-journal.js';
 import { LinuxRouteDiscoveryProvider, type LinuxRouteInterfaceMonitor } from './linux-route-discovery.js';
 import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
-import { createLinuxGatewaySelectionPlane } from './linux-gateway-selection.js';
+import { createLinuxGatewaySelectionPlane, GATEWAY_TRANSACTION_FILE } from './linux-gateway-selection.js';
+import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
 import { LinuxGatewayEgressObservationProvider } from './linux-gateway-egress-observation-provider.js';
 import { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
 import type { RouteRecoveryReport } from './linux-route-executor.js';
@@ -342,6 +344,7 @@ export function createLinuxNetworkControlPlane(
     });
     observationProviders.push(
       new LinuxGatewayEgressObservationProvider(gatewayDestination, async (destination, context) => {
+        await gatewayPlane.reconcilePending();
         const outcome = await probeDestination(destination, context);
         gatewayPlane.recordDestinationObservation(outcome);
         return outcome;
@@ -359,9 +362,28 @@ export function createLinuxNetworkControlPlane(
 
   const recover = async (recovery: LinuxRecoveryOptions): Promise<LinuxRecoveryReport> => {
     let retain: string | undefined;
+    // A record left behind while gateway selection is no longer configured is reported and its
+    // route is kept; nothing can be verified or reverted safely without the configuration.
+    let abandoned: GatewayRecoveryReport | undefined;
+    const recordFile = options.stateDirectory
+      ? join(options.stateDirectory, GATEWAY_TRANSACTION_FILE)
+      : undefined;
     try {
-      retain = gatewayPlane?.committedRoutePlanId();
+      if (gatewayPlane) retain = gatewayPlane.committedRoutePlanId();
+      else if (recordFile && existsSync(recordFile)) {
+        const record = new FileGatewayTransactionStore(recordFile).read();
+        if (record) {
+          if (record.state === 'committed') retain = record.routePlan?.id;
+          abandoned = {
+            outcome: 'pending',
+            gatewayId: record.gatewayId,
+            reason: `a gateway record exists but gateway selection is not configured; interface ${record.interfaceName} and its route were left unchanged`,
+          };
+        }
+      }
     } catch {
+      if (!gatewayPlane)
+        abandoned = { outcome: 'pending', reason: 'an unreadable gateway record exists; nothing was changed' };
       // An unreadable record is reported by the gateway recovery below.
     }
     // Routes first: an unverified route is undone before the interface under it is touched.
@@ -375,7 +397,7 @@ export function createLinuxNetworkControlPlane(
             adopt: () => wireGuard.controlPlane.adopt(),
             discardOrphan: () => wireGuard.controlPlane.discardOrphan(),
           })
-        : undefined;
+        : abandoned;
     return { ...(routes ? { routes } : {}), ...(gateway ? { gateway } : {}) };
   };
 

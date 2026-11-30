@@ -59,11 +59,11 @@ reported as `host-blocked` until the host grants every privileged capability it 
 
 ## Tunnel and gateway settings
 
-Off by default. Gateway execution needs `IRP_TUNNEL_ENABLED=true`, `IRP_GATEWAY_SELECTION_ENABLED=true`,
+Off by default. Gateway execution needs `IRP_TUNNEL_ENABLED=1`, `IRP_GATEWAY_SELECTION_ENABLED=1`,
 `IRP_GATEWAY_TRUSTED_SOURCE_IDS` (for example `linux-host:eth0`), `IRP_GATEWAY_DESTINATION_HOST` and
 `IRP_GATEWAY_DESTINATION_PORT`, the tunnel settings `IRP_WIREGUARD_ENDPOINT_HOST`, `_ENDPOINT_PORT`,
 `_PEER_PUBLIC_KEY`, `_CREDENTIAL_REF`, `_INTERFACE_NAME`, `_ADDRESS_CIDR`, `_ALLOWED_IPS`,
-`_ROUTING_MODE=split` and optionally `_KEEPALIVE_SECONDS`, `CREDENTIALS_DIRECTORY` holding the file
+`_ROUTING_MODE=splitTunnel` (the default) and optionally `_KEEPALIVE_SECONDS`, `CREDENTIALS_DIRECTORY` holding the file
 named by the credential reference, and `wireguard-tools` on the host. Changing the host also needs the
 live settings below. The shipped package and unit do not provision any of this yet.
 

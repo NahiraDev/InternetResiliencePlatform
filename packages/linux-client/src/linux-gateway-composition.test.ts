@@ -98,3 +98,20 @@ describe('gateway transaction record', () => {
     expect(() => new FileGatewayTransactionStore(file).read()).toThrow(/not valid/);
   });
 });
+
+describe('a gateway record without gateway configuration', () => {
+  it('is reported and left alone', async () => {
+    const stateDirectory = temp();
+    new FileGatewayTransactionStore(join(stateDirectory, 'gateway-transaction.json')).write({
+      schemaVersion: 1,
+      state: 'committed',
+      gatewayId: 'linux-host:eth0',
+      interfaceName: 'irpwg0',
+      updatedAt: '2026-11-30T00:00:00.000Z',
+    });
+    const composed = createLinuxNetworkControlPlane({ registerStarlink: false, stateDirectory });
+    const report = await composed.recover({ recoverRoutes: false, allowGatewayMutation: true });
+    expect(report.gateway).toMatchObject({ outcome: 'pending', gatewayId: 'linux-host:eth0' });
+    expect(new FileGatewayTransactionStore(join(stateDirectory, 'gateway-transaction.json')).read()).toBeDefined();
+  });
+});

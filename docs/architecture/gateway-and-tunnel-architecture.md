@@ -133,15 +133,18 @@ In gateway mode the gateway plane is the only owner of the tunnel: the tunnel po
 
 | Left behind | Live start | Safe start | Simulation start |
 | --- | --- | --- | --- |
-| Committed record, interface present | Adopted without reconfiguring (`restored`) | Adopted | Not touched |
-| Committed record, interface gone | Route and record removed (`discarded-stale`) | `pending` | Not touched |
-| Uncommitted record | Route and interface removed (`reverted`) | `pending` | Not touched |
+| Committed record, interface present, still trusted and same destination | Adopted without reconfiguring (`restored`) | Adopted | Adopted in memory; host unchanged |
+| Committed record, trust revoked or destination or interface name changed | Route and interface removed (`reverted`); an interface that was renamed cannot be removed (`failed`) | `pending` | `pending` |
+| Committed record, interface gone | Route and record removed (`discarded-stale`) | `pending` | `pending` |
+| Uncommitted record | Route and interface removed (`reverted`) | `pending` | `pending` |
 
-Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client** reverts it. There is no operator command to revert a committed daemon gateway yet; stopping the daemon and deleting the interface (`ip link del <name>`) removes its routes, and the next live start discards the record.
+A `failed` or `pending` record is never written over: nothing new is established, health reports it as `unreconciled`, and recovery is retried on later cycles. If gateway selection is no longer configured, the record, route and interface are left unchanged and reported. A Linux client that cannot recover a record refuses to start.
+
+Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client** reverts a gateway that this client process established, not one it adopted. There is no operator command to revert a committed daemon gateway yet; stopping the daemon and deleting the interface (`ip link del <name>`) removes its routes, and the next live start discards the record.
 
 ### Status
 
-`health` separates `requested`, `configured`, `selectedGatewayId`, `connectedGatewayId` (tunnel verified now), `committedGatewayId` and `operationalGatewayId` (connected, committed and the destination verified recently), and lists `configurationErrors` and the last startup recovery.
+`health` separates `requested`, `configured`, `selectedGatewayId`, `connectedGatewayId` (tunnel verified now), `committedGatewayId` and `operationalGatewayId` (connected, committed, the destination currently routed through the tunnel and verified recently), and lists `configurationErrors` and the last startup recovery.
 
 ### Capability status
 
@@ -158,15 +161,15 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 
 Because the endpoint's packets follow the kernel's existing routes, this path does not move traffic between uplinks by itself. It brings up the configured tunnel when the destination is unreachable without it.
 
-Other limits: the pre-selection probe is transport evidence only; a destination that stays unreachable is retried every cycle; a short destination outage after commit causes teardown and re-establishment; a mutation whose compensation itself fails leaves the runtime failed until restart.
+Other limits: the pre-selection probe is transport evidence only; a destination that stays unreachable is retried every cycle; a short destination outage after commit causes teardown and re-establishment; a gateway mutation that cannot be proven undone is reported as failed and the runtime stays failed until restart; if the runtime's own check fails just after commit, the cycle is `degraded`, the committed gateway stays, and a later cycle replaces it if the destination is still unreachable.
 
-### Test evidence (2026-11-29, Ubuntu 24.04 container, root)
+### Test evidence (2026-11-30, Ubuntu 24.04 container, root)
 
 The container kernel has no WireGuard module, so privileged runs used **userspace `wireguard-go`** through a test-only `ip` wrapper that is not part of the repository. Kernel WireGuard and physical hardware are unverified.
 
 ```bash
 pnpm turbo run build --filter=@irp/daemon...
-# real daemon process, empty namespace: 4 passed
+# real daemon process, empty namespace: 5 passed
 (cd apps/daemon && unshare -n env IRP_GATEWAY_E2E=1 IRP_REQUIRE_NETNS_E2E=1 npx vitest run src/gateway-e2e.test.ts)
 # gateway egress: 2 passed
 (cd packages/linux-client && unshare -n npx vitest run src/gateway-egress.integration.test.ts)

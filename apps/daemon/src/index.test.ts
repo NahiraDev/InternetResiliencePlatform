@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import { BoundedClosedLoopController, createCapabilitySnapshot, type DecisionRecord } from '@irp/resilience-runtime';
 import { createDaemon, createRuntimeDaemonHost } from './index.js';
@@ -336,9 +339,33 @@ describe('control port before startup completes', () => {
 
 describe('daemon network composition', () => {
   it('hands the runtime the Linux composition itself, with no second tunnel or gateway object', () => {
-    const host = createRuntimeDaemonHost();
-    expect(host.networkControlPlane).toBe(host.linuxPlane?.controlPlane);
-    expect(host.tunnelPlane).toBe(host.linuxPlane?.wireGuard?.controlPlane);
-    expect(host.gatewaySelection).toBe(host.linuxPlane?.gatewayPlane);
+    const directory = mkdtempSync(join(tmpdir(), 'irp-daemon-composition-'));
+    for (const [name, value] of Object.entries({
+      IRP_TUNNEL_ENABLED: '1',
+      IRP_WIREGUARD_ENDPOINT_HOST: '192.0.2.10',
+      IRP_WIREGUARD_ENDPOINT_PORT: '51820',
+      IRP_WIREGUARD_PEER_PUBLIC_KEY: `${'A'.repeat(43)}=`,
+      IRP_WIREGUARD_CREDENTIAL_REF: 'peer-key',
+      IRP_WIREGUARD_ADDRESS_CIDR: '10.90.0.2/32',
+      IRP_WIREGUARD_ALLOWED_IPS: '198.51.100.0/24',
+      CREDENTIALS_DIRECTORY: directory,
+      IRP_GATEWAY_SELECTION_ENABLED: '1',
+      IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:eth-test',
+      IRP_GATEWAY_DESTINATION_HOST: '198.51.100.10',
+      IRP_GATEWAY_DESTINATION_PORT: '443',
+    }))
+      vi.stubEnv(name, value);
+    try {
+      const host = createRuntimeDaemonHost();
+      expect(host.linuxPlane?.gatewayPlane).toBeDefined();
+      expect(host.networkControlPlane).toBe(host.linuxPlane?.controlPlane);
+      expect(host.networkControlPlane?.gatewaySelection).toBe(host.linuxPlane?.gatewayPlane);
+      expect(host.gatewaySelection).toBe(host.linuxPlane?.gatewayPlane);
+      expect(host.tunnelPlane).toBe(host.linuxPlane?.wireGuard?.controlPlane);
+      expect(host.tunnelPlane).toBeDefined();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

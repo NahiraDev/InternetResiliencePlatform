@@ -101,9 +101,16 @@ export interface GatewayRegistrySelectionPlaneOptions {
   transactionStore?: GatewayTransactionStore;
   /** Observes the host to prove a tunnel interface is gone. */
   tunnelRemoved?: (interfaceName: string) => Promise<boolean>;
+  /** True when the host currently routes the destination through the named interface. */
+  routeUsesInterface?: (
+    destination: RoutingDestination,
+    interfaceName: string,
+  ) => Promise<boolean>;
 }
 
 export interface GatewayTransactionRecord {
+  /** `host:port` that was verified through the gateway. */
+  readonly destination?: string;
   readonly schemaVersion: 1;
   /** Only a `committed` establishment survives a restart; anything else is reverted. */
   readonly state: 'establishing' | 'committed';
@@ -135,6 +142,12 @@ export interface GatewayRecoveryReport {
   readonly reason?: string;
 }
 
+export interface GatewayRecoverOptions {
+  readonly allowMutation: boolean;
+  readonly adopt?: () => Promise<{ tunnelId: string }>;
+  readonly discardOrphan?: () => Promise<boolean>;
+}
+
 /**
  * What is actually true about gateway selection. Each field is stronger than the one before it:
  * configured, selected, connected, operational.
@@ -156,6 +169,8 @@ export interface GatewayPlaneStatus {
     readonly reason?: string;
   };
   readonly unaddressableSources: Readonly<Record<string, string>>;
+  /** A recorded gateway that could not be reconciled. Nothing new is established while set. */
+  readonly unreconciled?: { readonly gatewayId?: string; readonly reason: string };
 }
 
 /** How long a successful destination check keeps a gateway reported as operational. */
@@ -171,6 +186,8 @@ interface GatewayApplication {
   /** Allocation ID for capacity tracking - unique per reservation */
   readonly allocationId: string;
   committed?: boolean;
+  /** Set only for an establishment made by this process, never for an adopted one. */
+  establishedHere?: boolean;
 }
 
 interface CompensationResult {
@@ -310,9 +327,13 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         readonly interfaceName?: string;
         routePlan?: RoutePlan;
         readonly previousSourceId: string | undefined;
+        /** An older establishment could not be reverted, so nothing is proven removed. */
+        readonly revertFailed?: boolean;
       }
     | undefined;
-  /** Mutex for concurrency protection per gateway */
+  private recoveryOptions: GatewayRecoverOptions | undefined;
+  private unreconciled: GatewayPlaneStatus['unreconciled'];
+  /** There is one managed tunnel, so every lifecycle operation is serialized. */
   private readonly operationLocks = new Map<string, Promise<void>>();
 
   constructor(
@@ -684,7 +705,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
    * Runs an operation with concurrency protection for a gateway.
    * Uses a queue-based mutex: each operation waits for the previous one to complete.
    */
-  private async withLock<T>(gatewayId: string, operation: () => Promise<T>): Promise<T> {
+  private async withLock<T>(operation: () => Promise<T>): Promise<T> {
+    const gatewayId = 'managed-tunnel';
     // Get the previous operation's completion promise (or a resolved promise if none)
     const prev = this.operationLocks.get(gatewayId) || Promise.resolve();
     
@@ -721,7 +743,10 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     gatewayId: string,
     context?: RuntimeContext,
   ): Promise<CanonicalGatewayApplyResult> {
-    return this.withLock(gatewayId, async () => {
+    await this.reconcilePending();
+    return this.withLock(async () => {
+      this.lastTransition = undefined;
+      this.assertReconciled();
       const gateway = this.registry.get(gatewayId);
       if (!gateway) throw new Error(`Gateway ${gatewayId} not found in registry`);
       if (gateway.lifecycle !== 'active')
@@ -781,7 +806,9 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       // Reuse a proven application for the same gateway without creating additional reservation
       const existing = this.applications.get(gatewayId);
       if (existing) {
-        const stillVerified = await tunnelPlane.verify(existing.tunnelId).catch(() => false);
+        const stillVerified =
+          (await tunnelPlane.verify(existing.tunnelId).catch(() => false)) &&
+          (await this.usesTunnel(gatewayId));
         if (stillVerified) {
           const outcome = await verifyDestination(destination, this.runtimeContext(context));
           if (outcome.status === 'reachable') {
@@ -789,18 +816,19 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           }
         }
         // If reuse failed, rollback the existing application (releases capacity once)
-        await this.rollbackGateway(gatewayId);
+        await this.revertOlder(gatewayId, gatewayId);
       }
       // There is one managed tunnel: another established gateway is reverted before this one
       // is built, and a failed revert stops here rather than stacking a second change on it.
       for (const otherId of [...this.applications.keys()]) {
         if (otherId === gatewayId) continue;
-        const reverted = await this._rollback(otherId);
-        if (reverted.errors.length > 0)
-          throw new Error(
-            `Gateway ${gatewayId} cannot be established: gateway ${otherId} could not be reverted`,
-          );
+        await this.revertOlder(otherId, gatewayId);
       }
+      // A tunnel this attempt did not create is never built over, and so never torn down by it.
+      if (tunnelPlane.managedTunnel !== undefined)
+        throw new Error(
+          `Gateway ${gatewayId} cannot be established: another tunnel is still managed`,
+        );
 
       // Reserve capacity via fleet manager - returns a fleet record with allocation details
       let capacityRecord: GatewayFleetRecord;
@@ -829,6 +857,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         state: 'establishing',
         gatewayId,
         interfaceName: interfaceName ?? '',
+        destination: this.destinationKey(destination),
         ...(previousSourceId === undefined ? {} : { previousSourceId }),
       };
       this.lastTransition = {
@@ -894,6 +923,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           destination,
           verifiedAt: nowIso(),
           allocationId,
+          establishedHere: true,
         };
         this.applications.set(gatewayId, application);
         this.recordVerification(gatewayId, outcome);
@@ -1321,7 +1351,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
    * Public rollback with lock acquisition.
    */
   async rollback(gatewayId: string): Promise<boolean> {
-    return this.withLock(gatewayId, async () => {
+    return this.withLock(async () => {
       const application = this.applications.get(gatewayId);
       if (application) {
         this.lastTransition = {
@@ -1360,25 +1390,72 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
 
   /** Re-proves an established gateway: healthy tunnel and destination reached right now. */
   async verify(gatewayId: string, context?: RuntimeContext): Promise<boolean> {
-    return this.withLock(gatewayId, async () => {
-      const application = this.applications.get(gatewayId);
-      const { tunnelControlPlane, verifyDestination, destination } = this.options;
-      if (!application || !tunnelControlPlane || !verifyDestination || !destination) return false;
-      const healthy = await tunnelControlPlane.verify(application.tunnelId).catch(() => false);
-      const outcome: CanonicalDestinationOutcome = healthy
-        ? await verifyDestination(destination, this.runtimeContext(context)).catch(() => ({
-            status: 'failed' as const,
-            reason: 'destination verifier failed',
-          }))
-        : { status: 'failed', reason: 'tunnel handshake is not healthy' };
-      this.recordVerification(gatewayId, outcome);
-      return outcome.status === 'reachable';
-    });
+    return this.withLock(() => this.verifyUnlocked(gatewayId, context));
+  }
+
+  private async verifyUnlocked(gatewayId: string, context?: RuntimeContext): Promise<boolean> {
+    const application = this.applications.get(gatewayId);
+    const { tunnelControlPlane, verifyDestination, destination } = this.options;
+    if (!application || !tunnelControlPlane || !verifyDestination || !destination) return false;
+    const healthy = await tunnelControlPlane.verify(application.tunnelId).catch(() => false);
+    let outcome: CanonicalDestinationOutcome;
+    if (!healthy) outcome = { status: 'failed', reason: 'tunnel handshake is not healthy' };
+    else if (!(await this.usesTunnel(gatewayId)))
+      outcome = { status: 'failed', reason: 'the destination is not routed through the tunnel' };
+    else
+      outcome = await verifyDestination(destination, this.runtimeContext(context)).catch(() => ({
+        status: 'failed' as const,
+        reason: 'destination verifier failed',
+      }));
+    this.recordVerification(gatewayId, outcome);
+    return outcome.status === 'reachable';
+  }
+
+  /** A reachable destination proves nothing about a tunnel its packets do not use. */
+  private async usesTunnel(gatewayId: string): Promise<boolean> {
+    const { routeUsesInterface, destination } = this.options;
+    if (!routeUsesInterface || !destination) return true;
+    const interfaceName = this.interfaceOf(gatewayId);
+    if (!interfaceName) return false;
+    return routeUsesInterface(destination, interfaceName).catch(() => false);
+  }
+
+  private destinationKey(destination: RoutingDestination): string {
+    return `${destination.value}:${destination.port ?? ''}`;
+  }
+
+  /** Refuses to write over a record that no in-memory establishment accounts for. */
+  private assertReconciled(): void {
+    const record = this.options.transactionStore?.read();
+    if (record && !this.applications.has(record.gatewayId))
+      throw new Error(
+        `an unreconciled gateway record for ${record.gatewayId} exists; nothing was changed` +
+          (this.unreconciled ? ` (${this.unreconciled.reason})` : ''),
+      );
+  }
+
+  private async revertOlder(olderId: string, forId: string): Promise<void> {
+    const application = this.applications.get(olderId);
+    const result = await this._rollback(olderId);
+    if (result.errors.length === 0) return;
+    this.lastTransition = {
+      gatewayId: forId,
+      previousSourceId: application?.previousSourceId,
+      revertFailed: true,
+    };
+    throw new Error(
+      `Gateway ${forId} cannot be established: gateway ${olderId} could not be reverted`,
+    );
+  }
+
+  /** The committed or applied gateway this process established itself, if any. */
+  establishedGatewayId(): string | undefined {
+    return [...this.applications.values()].find((a) => a.establishedHere)?.gatewayId;
   }
 
   /** Confirms a verified establishment: the route and the gateway survive a restart. */
   async commit(gatewayId: string): Promise<void> {
-    return this.withLock(gatewayId, async () => {
+    return this.withLock(async () => {
       const application = this.applications.get(gatewayId);
       if (!application?.routePlan)
         throw new Error(`Gateway ${gatewayId} has no verified establishment to commit`);
@@ -1390,6 +1467,9 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         gatewayId,
         interfaceName: this.interfaceOf(gatewayId) ?? '',
         routePlan: application.routePlan,
+        ...(application.destination
+          ? { destination: this.destinationKey(application.destination) }
+          : {}),
         ...(application.previousSourceId === undefined
           ? {}
           : { previousSourceId: application.previousSourceId }),
@@ -1406,6 +1486,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   async verifyRollback(gatewayId: string): Promise<boolean> {
     if (this.applications.has(gatewayId)) return false;
     const transition = this.lastTransition;
+    if (transition?.revertFailed) return false;
     // Nothing of this gateway was ever mutated.
     if (transition?.gatewayId !== gatewayId) return true;
     if (this.options.tunnelControlPlane?.managedTunnel !== undefined) return false;
@@ -1430,14 +1511,53 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   }
 
   /**
-   * Reconciles the durable record after a restart. A committed gateway is adopted and kept; an
-   * unfinished one is reverted. Host state is only changed when `allowMutation` is set.
+   * Reconciles the durable record after a restart. A committed gateway that still matches the
+   * configuration is adopted and kept; an unfinished or no longer authorized one is reverted.
+   * Host state is only changed when `allowMutation` is set.
    */
-  async recover(options: {
-    allowMutation: boolean;
-    adopt?: () => Promise<{ tunnelId: string }>;
-    discardOrphan?: () => Promise<boolean>;
-  }): Promise<GatewayRecoveryReport> {
+  async recover(options: GatewayRecoverOptions): Promise<GatewayRecoveryReport> {
+    this.recoveryOptions = options;
+    return this.withLock(() => this.recoverUnlocked(options));
+  }
+
+  /** Retries a recovery that could not finish, for example before the uplink had an address. */
+  async reconcilePending(): Promise<void> {
+    const options = this.recoveryOptions;
+    if (!options) return;
+    await this.withLock(async () => {
+      if (!this.unreconciled) return;
+      await this.recoverUnlocked(options);
+    });
+  }
+
+  private async recoverUnlocked(options: GatewayRecoverOptions): Promise<GatewayRecoveryReport> {
+    const report = await this.reconcileRecord(options);
+    this.unreconciled =
+      report.outcome === 'failed' || report.outcome === 'pending'
+        ? {
+            ...(report.gatewayId ? { gatewayId: report.gatewayId } : {}),
+            reason: report.reason ?? report.outcome,
+          }
+        : undefined;
+    return report;
+  }
+
+  /** Why a committed record must not be adopted under the current configuration. */
+  private configurationMismatch(record: GatewayTransactionRecord): string | undefined {
+    const registered = this.registry.get(record.gatewayId);
+    const allowed = this.options.trustedGatewayIds;
+    if (registered ? registered.trust !== 'trusted' : allowed && !this.options.attestations && !allowed.includes(record.gatewayId))
+      return 'the gateway is no longer trusted';
+    const { destination } = this.options;
+    if (record.destination && destination && record.destination !== this.destinationKey(destination))
+      return 'the verified destination changed';
+    const interfaceName = registered?.tunnel?.interfaceName;
+    if (interfaceName && interfaceName !== record.interfaceName)
+      return 'the tunnel interface changed';
+    return undefined;
+  }
+
+  private async reconcileRecord(options: GatewayRecoverOptions): Promise<GatewayRecoveryReport> {
     let record: GatewayTransactionRecord | undefined;
     try {
       record = this.options.transactionStore?.read();
@@ -1456,27 +1576,46 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       if ((await this.options.routing?.rollbackPlan(routePlan)) === true) return true;
       return (await this.options.routing?.verifyRollback?.(routePlan)) === true;
     };
+    const revert = async (
+      outcome: 'reverted' | 'discarded-stale',
+      why?: string,
+    ): Promise<GatewayRecoveryReport> => {
+      if (!options.allowMutation)
+        return {
+          outcome: 'pending',
+          gatewayId,
+          reason: `${why ? `${why}; ` : ''}reverting requires live mutation authority; nothing was changed`,
+        };
+      const routeRemoved = await removeRoute();
+      if (!(await gone())) await options.discardOrphan?.();
+      if (!(await gone()) || !routeRemoved)
+        return { outcome: 'failed', gatewayId, reason: 'leftover state could not be removed' };
+      this.options.transactionStore?.clear();
+      return { outcome, gatewayId, ...(why ? { reason: why } : {}) };
+    };
     try {
-      if (record.state === 'establishing' || (await gone())) {
-        const stale = record.state === 'committed';
-        if (!options.allowMutation)
-          return {
-            outcome: 'pending',
-            gatewayId,
-            reason: 'reverting requires live mutation authority; nothing was changed',
-          };
-        const routeRemoved = await removeRoute();
-        if (!(await gone())) await options.discardOrphan?.();
-        if (!(await gone()) || !routeRemoved)
-          return { outcome: 'failed', gatewayId, reason: 'leftover state could not be removed' };
-        this.options.transactionStore?.clear();
-        return { outcome: stale ? 'discarded-stale' : 'reverted', gatewayId };
-      }
+      if (record.state === 'establishing') return await revert('reverted');
+      if (await gone()) return await revert('discarded-stale');
+      await this.synchronize();
+      const mismatch = this.configurationMismatch(record);
+      if (mismatch) return await revert('reverted', mismatch);
       if (!options.adopt)
         return { outcome: 'pending', gatewayId, reason: 'the tunnel cannot be adopted' };
-      const { tunnelId } = await options.adopt();
-      await this.synchronize();
+      // Everything that can fail without the tunnel is done before the tunnel is adopted.
+      if (!this.registry.get(gatewayId))
+        return {
+          outcome: 'failed',
+          gatewayId,
+          reason: 'no connectivity source for the committed gateway; nothing was changed',
+        };
       this.options.fleetManager?.reserveCapacity(gatewayId, 1);
+      let tunnelId: string;
+      try {
+        ({ tunnelId } = await options.adopt());
+      } catch (error) {
+        this.options.fleetManager?.releaseCapacity(gatewayId, 1);
+        throw error;
+      }
       this.applications.set(gatewayId, {
         gatewayId,
         tunnelId,
@@ -1488,8 +1627,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         committed: true,
       });
       this.selectedGatewayId = gatewayId;
-      await this.connectivity.switchSource(gatewayId);
-      const operational = await this.verify(gatewayId);
+      await this.connectivity.switchSource(gatewayId).catch(() => undefined);
+      const operational = await this.verifyUnlocked(gatewayId);
       return { outcome: 'restored', gatewayId, operational };
     } catch (error) {
       return {
@@ -1512,7 +1651,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       application?.committed === true &&
       evidence?.gatewayId === application.gatewayId &&
       evidence.reachable &&
-      now - Date.parse(evidence.checkedAt) <= OPERATIONAL_EVIDENCE_MAX_AGE_MS;
+      now - Date.parse(evidence.checkedAt) <= OPERATIONAL_EVIDENCE_MAX_AGE_MS &&
+      (await this.usesTunnel(application.gatewayId));
     return {
       configured: this.configured,
       trustedGatewayIds: this.gateways().map((gateway) => gateway.id),
@@ -1522,10 +1662,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       ...(application?.committed ? { committedGatewayId: application.gatewayId } : {}),
       ...(evidence ? { lastVerification: evidence } : {}),
       unaddressableSources: this.unaddressableSources(),
+      ...(this.unreconciled ? { unreconciled: this.unreconciled } : {}),
     };
-  }
-
-  private async rollbackGateway(gatewayId: string): Promise<void> {
-    await this._rollback(gatewayId).catch(() => undefined);
   }
 }

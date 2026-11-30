@@ -993,7 +993,7 @@ export class RuntimeDaemonHost {
     return {
       configurationErrors: [...this.networking.errors],
       gatewaySelection: {
-        requested: process.env.IRP_GATEWAY_SELECTION_ENABLED === '1',
+        requested: this.networking.gatewaySelectionRequested ?? false,
         configured: plane?.configured ?? false,
         currentGatewayId: plane?.currentGatewayId,
         gateways: plane?.gateways().length ?? 0,
@@ -1003,6 +1003,7 @@ export class RuntimeDaemonHost {
         operationalGatewayId: gateway?.operationalGatewayId,
         committedGatewayId: gateway?.committedGatewayId,
         lastVerification: gateway?.lastVerification,
+        unreconciled: gateway?.unreconciled,
         unaddressableSources: gateway?.unaddressableSources ?? {},
       },
       tunnel: {

@@ -13,7 +13,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -276,4 +276,45 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     expect(existsSync(join(dir, 'state', 'gateway-transaction.json'))).toBe(false);
     expect(existsSync(join(dir, 'resolvectl.calls'))).toBe(false);
   }, 180_000);
+
+  it('leaves a committed gateway alone in simulation and reverts it once trust is revoked', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, dir, env } = await setUp();
+    await lab.startDestinationListener();
+    const before = await lab.routeGet(lab.destination);
+    const gateway = `linux-host:${lab.underlayInterface}`;
+    const record = join(dir, 'state', 'gateway-transaction.json');
+    const live = await startDaemon(env);
+    await live.until(
+      'a committed gateway',
+      async () => ((await live.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined),
+      CYCLE_WAIT_MS,
+    );
+    await live.stop('SIGTERM');
+
+    const snapshot = () =>
+      ['link', 'addr', 'route'].map((object) => execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }));
+    const committed = snapshot();
+    const written = readFileSync(record, 'utf8');
+    const simulated = await startDaemon({ ...env, IRP_RUNTIME_MODE: 'simulation' });
+    await simulated.until(
+      'a simulated cycle',
+      async () => ((await simulated.health()).scheduler.runsTotal >= 1 ? true : undefined),
+      CYCLE_WAIT_MS,
+    );
+    await simulated.stop('SIGTERM');
+    expect(snapshot()).toEqual(committed);
+    expect(readFileSync(record, 'utf8')).toBe(written);
+
+    const revoked = await startDaemon({
+      ...env,
+      IRP_RUNTIME_ENABLED: '0',
+      IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:not-this-one',
+    });
+    expect((await revoked.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'reverted' });
+    expect(await lab.routeGet(lab.destination)).toBe(before);
+    expect(await lab.clientWireguard(['dump']).catch(() => 'absent')).toBe('absent');
+    expect(existsSync(record)).toBe(false);
+    await revoked.stop('SIGTERM');
+  }, 300_000);
 });

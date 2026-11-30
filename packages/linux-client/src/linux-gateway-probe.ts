@@ -84,3 +84,13 @@ export const createLinuxInterfaceRemovedCheck =
       return /does not exist|cannot find device/i.test(String((error as { stderr?: string }).stderr));
     }
   };
+
+/** True when the kernel currently sends packets for the destination out of the interface. */
+export const createLinuxRouteUsesInterfaceCheck =
+  (netns?: string) =>
+  async (destination: { readonly value: string }, interfaceName: string): Promise<boolean> => {
+    const routes = JSON.parse(await ip(['-j', 'route', 'get', destination.value], netns)) as {
+      dev?: string;
+    }[];
+    return routes[0]?.dev === interfaceName;
+  };

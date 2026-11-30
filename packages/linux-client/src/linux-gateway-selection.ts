@@ -23,7 +23,11 @@ import { join } from 'node:path';
 import type { ConnectivityManager } from '@irp/connectivity';
 import { InMemoryGatewayFleetManager, InMemoryGatewayRegistry } from '@irp/gateway-registry';
 import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
-import { createLinuxInterfaceRemovedCheck, LinuxUnderlayGatewayProbe } from './linux-gateway-probe.js';
+import {
+  createLinuxInterfaceRemovedCheck,
+  createLinuxRouteUsesInterfaceCheck,
+  LinuxUnderlayGatewayProbe,
+} from './linux-gateway-probe.js';
 import type {
   CanonicalDestinationOutcome,
   GatewayEndpointResolver,
@@ -174,6 +178,7 @@ export function createLinuxGatewaySelectionPlane(
     fleetManager: new InMemoryGatewayFleetManager(registry),
     probe: new LinuxUnderlayGatewayProbe(connectivity, options.netns),
     tunnelRemoved: createLinuxInterfaceRemovedCheck(options.netns),
+    routeUsesInterface: createLinuxRouteUsesInterfaceCheck(options.netns),
     ...(options.stateDirectory
       ? {
           transactionStore: new FileGatewayTransactionStore(
@@ -225,6 +230,8 @@ export interface LinuxNetworkingEnvironment {
     readonly trustedSourceIds: readonly string[];
     readonly destination: RoutingDestination;
   };
+  /** The operator asked for gateway selection, whether or not it could be configured. */
+  readonly gatewaySelectionRequested?: boolean;
   /** Why something the operator asked for is not configured. Never contains key material. */
   readonly errors: readonly string[];
 }
@@ -246,6 +253,9 @@ export function readLinuxNetworkingEnvironment(
     errors.push(`tunnel: ${message(error)}`);
   }
   let gatewaySelection: LinuxNetworkingEnvironment['gatewaySelection'];
+  const gatewaySelectionRequested = TRUE_VALUES.has(
+    (env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase(),
+  );
   try {
     const selection = readLinuxGatewaySelectionEnvironment(env);
     if (selection.enabled) {
@@ -269,6 +279,7 @@ export function readLinuxNetworkingEnvironment(
   return {
     ...(wireGuard ? { wireGuard } : {}),
     ...(gatewaySelection ? { gatewaySelection } : {}),
+    gatewaySelectionRequested,
     errors,
   };
 }

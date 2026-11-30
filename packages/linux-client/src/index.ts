@@ -395,9 +395,10 @@ export class LinuxProductionRuntime {
     }
     this.scheduler = undefined;
     this.autonomousMode = false;
-    // A stopping client reverts what it established, route and source included.
+    // A stopping client reverts what this process established, never an adopted gateway.
     const gateway = this.controlPlane.gatewayPlane;
-    const established = gateway ? (await gateway.status()).committedGatewayId : undefined;
+    const established =
+      this.schedulerMode === 'real' ? gateway?.establishedGatewayId() : undefined;
     if (gateway && established && !(await gateway.rollback(established))) {
       throw new Error('Linux runtime shutdown failed to revert the established gateway');
     }
