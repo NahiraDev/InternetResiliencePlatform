@@ -1,29 +1,10 @@
-## [0.3.0-prerelease] — 2026-11-29 (independent verification 23:40 UTC)
-
-### Verified
-- Independent re-verification of `release/linux-enduser-ready` against origin/main (`a5765ecc9276da5b418a858361cb18b0be319a50`).
-- Branch tip at verification: `c40ad1959d8f0d8c5e18bce359511f4078f774fa`.
-- `scripts/verify-linux-prerelease.sh` all contracts green (EXIT 0).
-- Independent source review: systemd least-privilege (User=irp + CAP_NET_ADMIN only), fail-closed host trust (dns.write requires euid===0 + resolvectl), dual live opt-in, PrivilegedMutationBoundary sole mutation path (apply→verify→rollback→verifyRollback), honest status surfaces (releaseStatus, prereleaseBlockers, liveActive), self-contained packaging (0.3.0-prerelease), operator docs.
-- Confirmed no second control plane. Open PR #567 for owner approval.
-- Remaining blockers explicit. Status: prerelease / developer-preview only. Not production-certified.
-
-## [0.3.0-prerelease] — 2026-11-29 (continuous verification 22:45 UTC)
+## [0.3.0-prerelease] — 2026-11-30 (continuous verification 00:40 UTC)
 
 ### Verified
 - Continuous re-verification of `release/linux-enduser-ready` against origin/main (`a5765ecc9276da5b418a858361cb18b0be319a50`).
-- Branch tip at verification: `9873db7e785629843409c8812b6d4b2dc14547ad`.
+- Branch tip at verification: `33a57f701a657d52a9a17233a20161623eb8e5a5`.
 - `scripts/verify-linux-prerelease.sh` all contracts green (EXIT 0).
 - Independent source review: systemd least-privilege (User=irp + CAP_NET_ADMIN only), fail-closed host trust (dns.write requires euid===0 + resolvectl), dual live opt-in, PrivilegedMutationBoundary sole mutation path (apply→verify→rollback→verifyRollback), honest status surfaces (releaseStatus, prereleaseBlockers, liveActive), self-contained packaging (0.3.0-prerelease), operator docs.
 - Confirmed no second control plane. Open PR #567 for owner approval.
 - Remaining blockers explicit. Status: prerelease / developer-preview only. Not production-certified.
 
-## [0.3.0-prerelease] — 2026-11-29 (continuous verification 21:55 UTC)
-
-### Verified
-- Continuous re-verification of `release/linux-enduser-ready` against origin/main (`a5765ecc9276da5b418a858361cb18b0be319a50`).
-- Branch tip at verification: `76243b71f053162ec57413d099503712f1259f00`.
-- `scripts/verify-linux-prerelease.sh` all contracts green (EXIT 0).
-- Independent source review: systemd least-privilege (User=irp + CAP_NET_ADMIN only), fail-closed host trust (dns.write requires euid===0 + resolvectl), dual live opt-in, PrivilegedMutationBoundary sole mutation path (apply→verify→rollback→verifyRollback), honest status surfaces (releaseStatus, prereleaseBlockers, liveActive), self-contained packaging (0.3.0-prerelease), operator docs.
-- Confirmed no second control plane. Open PR #567 for owner approval.
-- Remaining blockers explicit. Status: prerelease / developer-preview only. Not production-certified.
