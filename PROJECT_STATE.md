@@ -1,3 +1,21 @@
+## Autonomous engineer checkpoint (2026-11-30 15:30 UTC) — successful rebase onto main; Linux end-user path ready for owner approval PR
+
+- Base SHA (now): `5e085c182c9f03e679cb0e78dc5e8f451448babf` (origin/main, includes #568)
+- Branch tip: current HEAD after clean rebase
+- Completed this run:
+  - Successfully rebased `release/linux-enduser-ready` onto latest origin/main. Resolved conflict in `docs/operations/running-the-daemon.md` by retaining gateway/tunnel, state/recovery, control channel sections from main plus Status + Safety from the branch.
+  - Dropped redundant final commit that was already incorporated upstream.
+  - Independent source review reconfirmed all Linux contracts: systemd units User=irp / CAP_NET_ADMIN only / NoNewPrivileges / ProtectSystem=strict; host-authorization.ts fail-closed; dual live opt-in; PrivilegedMutationBoundary sole mutation path; honest status; self-contained packaging; operator docs accurate.
+  - No second control plane.
+- Remaining blockers (explicit, not hidden):
+  - Linux runtime soak / external validation evidence (#323)
+  - PostgreSQL production deployment evidence (#410/#411)
+  - exact-SHA CI cleanliness
+  - DNS write under non-root User=irp (intentionally disabled; requires root or polkit)
+  - Full production certification / Phase 150 evidence remains open
+- Honest status: **prerelease / developer-preview only**. Not production-certified.
+- Next: Force-push rebased branch; update PR #567 body with new base SHA. Final release approval, tagging, and publish remain exclusively with the repository owner.
+
 ## Autonomous engineer checkpoint (2026-11-30 11:44 UTC) — continuous verification; main advanced; Linux end-user path ready for owner approval PR
 
 - Starting base SHA of this PR branch historically: `a5765ecc9276da5b418a858361cb18b0be319a50`

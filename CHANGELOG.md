@@ -1,3 +1,12 @@
+## [0.3.0-prerelease] — 2026-11-30 15:30 UTC
+
+### Notes
+- Successfully rebased release/linux-enduser-ready onto origin/main `5e085c182` (merged #568). Conflict in running-the-daemon.md resolved retaining all relevant sections.
+- Continuous re-verification of Linux end-user path contracts.
+- systemd User=irp least-privilege, fail-closed host trust, PrivilegedMutationBoundary sole mutation path, honest status surfaces, self-contained packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and status.
+- Still prerelease / developer-preview. Not production-certified. PR #567 open for repository owner approval. Base SHA now `5e085c182c9f03e679cb0e78dc5e8f451448babf`.
+
 ## [0.3.0-prerelease] — 2026-11-30 11:44 UTC
 
 ### Notes
