@@ -1,12 +1,13 @@
-## Autonomous engineer checkpoint (2026-12-01 04:03 UTC) — continuous verification; Linux end-user path ready for owner approval PR
+## Autonomous engineer checkpoint (2026-12-01 04:40 UTC) — continuous verification; Linux end-user path ready for owner approval PR
 
 - Base SHA: `efc35491e2ff32fe8ce4f2a0775e95300de601ca` (origin/main, includes merged #567 and #569)
-- Branch tip at verification: current HEAD (pre-this-commit)
+- Branch tip at verification: `8c04a3d5f8617715e4b689c5c4ee58799ef464cb` (pre-this-commit)
 - Completed this run:
   - Independent re-verification on current `release/linux-enduser-ready`.
   - Ran `scripts/verify-linux-prerelease.sh`: all contracts green (EXIT 0).
   - Confirmed systemd units (infra + linux-client) User=irp / CAP_NET_ADMIN only / NoNewPrivileges / ProtectSystem=strict; host-authorization.ts fail-closed (dns.write requires euid===0 + resolvectl, blockers reported); dual live opt-in; control-server rejects live; PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback); status surfaces releaseStatus + prereleaseBlockers + liveActive; packaging 0.3.0-prerelease self-contained via assemble script; operator docs honest.
   - Confirmed no second control plane.
+  - Open PR #570 tracks this branch for owner approval (title and body match requirements).
 - Remaining blockers (explicit, not hidden):
   - Linux runtime soak / external validation evidence (#323)
   - PostgreSQL production deployment evidence (#410/#411)
