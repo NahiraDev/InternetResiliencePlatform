@@ -1,3 +1,13 @@
+## [0.3.0-prerelease] — 2026-12-01 07:40 UTC
+
+### Notes
+- Rebased `release/linux-enduser-ready` cleanly onto current origin/main (`efc35491e2ff32fe8ce4f2a0775e95300de601ca`).
+- Continuous re-verification of Linux end-user path.
+- Ran `scripts/verify-linux-prerelease.sh`: all contracts green (EXIT 0).
+- systemd User=irp least-privilege, fail-closed host trust, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and status.
+- Still prerelease / developer-preview. Not production-certified. PR #570 for repository owner approval.
+
 ## [0.3.0-prerelease] — 2026-12-01 06:49 UTC
 
 ### Notes
