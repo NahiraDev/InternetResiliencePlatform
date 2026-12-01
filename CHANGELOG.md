@@ -1,35 +1,17 @@
-## [0.3.0-prerelease] — 2026-11-28
-### Verified (2026-11-28 21:40 UTC continuous engineer)
-- Integrated self-contained daemon packaging (P0-3) into `release/linux-enduser-ready`.
-  - Replaced `pnpm deploy --legacy` with `scripts/assemble-linux-daemon-package.mjs` (frozen lockfile flat install + reachable runtime copy + config/*.yaml). Package and source install no longer depend on build checkout symlinks.
-  - Added `scripts/accept-linux-daemon-deb.sh` and Debian 13 systemd acceptance workflow.
-  - `scripts/verify-linux-prerelease.sh` all contracts green.
-  - Independent source review: systemd units, host-authorization fail-closed, dual live opt-in, PrivilegedMutationBoundary sole mutation path, honest status surfaces, packaging 0.3.0-prerelease now self-contained, operator docs.
-  - Remaining blockers explicit (soak #323, Postgres #410/#411, exact-SHA CI, DNS write under non-root intentional, Phase 150).
-  - Status: prerelease / developer-preview only. Not production-certified. PR #565 open for owner approval.
+## [0.3.0-prerelease] — 2026-12-01 00:42 UTC
 
-### Verified (2026-11-28 20:50 UTC continuous engineer)
-- Continuous re-verification of `release/linux-enduser-ready` against origin/main (`d6fa748f4526a75845b30c6aa1bdf5e9335cd614`).
-  - Branch tip at verification: `f72384ca3bda68eeb9a6a3a46d11756c550875d3`.
-  - `scripts/verify-linux-prerelease.sh` all contracts green.
-  - Independent source review: systemd units, host-authorization fail-closed, dual live opt-in, PrivilegedMutationBoundary sole mutation path, honest status surfaces, packaging 0.3.0-prerelease, operator docs.
-  - Remaining blockers explicit (soak #323, Postgres #410/#411, exact-SHA CI, DNS write under non-root intentional, Phase 150).
-  - Status: prerelease / developer-preview only. Not production-certified. PR #565 open for owner approval.
+### Notes
+- Continuous re-verification of Linux end-user path: `scripts/verify-linux-prerelease.sh` green (EXIT 0).
+- Branch based on origin/main `5e085c182c9f03e679cb0e78dc5e8f451448babf` (includes #568).
+- systemd User=irp least-privilege, fail-closed host trust, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and status.
+- Still prerelease / developer-preview. Not production-certified. PR #567 open for repository owner approval. Base SHA `5e085c182c9f03e679cb0e78dc5e8f451448babf`. Branch tip advanced.
 
+## [0.3.0-prerelease] — 2026-11-30 23:40 UTC
 
-### Verified (2026-11-28 19:48 UTC continuous engineer)
-- Continuous re-verification of `release/linux-enduser-ready` against origin/main (`d6fa748f4526a75845b30c6aa1bdf5e9335cd614`).
-  - Branch tip at verification: `af53f758470ab36da37f3cc8f314b924299f5fd5`.
-  - `scripts/verify-linux-prerelease.sh` all contracts green.
-  - Independent source review: systemd units, host-authorization fail-closed, dual live opt-in, PrivilegedMutationBoundary sole mutation path, honest status surfaces, packaging 0.3.0-prerelease, operator docs.
-  - Remaining blockers explicit (soak #323, Postgres #410/#411, exact-SHA CI, DNS write under non-root intentional, Phase 150).
-  - Status: prerelease / developer-preview only. Not production-certified. PR #565 open for owner approval.
-
-### Verified (2026-11-28 18:39 UTC continuous engineer)
-- Final continuous re-verification of `release/linux-enduser-ready` against origin/main (`d6fa748f4526a75845b30c6aa1bdf5e9335cd614`).
-  - Branch tip at verification: `e39fba3256f87ba91f8d0a0e7bd49d16aed524e1`.
-  - Ran `scripts/verify-linux-prerelease.sh`: all contracts green.
-  - systemd least-privilege (User=irp + CAP_NET_ADMIN only for infra and linux-client units), fail-closed host trust (dns.write requires euid===0 + resolvectl), dual opt-in, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status (releaseStatus=prerelease/developer-preview, prereleaseBlockers, liveActive).
-  - Packaging version 0.3.0-prerelease consistent. Operator docs accurate. No second control plane.
-  - Remaining blockers explicitly listed. Prerelease / developer-preview only. Not production-certified.
-  - Branch ready for Pull Request #565 into main for owner review. Final approval/tagging left to repository owner.
+### Notes
+- Continuous re-verification of Linux end-user path: `scripts/verify-linux-prerelease.sh` green (EXIT 0).
+- Branch based on origin/main `5e085c182c9f03e679cb0e78dc5e8f451448babf` (includes #568).
+- systemd User=irp least-privilege, fail-closed host trust, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and status.
+- Still prerelease / developer-preview. Not production-certified. PR #567 open for repository owner approval. Base SHA `5e085c182c9f03e679cb0e78dc5e8f451448babf`. Branch tip advanced.

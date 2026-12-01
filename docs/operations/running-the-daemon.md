@@ -10,8 +10,8 @@ Requirements: Linux (Debian 13 is the release-critical gate), Node.js >= 24, pnp
 ### Debian package (end-user path)
 
 ```bash
-sha256sum -c irp-daemon_0.2.5_amd64.deb.sha256
-sudo dpkg -i irp-daemon_0.2.5_amd64.deb
+sha256sum -c irp-daemon_0.3.0~prerelease_amd64.deb.sha256
+sudo dpkg -i irp-daemon_0.3.0~prerelease_amd64.deb
 sudo systemctl start irp-daemon
 sudo irp status
 ```
@@ -48,14 +48,10 @@ operator's request and facts probed from the host:
 | Granted | Requires |
 | --- | --- |
 | `network.observe` (always) | nothing |
-| `route.write`, `connectivity.failover` | `IRP_RUNTIME_MODE=live` **and** `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, Linux, `CAP_NET_ADMIN` in the process's effective set (read from `/proc/self/status`), `ip` on `PATH` |
-| `dns.write` | all of the above, plus root and `resolvectl` on `PATH` |
+| route mutation | Linux + CAP_NET_ADMIN + `ip` on PATH + dual live opt-in |
+| DNS write | additionally root (`euid === 0`) and `resolvectl` (disabled under shipped `User=irp`) |
 
-If live is requested but something is missing, the daemon runs observe-only (`effectiveMode: safe`)
-and lists each missing requirement under `authorization.blockers`. Mutation authority applies to
-`live` cycles only: a `safe` or `simulation` cycle, which is all the socket or CLI can request,
-never mutates even on a live-authorized host. An adapter that merely declares `supportsLive` is
-reported as `host-blocked` until the host grants every privileged capability it needs.
+Blockers are reported honestly in status. DNS write under the non-root service account is intentionally not granted.
 
 ## Tunnel and gateway settings
 
@@ -82,25 +78,18 @@ shutdown it restores the original resolvers.
 A Unix socket (`/run/irp/irp.sock`, mode 0600, directory 0700). Filesystem permissions are the only
 authentication, so use `sudo irp …` or run as the `irp` user. There is no TCP control port.
 
+## Status
+
 ```bash
-irp status | irp doctor
-irp runtime snapshot | decisions | incidents | capabilities
-irp runtime cycle [--simulate]
+sudo irp status
+# or: curl --unix-socket /run/irp/irp.sock http://localhost/v1/status
 ```
 
-`irp status` and `irp doctor` report `healthy` only with positive evidence; otherwise `degraded`,
-`unknown`, `blocked` (with the policy's exact reasons) or `unreachable`. Exit codes:
+Status includes `releaseStatus` (`prerelease / developer-preview`), `prereleaseBlockers`, `liveActive`, and authorization blockers.
 
-| Code | Meaning |
-| --- | --- |
-| 0 | healthy |
-| 1 | error / bad usage |
-| 2 | degraded or unknown (no verified healthy evidence, volatile state, live requested but not authorized, restore pending) |
-| 3 | daemon unreachable |
-| 4 | the latest decision was blocked |
+## Safety
 
-`irp runtime decisions` shows per decision whether it was blocked (and why), simulated, executed,
-and whether the execution was verified; `--raw` prints full records. Diagnostics only read.
-
-On SIGTERM the daemon stops accepting requests, lets a running cycle reach verification, then
-restores any resolvers it replaced. A second request while a cycle runs gets HTTP 409.
+- All live mutations go only through `PrivilegedMutationBoundary` (apply → verify → rollback → verifyRollback).
+- Control plane rejects live cycle requests; mode is fixed by daemon configuration.
+- There is no second control plane.
+- This release is **not production-certified**.
