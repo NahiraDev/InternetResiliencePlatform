@@ -66,8 +66,35 @@ export interface GatewayTrustAttestation {
   };
 }
 
+/** How one connectivity source can reach a gateway's endpoint. */
+export interface GatewayUnderlayPath {
+  readonly interfaceName: string;
+  /** The endpoint address the path was resolved for. */
+  readonly address: string;
+  readonly family: 'ipv4' | 'ipv6';
+  /** The source's next hop. Absent when the endpoint is on the source's own link. */
+  readonly nextHop?: string;
+  /** The source's route metric: lower is preferred. */
+  readonly metric: number;
+}
+
+/** Read-only view of the host's paths underneath the tunnel. */
+export interface GatewayUnderlay {
+  /** Undefined when the source has no route of its own to the endpoint. */
+  path(sourceId: string, host: string): Promise<GatewayUnderlayPath | undefined>;
+  /** The interface the host sends packets for the address out of right now. */
+  routeInterface(address: string): Promise<string | undefined>;
+  /** The interface of a route installed for exactly this address, if there is one. */
+  hostRouteInterface(address: string): Promise<string | undefined>;
+}
+
 export interface GatewayRegistrySelectionPlaneOptions {
   enabled?: boolean;
+  /**
+   * With an underlay, the tunnel's own packets are pinned to the selected source, so that several
+   * uplinks can reach one endpoint and a failed one can be left.
+   */
+  underlay?: GatewayUnderlay;
   policy?: Partial<GatewaySelectionPolicy>;
   probe?: GatewayHealthProbe;
   tunnelControlPlane?: CanonicalTunnelControlPlane;
@@ -117,6 +144,8 @@ export interface GatewayTransactionRecord {
   readonly gatewayId: string;
   readonly interfaceName: string;
   readonly routePlan?: RoutePlan;
+  /** The route that keeps the tunnel's endpoint on the selected source, when one was needed. */
+  readonly underlayPlan?: RoutePlan;
   readonly previousSourceId?: string;
   readonly updatedAt: string;
 }
@@ -180,6 +209,7 @@ interface GatewayApplication {
   readonly gatewayId: string;
   readonly tunnelId: string;
   readonly routePlan?: RoutePlan;
+  readonly underlayPlan?: RoutePlan;
   readonly previousSourceId: string | undefined;
   readonly destination: RoutingDestination | undefined;
   readonly verifiedAt: string;
@@ -212,6 +242,8 @@ export class GatewayEstablishmentError extends Error {
     this.compensationResult = compensationResult;
   }
 }
+
+const LEFT_UPLINK = "the tunnel no longer leaves through the gateway's uplink";
 
 const TRANSPORT_EVIDENCE: GatewayProbeEvidence = 'transport';
 
@@ -326,11 +358,14 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         readonly gatewayId: string;
         readonly interfaceName?: string;
         routePlan?: RoutePlan;
+        underlayPlan?: RoutePlan;
         readonly previousSourceId: string | undefined;
         /** An older establishment could not be reverted, so nothing is proven removed. */
         readonly revertFailed?: boolean;
       }
     | undefined;
+  /** When each gateway last failed to carry the destination, until it succeeds again. */
+  private readonly failedAt = new Map<string, number>();
   private recoveryOptions: GatewayRecoverOptions | undefined;
   private unreconciled: GatewayPlaneStatus['unreconciled'];
   /** There is one managed tunnel, so every lifecycle operation is serialized. */
@@ -555,7 +590,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         : { rejectionReason: candidate.rejectionReason }),
     }));
 
-    const selected = result.selected;
+    const selected = await this.preferWorkingPath(result.candidates, result.selected);
     this.selectedGatewayId = selected?.gateway.id;
     if (!selected) {
       return {
@@ -567,13 +602,151 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       };
     }
 
+    const reason =
+      selected === result.selected
+        ? result.reason
+        : `Selected ${selected.gateway.id} by observed failures and uplink priority.`;
     return {
       selectedGatewayId: selected.gateway.id,
-      switched: result.switched,
-      reason: `${result.reason} The gateway still has to be established, routed and verified against an external destination before it is operational.`,
+      switched:
+        this.currentGatewayId !== undefined && this.currentGatewayId !== selected.gateway.id,
+      reason: `${reason} The gateway still has to be established, routed and verified against an external destination before it is operational.`,
       candidates,
       evidence: TRANSPORT_EVIDENCE,
     };
+  }
+
+  /**
+   * Orders the eligible candidates by what has actually happened on them:
+   *
+   * 1. the established gateway, while it still carries the destination (no automatic failback);
+   * 2. then candidates that have not failed, then the one that failed longest ago;
+   * 3. then the lower uplink metric, then the policy's own choice.
+   */
+  private async preferWorkingPath<T extends { eligible: boolean; gateway: GatewayMetadata }>(
+    candidates: readonly T[],
+    byPolicy: T | undefined,
+  ): Promise<T | undefined> {
+    const eligible = candidates.filter((candidate) => candidate.eligible);
+    if (eligible.length < 2) return byPolicy;
+
+    const [established] = [...this.applications.keys()];
+    let working: string | undefined;
+    if (established !== undefined && eligible.some((c) => c.gateway.id === established)) {
+      if (await this.verify(established)) {
+        working = established;
+        this.failedAt.delete(established);
+      } else this.failedAt.set(established, Date.now());
+    }
+
+    const metrics = new Map<string, number>();
+    for (const { gateway } of eligible) {
+      const path = await this.options.underlay
+        ?.path(gateway.id, gateway.endpoint.host)
+        .catch(() => undefined);
+      metrics.set(gateway.id, path?.metric ?? 0);
+    }
+    const rank = (candidate: T): number[] => [
+      candidate.gateway.id === working ? 0 : 1,
+      this.failedAt.get(candidate.gateway.id) ?? 0,
+      metrics.get(candidate.gateway.id) ?? 0,
+      candidate === byPolicy ? 0 : 1,
+    ];
+    return [...eligible].sort((a, b) => {
+      const [left, right] = [rank(a), rank(b)];
+      const index = left.findIndex((value, i) => value !== right[i]);
+      return index === -1 ? 0 : left[index]! - right[index]!;
+    })[0];
+  }
+
+  /**
+   * The route that keeps the tunnel's endpoint on the gateway's own source. None is needed for an
+   * on-link endpoint or when a route to it already leaves through that source; a route through
+   * another interface that IRP did not install is never replaced.
+   */
+  private async buildUnderlayPlan(gateway: GatewayMetadata): Promise<RoutePlan | undefined> {
+    const { underlay } = this.options;
+    if (!underlay) return undefined;
+    const path = await underlay.path(gateway.id, gateway.endpoint.host);
+    if (!path)
+      throw new Error(
+        `Gateway ${gateway.id} cannot be established: its source has no route to the endpoint`,
+      );
+    const existing = await underlay.hostRouteInterface(path.address);
+    if (existing !== undefined) {
+      if (existing === path.interfaceName) return undefined;
+      throw new Error(
+        `Gateway ${gateway.id} cannot be established: an existing route sends the endpoint ` +
+          `through ${existing} and is not owned by IRP`,
+      );
+    }
+    if (path.nextHop === undefined) return undefined;
+
+    const destination: RoutingDestination = { kind: 'ip', value: path.address, family: path.family };
+    const route: Route = {
+      id: `gateway-underlay:${gateway.id}`,
+      destination: path.address,
+      prefix: path.family === 'ipv6' ? 128 : 32,
+      gateway: path.nextHop,
+      interfaceName: path.interfaceName,
+      protocol: 'static',
+      metric: 0,
+      table: { id: 'main', kind: 'main', name: 'main' },
+      family: path.family,
+      scope: 'global',
+      state: 'active',
+      priority: 10,
+      capabilities: [],
+      metadata: { gatewayId: gateway.id, underlay: true },
+    };
+    const pathId = `gateway-underlay-path:${gateway.id}`;
+    const reason = `keep the tunnel endpoint ${path.address} on ${path.interfaceName}`;
+    return {
+      id: `gateway-underlay-plan:${gateway.id}:${Date.now()}`,
+      destination,
+      candidatePaths: [],
+      selectedPath: {
+        id: pathId,
+        type: 'direct',
+        hops: [path.nextHop],
+        route,
+        capabilities: [],
+        state: 'active',
+        metadata: { gatewayId: gateway.id },
+      },
+      reason,
+      policy: [],
+      actions: [
+        {
+          type: 'apply-route',
+          capability: 'network.route',
+          input: { interfaceName: path.interfaceName, target: path.address, gatewayId: gateway.id },
+          description: reason,
+        },
+      ],
+      verification: { required: true, timeoutMs: 5_000, strategy: 'provider', status: 'pending' },
+      explanation: {
+        matchedRouteIds: [route.id],
+        eligibleCandidateIds: [pathId],
+        rejected: [],
+        policy: [],
+        scores: {},
+        selectedCandidateId: pathId,
+        reason,
+        precedence: [pathId],
+      },
+      dryRun: false,
+      createdAt: nowIso(),
+    };
+  }
+
+  /**
+   * Removes the endpoint route. The kernel drops it by itself when its link goes down, so an
+   * observed absence counts as removed.
+   */
+  private async removeUnderlay(plan: RoutePlan): Promise<boolean> {
+    if ((await this.options.routing?.rollbackPlan(plan)) === true) return true;
+    return (await this.options.routing?.verifyRollback?.(plan)) === true;
   }
 
   /** True when the configured probe can speak the gateway's declared transport. */
@@ -830,6 +1003,15 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           `Gateway ${gatewayId} cannot be established: another tunnel is still managed`,
         );
 
+      // Read-only, and before anything is reserved or changed.
+      let underlayPlan: RoutePlan | undefined;
+      try {
+        underlayPlan = await this.buildUnderlayPlan(gateway);
+      } catch (error) {
+        this.failedAt.set(gatewayId, Date.now());
+        throw error;
+      }
+
       // Reserve capacity via fleet manager - returns a fleet record with allocation details
       let capacityRecord: GatewayFleetRecord;
       try {
@@ -849,6 +1031,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
 
       let tunnelId: string | undefined;
       let routePlan: RoutePlan | undefined;
+      let underlayApplied: RoutePlan | undefined;
       let sourceSwitched = false;
       let connectAttempted = false;
       const interfaceName = declaration.interfaceName;
@@ -858,6 +1041,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         gatewayId,
         interfaceName: interfaceName ?? '',
         destination: this.destinationKey(destination),
+        ...(underlayPlan ? { underlayPlan } : {}),
         ...(previousSourceId === undefined ? {} : { previousSourceId }),
       };
       this.lastTransition = {
@@ -883,6 +1067,15 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
 
         // Recorded before the first mutation, so a crash from here on is recoverable.
         this.options.transactionStore?.write({ ...record, updatedAt: nowIso() });
+        if (underlayPlan) {
+          this.lastTransition.underlayPlan = underlayPlan;
+          const pinned = await routing.applyPlan(underlayPlan);
+          underlayApplied = pinned;
+          if (pinned.verification.status !== 'succeeded')
+            throw new Error(
+              `the endpoint of gateway ${gatewayId} could not be routed through its source`,
+            );
+        }
         connectAttempted = true;
         const connection = await tunnelPlane.connect({ configuration });
         tunnelId = connection.tunnelId;
@@ -919,6 +1112,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           gatewayId,
           tunnelId,
           routePlan,
+          ...(underlayApplied ? { underlayPlan: underlayApplied } : {}),
           previousSourceId,
           destination,
           verifiedAt: nowIso(),
@@ -926,6 +1120,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           establishedHere: true,
         };
         this.applications.set(gatewayId, application);
+        this.failedAt.delete(gatewayId);
         this.recordVerification(gatewayId, outcome);
         // Not confirmed here: the caller commits only after its own verification passed.
         return this.receipt(gatewayId, application, outcome);
@@ -936,9 +1131,11 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           sourceSwitched,
           tunnelId,
           routePlan,
+          underlayPlan: underlayApplied,
           allocationId,
           teardownTunnel: connectAttempted,
         });
+        this.failedAt.set(gatewayId, Date.now());
         if (compensationResult.errors.length === 0) this.options.transactionStore?.clear();
         this.recordVerification(gatewayId, {
           status: 'failed',
@@ -1181,6 +1378,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     sourceSwitched: boolean;
     tunnelId: string | undefined;
     routePlan: RoutePlan | undefined;
+    underlayPlan: RoutePlan | undefined;
     allocationId?: string;
     teardownTunnel: boolean;
   }): Promise<CompensationResult> {
@@ -1235,6 +1433,15 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         }
       } catch (error) {
         errors.push(error instanceof Error ? error : new Error('tunnel teardown failed'));
+      }
+    }
+
+    if (state.underlayPlan) {
+      try {
+        if (!(await this.removeUnderlay(state.underlayPlan)))
+          errors.push(new Error('endpoint route removal returned false'));
+      } catch (error) {
+        errors.push(error instanceof Error ? error : new Error('endpoint route removal failed'));
       }
     }
 
@@ -1329,6 +1536,18 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       errors.push(error instanceof Error ? error : new Error('tunnel teardown failed'));
     }
 
+    if (application.underlayPlan) {
+      try {
+        if (!(await this.removeUnderlay(application.underlayPlan))) {
+          ok = false;
+          errors.push(new Error('endpoint route removal returned false'));
+        }
+      } catch (error) {
+        ok = false;
+        errors.push(error instanceof Error ? error : new Error('endpoint route removal failed'));
+      }
+    }
+
     // Only delete application state if rollback was complete
     const applicationStatePreserved = !ok;
     if (!applicationStatePreserved) {
@@ -1359,6 +1578,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           previousSourceId: application.previousSourceId,
           ...(this.interfaceOf(gatewayId) ? { interfaceName: this.interfaceOf(gatewayId)! } : {}),
           ...(application.routePlan ? { routePlan: application.routePlan } : {}),
+          ...(application.underlayPlan ? { underlayPlan: application.underlayPlan } : {}),
         };
       }
       const result = await this._rollback(gatewayId);
@@ -1402,6 +1622,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     if (!healthy) outcome = { status: 'failed', reason: 'tunnel handshake is not healthy' };
     else if (!(await this.usesTunnel(gatewayId)))
       outcome = { status: 'failed', reason: 'the destination is not routed through the tunnel' };
+    else if (!(await this.usesOwnUplink(gatewayId)))
+      outcome = { status: 'failed', reason: LEFT_UPLINK };
     else
       outcome = await verifyDestination(destination, this.runtimeContext(context)).catch(() => ({
         status: 'failed' as const,
@@ -1409,6 +1631,41 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       }));
     this.recordVerification(gatewayId, outcome);
     return outcome.status === 'reachable';
+  }
+
+  /**
+   * The tunnel's own packets must leave through the gateway's source. When its link goes down the
+   * kernel moves them to another uplink by itself, and the destination stays reachable.
+   */
+  private async usesOwnUplink(gatewayId: string): Promise<boolean> {
+    const { underlay } = this.options;
+    if (!underlay) return true;
+    const host = this.registry.get(gatewayId)?.endpoint.host;
+    if (!host) return false;
+    try {
+      const path = await underlay.path(gatewayId, host);
+      return path !== undefined && (await underlay.routeInterface(path.address)) === path.interfaceName;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * A periodic observation of the destination, qualified by the path it took: for a committed
+   * gateway whose tunnel has left its uplink, a reachable destination is not that gateway's.
+   */
+  async observeDestination(
+    outcome: CanonicalDestinationOutcome,
+  ): Promise<CanonicalDestinationOutcome> {
+    const [application] = [...this.applications.values()];
+    const qualified: CanonicalDestinationOutcome =
+      application?.committed &&
+      outcome.status === 'reachable' &&
+      !(await this.usesOwnUplink(application.gatewayId))
+        ? { status: 'failed', reason: LEFT_UPLINK }
+        : outcome;
+    this.recordDestinationObservation(qualified);
+    return qualified;
   }
 
   /** A reachable destination proves nothing about a tunnel its packets do not use. */
@@ -1461,12 +1718,18 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         throw new Error(`Gateway ${gatewayId} has no verified establishment to commit`);
       if ((await this.options.routing?.confirmPlan?.(application.routePlan)) === false)
         throw new Error(`Gateway ${gatewayId} route could not be confirmed`);
+      if (
+        application.underlayPlan &&
+        (await this.options.routing?.confirmPlan?.(application.underlayPlan)) === false
+      )
+        throw new Error(`Gateway ${gatewayId} endpoint route could not be confirmed`);
       this.options.transactionStore?.write({
         schemaVersion: 1,
         state: 'committed',
         gatewayId,
         interfaceName: this.interfaceOf(gatewayId) ?? '',
         routePlan: application.routePlan,
+        ...(application.underlayPlan ? { underlayPlan: application.underlayPlan } : {}),
         ...(application.destination
           ? { destination: this.destinationKey(application.destination) }
           : {}),
@@ -1500,14 +1763,19 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       const proven = await this.options.routing?.verifyRollback?.(transition.routePlan);
       if (proven !== true) return false;
     }
+    if (transition.underlayPlan) {
+      const proven = await this.options.routing?.verifyRollback?.(transition.underlayPlan);
+      if (proven !== true) return false;
+    }
     const active = this.connectivity.getActiveSource()?.sourceId;
     return transition.previousSourceId === gatewayId || active !== gatewayId;
   }
 
-  /** The route plan of a committed establishment, which route recovery must keep. */
-  committedRoutePlanId(): string | undefined {
+  /** The route plans of a committed establishment, which route recovery must keep. */
+  committedRoutePlanIds(): readonly string[] {
     const record = this.options.transactionStore?.read();
-    return record?.state === 'committed' ? record.routePlan?.id : undefined;
+    if (record?.state !== 'committed') return [];
+    return [record.routePlan?.id, record.underlayPlan?.id].filter(isDefined);
   }
 
   /**
@@ -1568,7 +1836,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       };
     }
     if (!record) return { outcome: 'none' };
-    const { gatewayId, routePlan, previousSourceId } = record;
+    const { gatewayId, routePlan, underlayPlan, previousSourceId } = record;
     const gone = async () =>
       (await this.options.tunnelRemoved?.(record.interfaceName).catch(() => false)) === true;
     const removeRoute = async (): Promise<boolean> => {
@@ -1588,7 +1856,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         };
       const routeRemoved = await removeRoute();
       if (!(await gone())) await options.discardOrphan?.();
-      if (!(await gone()) || !routeRemoved)
+      const underlayRemoved = !underlayPlan || (await this.removeUnderlay(underlayPlan));
+      if (!(await gone()) || !routeRemoved || !underlayRemoved)
         return { outcome: 'failed', gatewayId, reason: 'leftover state could not be removed' };
       this.options.transactionStore?.clear();
       return { outcome, gatewayId, ...(why ? { reason: why } : {}) };
@@ -1620,6 +1889,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         gatewayId,
         tunnelId,
         ...(routePlan ? { routePlan } : {}),
+        ...(underlayPlan ? { underlayPlan } : {}),
         previousSourceId,
         destination: this.options.destination,
         verifiedAt: record.updatedAt,
@@ -1652,7 +1922,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       evidence?.gatewayId === application.gatewayId &&
       evidence.reachable &&
       now - Date.parse(evidence.checkedAt) <= OPERATIONAL_EVIDENCE_MAX_AGE_MS &&
-      (await this.usesTunnel(application.gatewayId));
+      (await this.usesTunnel(application.gatewayId)) &&
+      (await this.usesOwnUplink(application.gatewayId));
     return {
       configured: this.configured,
       trustedGatewayIds: this.gateways().map((gateway) => gateway.id),

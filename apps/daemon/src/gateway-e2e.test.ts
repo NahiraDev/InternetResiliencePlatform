@@ -45,6 +45,8 @@ const isolated = (): boolean => {
   }
 };
 
+type Uplink = GatewayEgressLab['uplinks'][number];
+
 interface Health {
   lifecycle: string;
   scheduler: { runsTotal: number; failedTotal: number };
@@ -72,8 +74,10 @@ afterEach(async () => {
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function setUp(): Promise<{ lab: GatewayEgressLab; dir: string; env: NodeJS.ProcessEnv }> {
-  const lab = await createGatewayEgressLab();
+async function setUp(
+  options: Parameters<typeof createGatewayEgressLab>[0] = {},
+): Promise<{ lab: GatewayEgressLab; dir: string; env: NodeJS.ProcessEnv }> {
+  const lab = await createGatewayEgressLab(options);
   const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-gw-'));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   cleanup.push(() => lab.teardown());
@@ -317,4 +321,67 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     expect(existsSync(record)).toBe(false);
     await revoked.stop('SIGTERM');
   }, 300_000);
+
+  it('moves to the other uplink when the preferred one fails upstream with its link still up', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env } = await setUp({ dualUplink: true });
+    await lab.startDestinationListener();
+    const [primary, secondary] = lab.uplinks as [Uplink, Uplink];
+    const ids = [primary, secondary].map((u) => `linux-host:${u.interfaceName}`);
+    const endpoint = env.IRP_WIREGUARD_ENDPOINT_HOST!;
+    const daemon = await startDaemon({ ...env, IRP_GATEWAY_TRUSTED_SOURCE_IDS: ids.join(',') });
+    const committedOn = (id: string, ms: number) =>
+      daemon.until(
+        `a gateway committed on ${id}`,
+        async () => ((await daemon.health()).gatewaySelection.operationalGatewayId === id ? true : undefined),
+        ms,
+      );
+
+    // The preferred (lower metric) uplink is used first.
+    await committedOn(ids[0]!, CYCLE_WAIT_MS);
+    expect(await lab.routeGet(endpoint)).toContain(`dev ${primary.interfaceName}`);
+
+    // Carrier and the default route stay; only the path beyond the next hop dies.
+    await lab.failUpstream(primary.interfaceName);
+    await committedOn(ids[1]!, 3 * CYCLE_WAIT_MS);
+    expect(await lab.routeGet(endpoint)).toContain(`dev ${secondary.interfaceName}`);
+    expect(await lab.routeGet(lab.destination)).toContain(`dev ${lab.tunnelInterface}`);
+    expect((await lab.observedPeerAddresses()).length).toBeGreaterThan(0);
+
+    // A restart keeps the choice, including the endpoint route.
+    await daemon.stop('SIGKILL');
+    const second = await startDaemon({ ...env, IRP_GATEWAY_TRUSTED_SOURCE_IDS: ids.join(','), IRP_RUNTIME_ENABLED: '0' });
+    expect((await second.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'restored', operational: true });
+    expect(await lab.routeGet(endpoint)).toContain(`dev ${secondary.interfaceName}`);
+    await second.stop('SIGTERM');
+
+    // Revoking trust removes the tunnel route, the interface and the endpoint route.
+    const revoked = await startDaemon({ ...env, IRP_RUNTIME_ENABLED: '0', IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:none' });
+    expect(execFileSync('ip', ['route', 'show', endpoint], { encoding: 'utf8' }).trim()).toBe('');
+    expect(await lab.clientWireguard(['dump']).catch(() => 'absent')).toBe('absent');
+    await revoked.stop('SIGTERM');
+  }, 600_000);
+
+  it('leaves an uplink whose link goes down, although the kernel already dropped its routes', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env } = await setUp({ dualUplink: true });
+    await lab.startDestinationListener();
+    const [primary, secondary] = lab.uplinks as [Uplink, Uplink];
+    const ids = [primary, secondary].map((u) => `linux-host:${u.interfaceName}`);
+    const endpoint = env.IRP_WIREGUARD_ENDPOINT_HOST!;
+    const daemon = await startDaemon({ ...env, IRP_GATEWAY_TRUSTED_SOURCE_IDS: ids.join(',') });
+    const committedOn = (id: string) =>
+      daemon.until(
+        `a gateway committed on ${id}`,
+        async () => ((await daemon.health()).gatewaySelection.operationalGatewayId === id ? true : undefined),
+        3 * CYCLE_WAIT_MS,
+      );
+    await committedOn(ids[0]!);
+
+    execFileSync('ip', ['link', 'set', primary.interfaceName, 'down']);
+    await committedOn(ids[1]!);
+    expect(await lab.routeGet(endpoint)).toContain(`dev ${secondary.interfaceName}`);
+    expect(await lab.routeGet(lab.destination)).toContain(`dev ${lab.tunnelInterface}`);
+    await daemon.stop('SIGTERM');
+  }, 600_000);
 });

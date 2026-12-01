@@ -124,10 +124,20 @@ In gateway mode the gateway plane is the only owner of the tunnel: the tunnel po
 ### Execution flow of one live cycle
 
 1. The egress observation probes `IRP_GATEWAY_DESTINATION_HOST:PORT`. Unreachable is diagnosed as `upstream_or_egress_issue`, which proposes `connectivity_failover`.
-2. Only sources listed in `IRP_GATEWAY_TRUSTED_SOURCE_IDS` are candidates. A candidate is selectable only if the kernel routes the WireGuard endpoint through that source's interface.
-3. Inside the privileged boundary: write the transaction record, create the WireGuard tunnel and confirm the peer, install the split route through the route executor, verify the destination through it.
+2. Only sources listed in `IRP_GATEWAY_TRUSTED_SOURCE_IDS` are candidates. A candidate is selectable only if that source's interface has its own usable route to the WireGuard endpoint.
+3. Inside the privileged boundary: write the transaction record, pin the endpoint to the selected source (see below), create the WireGuard tunnel and confirm the peer, install the split route through the route executor, verify the destination through it.
 4. The boundary verifies again, then commits: the route is confirmed and the record becomes `committed`.
 5. Any failure removes the route and the interface, restores the previous source, and proves the removal. A cancel or timeout after apply takes the same path.
+
+### Several uplinks
+
+Each trusted source reaches the same WireGuard endpoint over its own route.
+
+- **Pin.** When the endpoint is an IP literal and the source reaches it through a next hop, a host route (`endpoint/32 via <next hop> dev <source>`) is installed before the tunnel connects, recorded with the gateway, kept across restarts and removed on rollback. A host route that IRP did not install is never replaced: if it points at another interface, establishment is refused.
+- **Order.** The established gateway while it still carries the destination; then sources that have not failed; then the one that failed longest ago; then the lower route metric.
+- **Failover.** An upstream failure (link still up) or a lost link moves the gateway to another trusted source. The kernel moves tunnel packets by itself when a link goes down, so a gateway is `operational` only while those packets leave through its own source.
+- **No automatic failback.** A recovered preferred uplink is used again only when the current one fails.
+- The failure history is kept in memory and starts empty after a restart. A host-name endpoint is not pinned, so only the uplink the kernel already prefers can be used.
 
 ### Restart
 
@@ -156,10 +166,11 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 | Tunnel without gateway selection (`IRP_TUNNEL_ENABLED` only) | Configured and observed; not run end to end |
 | `IRP_WIREGUARD_AUTOCONNECT` in gateway mode | Not used: the gateway lifecycle decides |
 | Kill switch, DNS through the tunnel | Not applied by this path (reported as not active) |
+| Failover of one tunnel endpoint between two uplinks (upstream loss, link down) | Operational in network namespaces, IPv4 |
+| IPv6 uplink pinning | Implemented, not tested |
 | Full-tunnel routing, more than one tunnel endpoint, operator revert command | Not implemented |
-| Pinning WireGuard UDP to a chosen uplink | Not implemented |
 
-Because the endpoint's packets follow the kernel's existing routes, this path does not move traffic between uplinks by itself. It brings up the configured tunnel when the destination is unreachable without it.
+Only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel.
 
 Other limits: the pre-selection probe is transport evidence only; a destination that stays unreachable is retried every cycle; a short destination outage after commit causes teardown and re-establishment; a gateway mutation that cannot be proven undone is reported as failed and the runtime stays failed until restart; if the runtime's own check fails just after commit, the cycle is `degraded`, the committed gateway stays, and a later cycle replaces it if the destination is still unreachable.
 
@@ -169,7 +180,7 @@ The container kernel has no WireGuard module, so privileged runs used **userspac
 
 ```bash
 pnpm turbo run build --filter=@irp/daemon...
-# real daemon process, empty namespace: 5 passed
+# real daemon process, empty namespace: 7 passed (2026-12-01), two of them with two uplinks
 (cd apps/daemon && unshare -n env IRP_GATEWAY_E2E=1 IRP_REQUIRE_NETNS_E2E=1 npx vitest run src/gateway-e2e.test.ts)
 # gateway egress: 2 passed
 (cd packages/linux-client && unshare -n npx vitest run src/gateway-egress.integration.test.ts)
