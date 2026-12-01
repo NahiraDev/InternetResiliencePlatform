@@ -24,6 +24,7 @@ import type { ConnectivityManager } from '@irp/connectivity';
 import { InMemoryGatewayFleetManager, InMemoryGatewayRegistry } from '@irp/gateway-registry';
 import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
 import {
+  createLinuxGatewayUnderlay,
   createLinuxInterfaceRemovedCheck,
   createLinuxRouteUsesInterfaceCheck,
   LinuxUnderlayGatewayProbe,
@@ -172,11 +173,13 @@ export function createLinuxGatewaySelectionPlane(
 
   // One registry, shared with the fleet manager that accounts for the single tunnel's capacity.
   const registry = new InMemoryGatewayRegistry();
+  const underlay = createLinuxGatewayUnderlay(connectivity, options.netns);
   return new CanonicalGatewaySelectionPlane(connectivity, {
+    underlay,
     enabled: true,
     registry,
     fleetManager: new InMemoryGatewayFleetManager(registry),
-    probe: new LinuxUnderlayGatewayProbe(connectivity, options.netns),
+    probe: new LinuxUnderlayGatewayProbe(underlay, options.netns),
     tunnelRemoved: createLinuxInterfaceRemovedCheck(options.netns),
     routeUsesInterface: createLinuxRouteUsesInterfaceCheck(options.netns),
     ...(options.stateDirectory

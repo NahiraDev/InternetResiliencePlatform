@@ -346,8 +346,7 @@ export function createLinuxNetworkControlPlane(
       new LinuxGatewayEgressObservationProvider(gatewayDestination, async (destination, context) => {
         await gatewayPlane.reconcilePending();
         const outcome = await probeDestination(destination, context);
-        gatewayPlane.recordDestinationObservation(outcome);
-        return outcome;
+        return gatewayPlane.observeDestination(outcome);
       }),
     );
   } else if (wireGuard) {
@@ -361,7 +360,7 @@ export function createLinuxNetworkControlPlane(
   }
 
   const recover = async (recovery: LinuxRecoveryOptions): Promise<LinuxRecoveryReport> => {
-    let retain: string | undefined;
+    let retain: readonly string[] = [];
     // A record left behind while gateway selection is no longer configured is reported and its
     // route is kept; nothing can be verified or reverted safely without the configuration.
     let abandoned: GatewayRecoveryReport | undefined;
@@ -369,11 +368,12 @@ export function createLinuxNetworkControlPlane(
       ? join(options.stateDirectory, GATEWAY_TRANSACTION_FILE)
       : undefined;
     try {
-      if (gatewayPlane) retain = gatewayPlane.committedRoutePlanId();
+      if (gatewayPlane) retain = gatewayPlane.committedRoutePlanIds();
       else if (recordFile && existsSync(recordFile)) {
         const record = new FileGatewayTransactionStore(recordFile).read();
         if (record) {
-          if (record.state === 'committed') retain = record.routePlan?.id;
+          if (record.state === 'committed')
+            retain = [record.routePlan?.id, record.underlayPlan?.id].filter((id) => id !== undefined);
           abandoned = {
             outcome: 'pending',
             gatewayId: record.gatewayId,
@@ -388,7 +388,7 @@ export function createLinuxNetworkControlPlane(
     }
     // Routes first: an unverified route is undone before the interface under it is touched.
     const routes = recovery.recoverRoutes
-      ? await routeExecutor.recoverInterrupted(Date.now, new Set(retain ? [retain] : []))
+      ? await routeExecutor.recoverInterrupted(Date.now, new Set(retain))
       : undefined;
     const gateway =
       gatewayPlane && wireGuard
