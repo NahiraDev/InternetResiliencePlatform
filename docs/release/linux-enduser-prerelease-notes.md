@@ -6,11 +6,11 @@
 
 ## Base
 
-Current main SHA at time of this note: `d6fa748f4526a75845b30c6aa1bdf5e9335cd614` (origin/main)
+Current main SHA at time of this note: `efc35491e2ff32fe8ce4f2a0775e95300de601ca` (origin/main, includes #567 and #569)
 
 Branch used for continuous tracking: `release/linux-enduser-ready`
 
-Latest continuous verification: 2026-11-28 21:40 UTC (self-contained packaging integrated) (verify-linux-prerelease.sh all contracts green; independent source review of units, host trust, mutation boundary, status surfaces).
+Latest continuous verification: 2026-12-01 03:47 UTC (post-#569 merge; verify-linux-prerelease.sh all contracts green; independent source review of units, host trust, mutation boundary, status surfaces).
 
 ## What works correctly today on Linux (Debian 13)
 
