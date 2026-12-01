@@ -1,3 +1,16 @@
+## Autonomous engineer checkpoint (2026-12-01 08:11 UTC) — live inspection; PR #570 open with mixed checks
+
+- Base SHA: `efc35491e2ff32fe8ce4f2a0775e95300de601ca` (origin/main, includes merged #569)
+- Open PR: #570 (release/linux-enduser-ready @ fecd741bdca00a7997c82275dccf8953ae5e6eeb)
+- Completed this run:
+  - Confirmed live main at efc35491e2ff32fe8ce4f2a0775e95300de601ca.
+  - Open PR #570 tracks Linux end-user path; mergeable_state unstable due to in-progress/failed/cancelled checks (Vercel blocked, some GitHub Actions in_progress or cancelled).
+  - Phase 150 and 94–150 remain PARTIAL pending exact-SHA CI evidence.
+  - Confirmed no second control plane; ResilienceRuntime remains canonical.
+  - External blockers persist: Linux runtime soak (#323), PostgreSQL production (#410/#411), full Phase 150 evidence.
+- Honest status: **prerelease / developer-preview only**. Not production-certified.
+- Next: Wait for exact-SHA checks on #570 or fix root causes; do not merge while checks pending/failed. Continue independent work on gaps.
+
 ## Autonomous engineer checkpoint (2026-11-30 23:40 UTC) — continuous verification; Linux end-user path ready for owner approval PR
 
 - Base SHA: `5e085c182c9f03e679cb0e78dc5e8f451448babf` (origin/main, includes merged #568)
@@ -281,3 +294,4 @@
   - Full production certification / Phase 150 evidence remains open
 - Honest status: **prerelease / developer-preview only**. Not production-certified.
 - Next: Final release approval, tagging, and publish remain exclusively with the repository owner.
+
