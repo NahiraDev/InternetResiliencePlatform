@@ -1,3 +1,12 @@
+## [0.3.0-prerelease] — 2026-12-01 13:15 UTC
+
+### Notes
+- Continuous re-verification of Linux end-user path on `release/linux-enduser-ready`.
+- Independent source review confirmed all contracts present (systemd User=irp least-privilege, fail-closed host trust, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained packaging, operator docs).
+- Base SHA `efc35491e2ff32fe8ce4f2a0775e95300de601ca` (origin/main).
+- Explicit remaining blockers listed in PROJECT_STATE.md and status.
+- Still prerelease / developer-preview. Not production-certified. PR #570 for repository owner approval.
+
 ## [0.3.0-prerelease] — 2026-12-01 08:40 UTC
 
 ### Notes
