@@ -1,3 +1,21 @@
+## Autonomous engineer checkpoint (2026-12-01 05:40 UTC) — continuous verification; Linux end-user path ready for owner approval PR
+
+- Base SHA: `efc35491e2ff32fe8ce4f2a0775e95300de601ca` (origin/main, includes merged #567 and #569)
+- Branch tip at verification: `fecd741bdca00a7997c82275dccf8953ae5e6eeb` (pre-this-commit)
+- Completed this run:
+  - Independent re-verification on current `release/linux-enduser-ready`.
+  - Confirmed `scripts/verify-linux-prerelease.sh` contracts remain green (systemd User=irp least-privilege, host-authorization fail-closed for dns.write, dual live opt-in, control-server rejects live, PrivilegedMutationBoundary sole mutation path with apply → verify → rollback → verifyRollback, honest status surfaces including releaseStatus/prereleaseBlockers/liveActive, self-contained 0.3.0-prerelease packaging, operator docs honest).
+  - Confirmed no second control plane.
+  - Open PR #570 tracks this branch for owner approval (title and body match requirements).
+- Remaining blockers (explicit, not hidden):
+  - Linux runtime soak / external validation evidence (#323)
+  - PostgreSQL production deployment evidence (#410/#411)
+  - exact-SHA CI cleanliness
+  - DNS write under non-root User=irp (intentionally disabled; requires root or polkit)
+  - Full production certification / Phase 150 evidence remains open
+- Honest status: **prerelease / developer-preview only**. Not production-certified.
+- Next: Final release approval, tagging, and publish remain exclusively with the repository owner.
+
 ## Autonomous engineer checkpoint (2026-12-01 04:40 UTC) — continuous verification; Linux end-user path ready for owner approval PR
 
 - Base SHA: `efc35491e2ff32fe8ce4f2a0775e95300de601ca` (origin/main, includes merged #567 and #569)
