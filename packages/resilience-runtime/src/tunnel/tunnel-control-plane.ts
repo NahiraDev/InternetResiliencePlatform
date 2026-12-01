@@ -126,7 +126,13 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
     if (this.managedTunnelId !== undefined) return { tunnelId: this.managedTunnelId };
     const tunnel = await this.manager.configure(this.providerId!, configuration ?? this.configuration!);
-    await this.manager.adopt(tunnel.id);
+    try {
+      await this.manager.adopt(tunnel.id);
+    } catch (error) {
+      // Nothing on the host was adopted; only the manager's slot is released.
+      await this.manager.destroyTunnel(tunnel.id).catch(() => {});
+      throw error;
+    }
     this.managedTunnelId = tunnel.id;
     this.activeTunnelId = tunnel.id;
     return { tunnelId: tunnel.id };
@@ -142,7 +148,10 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     const tunnelId = this.managedTunnelId;
     if (tunnelId === undefined) return true;
     try {
-      await this.manager.disconnectTunnel(tunnelId);
+      // A retry after a failed release must not disconnect twice.
+      if (this.manager.getTunnel(tunnelId)?.state !== 'disconnected')
+        await this.manager.disconnectTunnel(tunnelId);
+      await this.manager.destroyTunnel(tunnelId);
       this.activeTunnelId = undefined;
       this.managedTunnelId = undefined;
       return true;

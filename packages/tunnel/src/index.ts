@@ -661,6 +661,25 @@ export class TunnelManager implements RecoveryTunnelActions {
       this.locks.delete(tunnelId);
     }
   }
+  /**
+   * Releases a tunnel that is no longer connected, freeing its slot. The caller disconnects first.
+   */
+  async destroyTunnel(tunnelId: string): Promise<void> {
+    if (this.locks.has(tunnelId)) throw tunnelErrors.state('Concurrent tunnel operation rejected');
+    this.locks.add(tunnelId);
+    try {
+      const tunnel = this.mustTunnel(tunnelId);
+      if (!['configured', 'disconnected'].includes(tunnel.state))
+        throw tunnelErrors.state('Only a tunnel that is not connected can be destroyed', {
+          tunnelId,
+          state: tunnel.state,
+        });
+      await this.mustProvider(tunnel.providerId).destroy(tunnel);
+      this.tunnels.delete(tunnelId);
+    } finally {
+      this.locks.delete(tunnelId);
+    }
+  }
   async reconnectTunnel(tunnelId: string): Promise<TunnelConnection> {
     this.metrics?.record('tunnel_reconnect_total', 1);
     await this.publish('tunnel.reconnect.requested', tunnelId, {});
