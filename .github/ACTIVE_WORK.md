@@ -4,14 +4,15 @@ Canonical coordination record for parallel agents. This file is intentionally sh
 
 ## Current baseline
 
-- Current implementation baseline: **Phases 94–150 implemented locally** (branch `phase/94-150-implementation`, PARTIAL pending exact-SHA CI). Phase 93 and earlier unchanged. ResilienceRuntime remains the sole production mutation authority.
+- Current implementation baseline: **Phases 94–150 implemented locally** (PARTIAL pending exact-SHA CI evidence and live/production validation). Phase 93 and earlier unchanged. ResilienceRuntime remains the sole production mutation authority.
 - Current execution tracker: open issues **#272**, **#323**, **#410**, **#411**, **#463**.
 - Main branch: `main`
-- Current main commit reviewed: `3f6535aee9228764f93f35ee2d7371af0e4d1e2c`.
+- Current main commit reviewed: `caa00f4e7a47b00e7ef4665742663f6db69d7ee8` (merge of PR #567, 2026-12-01).
 - Phase 71 status: implementation/release contract work exists; external release certification remains open. Published GitHub Release v0.2.1 is developer-preview evidence only.
 - Release certification must not be inferred from source presence, local tests, or architecture checks alone.
 - Current work must close source → contract → consumer → entrypoint → execution → outcome gaps without creating a second control plane or declaring completion from source presence alone.
-- Open PRs: dependabot updates and state reconciliation PR (this).
+- Open PRs: none.
+- CI evidence on `caa00f4e7a47b00e7ef4665742663f6db69d7ee8`: CI, System Assurance, Linux Daemon Package, Runtime Lab = success; Docker Publish = failure (Trivy HIGH/CRITICAL on published image).
 
 ## Active agent slots
 
