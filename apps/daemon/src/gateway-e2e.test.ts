@@ -12,7 +12,7 @@
  * and with IRP_REQUIRE_NETNS_E2E=1 an unmet requirement fails instead of skipping.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -125,7 +125,33 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
       if (value !== undefined) return value;
       await delay(500);
     }
-    throw new Error(`timed out waiting for ${what}\n${logs.slice(-6000)}`);
+    throw new Error(`timed out waiting for ${what}\n${logs.slice(-6000)}\n${await diagnostics()}`);
+  };
+  // What a failing run needs to be understood from its CI log alone: the daemon's own view (gateway
+  // status, latest decisions) and the kernel's (addresses, routes, WireGuard), with no key material.
+  const diagnostics = async (): Promise<string> => {
+    const parts: string[] = [];
+    const tryJson = async (label: string, path: string) => {
+      try {
+        const value = await get<unknown>(path);
+        const text = JSON.stringify(Array.isArray(value) ? value.slice(-3) : value);
+        parts.push(`--- ${label}: ${text.slice(0, 3000)}`);
+      } catch (error) {
+        parts.push(`--- ${label}: unavailable (${error instanceof Error ? error.message : String(error)})`);
+      }
+    };
+    await tryJson('GET /v1/gateway', '/v1/gateway');
+    await tryJson('GET /v1/decisions (last 3)', '/v1/decisions');
+    for (const [file, args] of [
+      ['ip', ['-br', 'addr']],
+      ['ip', ['route']],
+      ['wg', ['show', 'all']],
+    ] as const) {
+      const result = spawnSync(file, [...args], { encoding: 'utf8', timeout: 5000 });
+      const text = `${result.stdout ?? ''}${result.stderr ?? ''}`.replace(/^[A-Za-z0-9+/]{43}=\s/gm, '<key>');
+      parts.push(`--- ${file} ${args.join(' ')}: ${text.trim().slice(0, 1500)}`);
+    }
+    return parts.join('\n');
   };
   await until('the daemon to run', async () => ((await health()).lifecycle === 'running' ? true : undefined), 40_000);
   const post = <T>(path: string, body: unknown) => controlRequest(socket, 'POST', path, body, 60_000) as Promise<T>;
