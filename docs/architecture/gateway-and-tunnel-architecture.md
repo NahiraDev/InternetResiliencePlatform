@@ -168,7 +168,8 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 | Kill switch, DNS through the tunnel | Not applied by this path (reported as not active) |
 | Failover of one tunnel endpoint between two uplinks (upstream loss, link down) | Operational in network namespaces, IPv4 |
 | IPv6 uplink pinning | Implemented, not tested |
-| Full-tunnel routing, more than one tunnel endpoint, operator revert command | Not implemented |
+| Operator inspect / revert / resume of a committed gateway (`irp gateway status|revert|resume`, daemon control API) | Operational in network namespaces |
+| Full-tunnel routing, more than one tunnel endpoint | Not implemented |
 
 Only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel.
 
@@ -188,11 +189,14 @@ pnpm turbo run build --filter=@irp/daemon...
 (cd packages/linux-client && IRP_REQUIRE_NETNS_E2E=1 npx vitest run src/linux-chain.e2e.test.ts src/linux-route-mutation.integration.test.ts)
 ```
 
-These two WireGuard suites are skipped in an ordinary `pnpm test` run, and CI does not yet require them.
+The gateway daemon E2E and the gateway unit suites are a **required CI job** (`linux-gateway-e2e`): `scripts/require-test-results.mjs` fails it if any listed test is skipped, failed, undiscovered or unlisted (`infra/ci/gateway-e2e-required.json`). The job uses kernel WireGuard when the runner has it and test-only `wireguard-go` otherwise, and records which in its summary; userspace runs are not kernel validation.
+
+### Operator revert design
+
+`irp gateway revert <id> [--revision <r>]` goes through `ResilienceRuntime.revertGateway` and the privileged mutation boundary (intent `gateway_revert`), never around it. The record moves `committed` to `reverting` (persisted before the first mutation, so a restart finishes the revert rather than adopting the gateway), then the existing rollback removes the tunnel and pinned routes, and the record becomes `held` only after the host is observed clean. `held` blocks re-establishment until `irp gateway resume <id>`. Ids and revisions that do not match, interfaces IRP does not own, or interfaces that cannot be inspected are refused with nothing changed. Operator mutations exclude the scheduled cycle. Operations guide: `docs/operations/debian-wireguard-gateway.md`.
 
 ### Remaining blockers for a personal Linux Alpha
 
-1. The Debian package and systemd unit do not provision the tunnel: no `wireguard-tools` dependency, no `LoadCredential=` for the peer key, no example `IRP_WIREGUARD_*` / `IRP_GATEWAY_*` settings.
-2. Nothing has run with kernel WireGuard, as the unprivileged `irp` user with `CAP_NET_ADMIN`, or on physical Ubuntu 24.04 with a real uplink and server.
-3. No operator command to inspect and revert a committed gateway.
-4. CI does not run the WireGuard namespace suites.
+1. Nothing has run with kernel WireGuard end to end, or on physical hardware with a real uplink and server. The Debian 13 package acceptance (`linux-daemon-package.yml`) has not run yet on this branch; the local rehearsal used Ubuntu 24.04, userspace WireGuard and a hand-delivered credential.
+2. `apt remove` does not undo a live gateway (documented; revert first).
+3. IPv6 pinning is untested; no automatic failback.
