@@ -1,47 +1,44 @@
-## Autonomous engineer checkpoint (2026-12-02 00:45 UTC) — continuous verification; Linux end-user path ready for owner approval
+# PROJECT_STATE — Internet Resilience Platform
 
-- Base SHA: `77eb5932564e910a6513afaead4d244c16a98faa` (origin/main; fully merged into branch)
-- Branch tip at verification: (updated by this commit)
-- Completed this run:
-  - Independent re-verification of `release/linux-enduser-ready`.
-  - Confirmed `scripts/verify-linux-prerelease.sh` contracts are present and consistent.
-  - Confirmed systemd units (infra + linux-client): User=irp, CAP_NET_ADMIN only, NoNewPrivileges=true, ProtectSystem=strict.
-  - host-authorization.ts fail-closed: dns.write requires euid===0 + resolvectl; blockers reported when absent.
-  - Dual live opt-in required; control-server rejects live mode over socket.
-  - PrivilegedMutationBoundary is the sole mutation path (apply → verify → rollback → verifyRollback).
-  - Status surfaces: releaseStatus, prereleaseBlockers, liveActive, authorization blockers.
-  - Packaging 0.3.0-prerelease self-contained via assemble script; operator docs honest.
-  - Confirmed no second control plane.
-  - Open PR #570 tracks this branch for owner approval (title matches).
-- Remaining blockers (explicit, not hidden):
-  - Linux runtime soak / external validation evidence (#323)
-  - PostgreSQL production deployment evidence (#410/#411)
-  - exact-SHA CI cleanliness
-  - DNS write under non-root User=irp (intentionally disabled; requires root or polkit)
-  - Full production certification / Phase 150 evidence remains open
-- Honest status: **prerelease / developer-preview only**. Not production-certified.
-- Next: Final release approval, tagging, and publish remain exclusively with the repository owner.
+**Status:** prerelease / developer-preview (not production-certified)  
+**Last verification:** 2026-12-02 02:48 UTC  
+**Branch:** `release/linux-enduser-ready`  
+**Base SHA (origin/main):** `77eb5932564e910a6513afaead4d244c16a98faa`  
+**Open PR for owner approval:** https://github.com/NahiraDev/InternetResiliencePlatform/pull/570
 
-## Autonomous engineer checkpoint (2026-12-01 22:39 UTC) — continuous verification; Linux end-user path ready for owner approval
+## What works correctly today on Linux
 
-- Base SHA: `77eb5932564e910a6513afaead4d244c16a98faa` (origin/main; fully merged into branch)
-- Branch tip at verification: `2ef77b62c86c6f0e18a812274c09899177b7db12`
-- Completed this run:
-  - Independent re-verification of `release/linux-enduser-ready`.
-  - Ran `scripts/verify-linux-prerelease.sh` — EXIT 0; all contracts green.
-  - Confirmed systemd units (infra + linux-client): User=irp, CAP_NET_ADMIN only, NoNewPrivileges=true, ProtectSystem=strict.
-  - host-authorization.ts fail-closed: dns.write requires euid===0 + resolvectl; blockers reported when absent.
-  - Dual live opt-in required; control-server rejects live mode over socket.
-  - PrivilegedMutationBoundary is the sole mutation path (apply → verify → rollback → verifyRollback).
-  - Status surfaces: releaseStatus, prereleaseBlockers, liveActive, authorization blockers.
-  - Packaging 0.3.0-prerelease self-contained via assemble script; operator docs honest.
-  - Confirmed no second control plane.
-  - Open PR #570 tracks this branch for owner approval (title matches; body will be updated to current tip).
-- Remaining blockers (explicit, not hidden):
-  - Linux runtime soak / external validation evidence (#323)
-  - PostgreSQL production deployment evidence (#410/#411)
-  - exact-SHA CI cleanliness
-  - DNS write under non-root User=irp (intentionally disabled; requires root or polkit)
-  - Full production certification / Phase 150 evidence remains open
-- Honest status: **prerelease / developer-preview only**. Not production-certified.
-- Next: Final release approval, tagging, and publish remain exclusively with the repository owner.
+- Daemon installs and starts under systemd as `User=irp` / `Group=irp`.
+- Least privilege: `CapabilityBoundingSet=CAP_NET_ADMIN`, `AmbientCapabilities=CAP_NET_ADMIN`, `NoNewPrivileges=true`, `ProtectSystem=strict`.
+- Host trust is fail-closed. `dns.write` is granted only when `euid === 0` and `resolvectl` is present; otherwise a blocker is reported and the capability is not claimed.
+- Dual opt-in required for live mode (`IRP_RUNTIME_MODE=live` + `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`). Example env defaults to safe; live flag is commented out.
+- Control plane (Unix socket) rejects any request for live cycle mode. Live is configured only via daemon environment, never over the socket.
+- All live mutations go exclusively through `PrivilegedMutationBoundary` (`apply` → `verify` → on failure `rollback` → `verifyRollback`).
+- Status surface is honest: `releaseStatus`, `prereleaseBlockers`, `authorization.liveActive`, `authorization.blockers`, and host evidence.
+- Packaging is self-contained (`scripts/assemble-linux-daemon-package.mjs` + `scripts/build-linux-daemon-deb.sh`); version `0.3.0-prerelease` / `0.3.0~prerelease`.
+- Operator documentation (`docs/operations/linux-enduser-guide.md`, prerelease notes, install script) states what the system will and will not do.
+- `scripts/verify-linux-prerelease.sh` reports EXIT 0 (contracts present in tree). This is a source-contract check, not a production certification.
+
+## Explicit remaining blockers (not hidden)
+
+- Linux runtime soak / external validation evidence (#323)
+- PostgreSQL production deployment evidence (#410 / #411)
+- exact-SHA CI cleanliness for the full release gate
+- DNS write under non-root `User=irp` (intentionally disabled; requires root or explicit polkit, not shipped)
+- Full production certification / Phase 150 evidence
+
+## Hard constraints observed
+
+- No second control plane.
+- No production certification claim.
+- DNS write behaviour remains honest under the shipped `User=irp` unit.
+- Final release approval, tagging, and publish remain exclusively with the repository owner.
+
+## Verification evidence (this run)
+
+```
+$ bash scripts/verify-linux-prerelease.sh
+... all expected Linux prerelease contracts are present in the tree.
+This does NOT certify production readiness.
+EXIT 0
+```
