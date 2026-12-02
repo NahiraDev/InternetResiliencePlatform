@@ -29,6 +29,11 @@ import type {
   CanonicalGatewaySelectionCandidate,
   CanonicalGatewaySelectionDecision,
   CanonicalGatewaySelectionPlane,
+  GatewayInspection,
+  GatewayResumeReport,
+  GatewayRevertCheck,
+  GatewayRevertRefusal,
+  GatewayRevertReport,
   CanonicalTunnelControlPlane,
 } from '../canonical-network-adapter.js';
 import type { RuntimeContext } from '../domain/types.js';
@@ -139,8 +144,11 @@ export interface GatewayTransactionRecord {
   /** `host:port` that was verified through the gateway. */
   readonly destination?: string;
   readonly schemaVersion: 1;
-  /** Only a `committed` establishment survives a restart; anything else is reverted. */
-  readonly state: 'establishing' | 'committed';
+  /**
+   * Only a `committed` establishment survives a restart. `reverting` is an operator revert that is
+   * not yet proven complete; `held` is a completed one, which blocks selection until resumed.
+   */
+  readonly state: 'establishing' | 'committed' | 'reverting' | 'held';
   readonly gatewayId: string;
   readonly interfaceName: string;
   readonly routePlan?: RoutePlan;
@@ -164,7 +172,8 @@ export interface GatewayRecoveryReport {
     | 'reverted'
     | 'discarded-stale'
     | 'pending'
-    | 'failed';
+    | 'failed'
+    | 'held';
   readonly gatewayId?: string;
   /** For `restored`: whether the destination was reached through it right after adoption. */
   readonly operational?: boolean;
@@ -198,6 +207,8 @@ export interface GatewayPlaneStatus {
     readonly reason?: string;
   };
   readonly unaddressableSources: Readonly<Record<string, string>>;
+  /** Set by an operator revert. Nothing is established while set. */
+  readonly held?: { readonly gatewayId: string; readonly state: 'reverting' | 'held' };
   /** A recorded gateway that could not be reconciled. Nothing new is established while set. */
   readonly unreconciled?: { readonly gatewayId?: string; readonly reason: string };
 }
@@ -216,6 +227,8 @@ interface GatewayApplication {
   /** Allocation ID for capacity tracking - unique per reservation */
   readonly allocationId: string;
   committed?: boolean;
+  /** The fleet refuses a second release, and a failed revert is retried. */
+  capacityReleased?: boolean;
   /** Set only for an establishment made by this process, never for an adopted one. */
   establishedHere?: boolean;
 }
@@ -515,6 +528,16 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
    * performed by {@link apply}.
    */
   async probeAndEvaluate(): Promise<CanonicalGatewaySelectionDecision> {
+    const held = this.heldRecord();
+    if (held) {
+      this.selectedGatewayId = undefined;
+      return {
+        selectedGatewayId: undefined,
+        switched: false,
+        reason: this.holdReason(held),
+        candidates: [],
+      };
+    }
     const gateways = this.gateways();
     if (gateways.length === 0) {
       this.selectedGatewayId = undefined;
@@ -919,6 +942,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     await this.reconcilePending();
     return this.withLock(async () => {
       this.lastTransition = undefined;
+      const held = this.heldRecord();
+      if (held) throw new Error(this.holdReason(held));
       this.assertReconciled();
       const gateway = this.registry.get(gatewayId);
       if (!gateway) throw new Error(`Gateway ${gatewayId} not found in registry`);
@@ -1466,7 +1491,10 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
    * Internal rollback without lock acquisition - for use when the lock is already held.
    * Returns the compensation result for error handling.
    */
-  private async _rollback(gatewayId: string): Promise<CompensationResult> {
+  private async _rollback(
+    gatewayId: string,
+    { keepRecord = false }: { keepRecord?: boolean } = {},
+  ): Promise<CompensationResult> {
     const application = this.applications.get(gatewayId);
     if (!application) {
       return {
@@ -1485,13 +1513,13 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
 
     // Release capacity via fleet manager
     const fleetManager = this.options.fleetManager;
-    if (fleetManager && application.allocationId) {
+    if (fleetManager && application.allocationId && !application.capacityReleased) {
       try {
         const releaseRecord = fleetManager.releaseCapacity(gatewayId, 1);
         if (!releaseRecord) {
           ok = false;
           errors.push(new Error('capacity release returned false'));
-        }
+        } else application.capacityReleased = true;
       } catch (error) {
         ok = false;
         errors.push(error instanceof Error ? error : new Error('capacity release failed'));
@@ -1552,7 +1580,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     const applicationStatePreserved = !ok;
     if (!applicationStatePreserved) {
       this.applications.delete(gatewayId);
-      this.options.transactionStore?.clear();
+      if (!keepRecord) this.options.transactionStore?.clear();
     }
 
     return {
@@ -1774,7 +1802,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   /** The route plans of a committed establishment, which route recovery must keep. */
   committedRoutePlanIds(): readonly string[] {
     const record = this.options.transactionStore?.read();
-    if (record?.state !== 'committed') return [];
+    // A revert still needs the route snapshots to finish.
+    if (record?.state !== 'committed' && record?.state !== 'reverting') return [];
     return [record.routePlan?.id, record.underlayPlan?.id].filter(isDefined);
   }
 
@@ -1864,6 +1893,20 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     };
     try {
       if (record.state === 'establishing') return await revert('reverted');
+      if (record.state === 'held') return { outcome: 'held', gatewayId, reason: this.holdReason(record) };
+      if (record.state === 'reverting') {
+        // The operator asked for this; it is finished, never adopted.
+        if (!options.allowMutation)
+          return {
+            outcome: 'pending',
+            gatewayId,
+            reason: 'finishing the operator revert requires live mutation authority; nothing was changed',
+          };
+        const { remaining } = await this.revertRecorded(record);
+        return remaining.length
+          ? { outcome: 'failed', gatewayId, reason: `operator revert incomplete: ${remaining.join('; ')}` }
+          : { outcome: 'reverted', gatewayId, reason: 'completed an interrupted operator revert' };
+      }
       if (await gone()) return await revert('discarded-stale');
       await this.synchronize();
       const mismatch = this.configurationMismatch(record);
@@ -1909,6 +1952,249 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     }
   }
 
+  private heldRecord(): GatewayTransactionRecord | undefined {
+    try {
+      const record = this.options.transactionStore?.read();
+      return record?.state === 'held' || record?.state === 'reverting' ? record : undefined;
+    } catch {
+      // An unreadable record is refused by assertReconciled.
+      return undefined;
+    }
+  }
+
+  private holdReason(record: GatewayTransactionRecord): string {
+    return record.state === 'held'
+      ? `gateway selection is held by the operator after reverting ${record.gatewayId}; resume it to establish a gateway again`
+      : `an operator revert of ${record.gatewayId} is not complete; repeat the revert`;
+  }
+
+  private async inspectInterface(): Promise<'absent' | 'owned' | 'foreign' | 'unknown'> {
+    try {
+      return (await this.options.tunnelControlPlane?.inspectInterface?.()) ?? 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  private routePlansOf(record: GatewayTransactionRecord) {
+    return [
+      ...(record.routePlan ? [{ role: 'tunnel' as const, plan: record.routePlan }] : []),
+      ...(record.underlayPlan ? [{ role: 'endpoint' as const, plan: record.underlayPlan }] : []),
+    ];
+  }
+
+  private async routeRemoved(plan: RoutePlan): Promise<boolean> {
+    return (await this.options.routing?.verifyRollback?.(plan).catch(() => false)) === true;
+  }
+
+  /** What of a recorded gateway is still observed, or cannot be proven absent. */
+  private async remainingOf(record: GatewayTransactionRecord): Promise<string[]> {
+    const remaining: string[] = [];
+    if (this.options.tunnelControlPlane?.managedTunnel !== undefined)
+      remaining.push('the tunnel is still managed by the daemon');
+    const gone = await this.options.tunnelRemoved?.(record.interfaceName).catch(() => false);
+    if (gone !== true)
+      remaining.push(`interface ${record.interfaceName} still exists or could not be observed`);
+    for (const { role, plan } of this.routePlansOf(record))
+      if (!(await this.routeRemoved(plan)))
+        remaining.push(`${role} route to ${plan.destination.value} is still present or unproven`);
+    return remaining;
+  }
+
+  async checkRevert(gatewayId: string, revision?: string): Promise<GatewayRevertCheck> {
+    const refused = (code: GatewayRevertRefusal, reason: string): GatewayRevertCheck => ({
+      state: 'refused',
+      code,
+      reason,
+    });
+    const store = this.options.transactionStore;
+    if (!this.configured || !store)
+      return refused('not-configured', 'gateway selection with durable state is not configured');
+    let record: GatewayTransactionRecord | undefined;
+    try {
+      record = store.read();
+    } catch (error) {
+      return refused(
+        'record-unreadable',
+        error instanceof Error ? error.message : 'gateway record is unreadable',
+      );
+    }
+    if (!record) return refused('unknown-gateway', 'no gateway is committed');
+    if (record.gatewayId !== gatewayId)
+      return refused('gateway-mismatch', `the recorded gateway is ${record.gatewayId}, not ${gatewayId}`);
+    if (revision !== undefined && revision !== record.updatedAt)
+      return refused('stale-revision', `the recorded revision is ${record.updatedAt}`);
+    if (record.state === 'establishing')
+      return refused('not-committed', 'the gateway is being established and is not committed');
+    const observed = await this.inspectInterface();
+    if (record.state === 'held') {
+      if (observed !== 'owned') return { state: 'already-reverted' };
+      return { state: 'revertible' };
+    }
+    if (observed === 'foreign')
+      return refused(
+        'foreign-interface',
+        `interface ${record.interfaceName} does not carry IRP's configuration; nothing was changed`,
+      );
+    if (observed === 'unknown')
+      return refused(
+        'interface-unknown',
+        `ownership of interface ${record.interfaceName} could not be observed; nothing was changed`,
+      );
+    return { state: 'revertible' };
+  }
+
+  /**
+   * Removes what the record says IRP installed, through the same rollback as every other revert,
+   * and records the hold only once the host is observed clean. Callers hold the lock.
+   */
+  private async revertRecorded(
+    record: GatewayTransactionRecord,
+  ): Promise<{ remaining: string[]; warnings: string[] }> {
+    const store = this.options.transactionStore!;
+    const { gatewayId } = record;
+    const warnings: string[] = [];
+    const observed = await this.inspectInterface();
+    if (observed === 'foreign' || observed === 'unknown')
+      return {
+        remaining: [`ownership of interface ${record.interfaceName} is ${observed}; nothing was changed`],
+        warnings,
+      };
+    // Persisted before the first mutation: a restart finishes the revert instead of adopting.
+    // `updatedAt` is kept so the revision the operator named stays valid for a retry.
+    if (record.state !== 'held') store.write({ ...record, state: 'reverting' });
+    const attempt = async (what: string, step: () => Promise<unknown>) => {
+      try {
+        if ((await step()) === false) warnings.push(`${what} reported failure`);
+      } catch (error) {
+        warnings.push(`${what}: ${error instanceof Error ? error.message : 'failed'}`);
+      }
+    };
+    const application = this.applications.get(gatewayId);
+    if (application) {
+      application.committed = false;
+      const result = await this._rollback(gatewayId, { keepRecord: true });
+      warnings.push(...result.errors.map((error) => error.message));
+    } else {
+      // Nothing in memory: adoption failed, or an earlier process was interrupted.
+      const { routePlan, underlayPlan } = record;
+      if (routePlan)
+        await attempt('route rollback', async () => this.options.routing?.rollbackPlan(routePlan));
+      const tunnel = this.options.tunnelControlPlane;
+      if (tunnel?.managedTunnel !== undefined)
+        await attempt('tunnel teardown', () => tunnel.rollback());
+      else if (observed === 'owned' && this.recoveryOptions?.discardOrphan)
+        await attempt('interface removal', this.recoveryOptions.discardOrphan);
+      if (underlayPlan)
+        await attempt('endpoint route removal', () => this.removeUnderlay(underlayPlan));
+    }
+    const remaining = await this.remainingOf(record);
+    if (remaining.length) return { remaining, warnings };
+    this.applications.delete(gatewayId);
+    store.write({
+      schemaVersion: 1,
+      state: 'held',
+      gatewayId,
+      interfaceName: record.interfaceName,
+      updatedAt: record.updatedAt,
+    });
+    this.selectedGatewayId = undefined;
+    this.lastTransition = undefined;
+    this.lastVerification = undefined;
+    this.unreconciled = undefined;
+    this.failedAt.delete(gatewayId);
+    return { remaining, warnings };
+  }
+
+  async revertCommitted(gatewayId: string, revision?: string): Promise<GatewayRevertReport> {
+    return this.withLock(async () => {
+      const check = await this.checkRevert(gatewayId, revision);
+      if (check.state !== 'revertible')
+        return {
+          outcome: check.state === 'already-reverted' ? 'already-reverted' : 'refused',
+          ...(check.code ? { code: check.code } : {}),
+          ...(check.reason ? { reason: check.reason } : {}),
+          remaining: [],
+          warnings: [],
+        };
+      const { remaining, warnings } = await this.revertRecorded(this.options.transactionStore!.read()!);
+      return { outcome: remaining.length ? 'incomplete' : 'reverted', remaining, warnings };
+    });
+  }
+
+  async verifyReverted(gatewayId: string): Promise<boolean> {
+    return this.withLock(async () => {
+      const record = this.options.transactionStore?.read();
+      if (record?.state !== 'held' || record.gatewayId !== gatewayId) return false;
+      return (await this.remainingOf(record)).length === 0;
+    });
+  }
+
+  async resume(gatewayId: string): Promise<GatewayResumeReport> {
+    return this.withLock(async () => {
+      const store = this.options.transactionStore;
+      if (!this.configured || !store) return { resumed: false, code: 'not-configured' as const };
+      let record: GatewayTransactionRecord | undefined;
+      try {
+        record = store.read();
+      } catch {
+        return { resumed: false, code: 'record-unreadable' as const };
+      }
+      if (record?.state === 'reverting')
+        return { resumed: false, code: 'revert-incomplete' as const, reason: this.holdReason(record) };
+      if (record?.state !== 'held') return { resumed: false, code: 'not-held' as const };
+      if (record.gatewayId !== gatewayId)
+        return {
+          resumed: false,
+          code: 'gateway-mismatch' as const,
+          reason: `the held gateway is ${record.gatewayId}`,
+        };
+      store.clear();
+      return { resumed: true };
+    });
+  }
+
+  /** The record next to what the host shows now. Read-only. */
+  async inspect(): Promise<GatewayInspection> {
+    const selection = await this.status();
+    let record: GatewayTransactionRecord | undefined;
+    try {
+      record = this.options.transactionStore?.read();
+    } catch (error) {
+      return {
+        recordError: error instanceof Error ? error.message : 'gateway record is unreadable',
+        routes: [],
+        selection,
+      };
+    }
+    if (!record) return { routes: [], selection };
+    const routes: GatewayInspection['routes'][number][] = [];
+    for (const { role, plan } of this.routePlansOf(record))
+      routes.push({
+        role,
+        destination: plan.destination.value,
+        state: (await this.routeRemoved(plan)) ? 'removed' : 'present-or-unproven',
+      });
+    const { routeUsesInterface, destination } = this.options;
+    const uses =
+      routeUsesInterface && destination
+        ? await routeUsesInterface(destination, record.interfaceName).catch(() => undefined)
+        : undefined;
+    return {
+      record: {
+        state: record.state,
+        gatewayId: record.gatewayId,
+        interfaceName: record.interfaceName,
+        ...(record.destination ? { destination: record.destination } : {}),
+        revision: record.updatedAt,
+      },
+      interface: await this.inspectInterface(),
+      routes,
+      ...(uses === undefined ? {} : { destinationUsesTunnel: uses }),
+      selection,
+    };
+  }
+
   async status(now: number = Date.now()): Promise<GatewayPlaneStatus> {
     const [application] = [...this.applications.values()];
     const connected =
@@ -1934,6 +2220,14 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       ...(evidence ? { lastVerification: evidence } : {}),
       unaddressableSources: this.unaddressableSources(),
       ...(this.unreconciled ? { unreconciled: this.unreconciled } : {}),
+      ...this.holdStatus(),
     };
+  }
+
+  private holdStatus(): Pick<GatewayPlaneStatus, 'held'> {
+    const record = this.heldRecord();
+    return record
+      ? { held: { gatewayId: record.gatewayId, state: record.state as 'reverting' | 'held' } }
+      : {};
   }
 }

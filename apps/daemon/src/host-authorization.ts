@@ -109,7 +109,7 @@ export const authorizeHost = (request: DaemonModeResolution, facts: HostFacts): 
     const routingAllowed = facts.platform === 'linux' && capNetAdmin === true && facts.hasIp;
     if (routingAllowed) {
       capabilities.push('route.write', 'connectivity.failover');
-      actions.push('route_change', 'connectivity_failover');
+      actions.push('route_change', 'connectivity_failover', 'gateway_revert');
     }
 
     // DNS changes go through systemd-resolved over D-Bus, which authorizes by identity (polkit),

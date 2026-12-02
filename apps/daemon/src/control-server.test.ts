@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ControlClientError, ControlConflictError, ControlServer, controlRequest, type ControlPort } from './control-server.js';
+import { ControlClientError, ControlConflictError, ControlServer, controlRequest, type ControlPort, type GatewayOperationResult } from './control-server.js';
 
 const dirs: string[] = [];
 const servers: ControlServer[] = [];
@@ -25,6 +25,14 @@ const port: ControlPort = {
   topology: async () => ({ interfaces: [], routes: [], dns: { resolvers: [], activeProviderId: undefined }, tunnels: [], providers: [], gateway: null }),
   connectDevice: async (deviceId) => ({ deviceId, connected: true }),
   disconnectDevice: async (deviceId) => ({ deviceId, connected: false }),
+  gatewayStatus: async () => ({ configured: true }),
+  gatewayRevert: async (request): Promise<GatewayOperationResult> => {
+    calls.push(`revert:${request.gatewayId}:${request.revision ?? ''}`);
+    if (request.gatewayId === 'gw') return { outcome: 'reverted' };
+    if (request.gatewayId === 'half') return { outcome: 'incomplete' };
+    return { outcome: 'refused', code: request.gatewayId, reason: 'because' };
+  },
+  gatewayResume: async (gatewayId) => ({ gatewayId, resumed: true }),
 };
 const start = async (path: string): Promise<ControlServer> => {
   const s = new ControlServer(path, port);
@@ -88,6 +96,43 @@ describe('ControlServer', () => {
     const error = await controlRequest(path, 'GET', '/v1/health').catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ControlClientError);
     expect((error as ControlClientError).code).toBe('unreachable');
+  });
+});
+
+describe('ControlServer gateway operations', () => {
+  it('serves status, revert and resume', async () => {
+    const path = fresh();
+    await start(path);
+    expect(await controlRequest(path, 'GET', '/v1/gateway')).toEqual({ configured: true });
+    expect(await controlRequest(path, 'POST', '/v1/gateway/revert', { gatewayId: 'gw', revision: 'r1' })).toEqual({ outcome: 'reverted' });
+    expect(await controlRequest(path, 'POST', '/v1/gateway/revert', { gatewayId: 'half' })).toEqual({ outcome: 'incomplete' });
+    expect(await controlRequest(path, 'POST', '/v1/gateway/resume', { gatewayId: 'gw' })).toEqual({ gatewayId: 'gw', resumed: true });
+    expect(calls).toEqual(['revert:gw:r1', 'revert:half:']);
+  });
+
+  it.each([
+    ['not-authorized', 403],
+    ['unknown-gateway', 404],
+    ['gateway-mismatch', 409],
+  ])('answers the refusal %s with %i', async (code, status) => {
+    const path = fresh();
+    await start(path);
+    await expect(controlRequest(path, 'POST', '/v1/gateway/revert', { gatewayId: code })).rejects.toMatchObject({
+      status,
+      message: `${code}: because`,
+    });
+  });
+
+  it.each([
+    ['no id', {}],
+    ['an empty id', { gatewayId: '' }],
+    ['a list of ids', { gatewayId: ['gw', 'other'] }],
+    ['an unknown field', { gatewayId: 'gw', force: 'yes' }],
+  ])('rejects a revert with %s before it reaches the daemon', async (_name, body) => {
+    const path = fresh();
+    await start(path);
+    await expect(controlRequest(path, 'POST', '/v1/gateway/revert', body)).rejects.toMatchObject({ status: 400 });
+    expect(calls).toEqual([]);
   });
 });
 

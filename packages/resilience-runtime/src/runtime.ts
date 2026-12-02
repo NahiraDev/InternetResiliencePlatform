@@ -62,6 +62,15 @@ import { verifyOutcome, type OutcomeProbe } from './verification/outcome-verific
 import { ACTION_CLASS } from './intent/arbitration.js';
 import type { IntentStore } from './intent/arbitration.js';
 import type { NetworkIntent } from '@irp/core';
+import {
+  createGatewayRevertPlan,
+  type GatewayRevertResult,
+} from './gateway/gateway-revert-plan.js';
+import type {
+  GatewayResumeReport,
+  GatewayRevertRefusal,
+  GatewayRevertReport,
+} from './canonical-network-adapter.js';
 
 const MAX_IDEMPOTENCY_ENTRIES = 1_000;
 // capabilitySnapshot is carried by RuntimeContext and evaluated by policy/validation before actions.
@@ -172,6 +181,8 @@ export class ResilienceRuntime {
   private readonly networkControlPlane: CanonicalNetworkControlPlane | undefined;
   private readonly policyArbitrator: RuntimePolicyArbitrator;
   private inFlight: Promise<Awaited<ReturnType<typeof createDecisionRecord>>> | undefined;
+  /** An operator mutation in progress. Excludes cycles, and cycles exclude it. */
+  private operatorMutation: Promise<unknown> | undefined;
   private idempotency = new Map<string, Awaited<ReturnType<typeof createDecisionRecord>>>();
   private last?: Awaited<ReturnType<typeof createDecisionRecord>>;
   constructor(
@@ -261,7 +272,7 @@ export class ResilienceRuntime {
    * rollback) instead of being cut off by process exit.
    */
   async whenIdle(timeoutMs: number): Promise<boolean> {
-    const pending = this.inFlight;
+    const pending = this.inFlight ?? this.operatorMutation;
     if (!pending) return true;
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<'timeout'>((resolve) => {
@@ -296,10 +307,101 @@ export class ResilienceRuntime {
       policySnapshot: createPolicySnapshot({ ...defaultPolicy(mode), allowedActions }),
     };
   }
+  private async exclusively<T>(run: () => Promise<T>, busy: () => T, waitMs: number): Promise<T> {
+    if (!(await this.whenIdle(waitMs)) || this.inFlight || this.operatorMutation) return busy();
+    const pending = run();
+    this.operatorMutation = pending;
+    try {
+      return await pending;
+    } finally {
+      this.operatorMutation = undefined;
+    }
+  }
+  /**
+   * Reverts a committed gateway on an operator's request. It is a privileged mutation like any
+   * other: the same boundary, the same trust (a request grants none), and success only after the
+   * host was observed clean.
+   */
+  async revertGateway(
+    request: { readonly gatewayId: string; readonly revision?: string | undefined },
+    options: { readonly waitMs?: number } = {},
+  ): Promise<GatewayRevertResult> {
+    const { gatewayId, revision } = request;
+    const refused = (code: GatewayRevertRefusal, reason: string): GatewayRevertResult => ({
+      gatewayId,
+      outcome: 'refused',
+      code,
+      reason,
+      remaining: [],
+      warnings: [],
+    });
+    return this.exclusively<GatewayRevertResult>(
+      async () => {
+        const plane = this.networkControlPlane?.gatewaySelection;
+        if (!plane?.configured || !plane.checkRevert)
+          return refused('not-configured', 'gateway selection is not configured');
+        const check = await plane.checkRevert(gatewayId, revision);
+        if (check.state === 'refused') return refused(check.code!, check.reason ?? check.code!);
+        if (check.state === 'already-reverted')
+          return { gatewayId, outcome: 'already-reverted', remaining: [], warnings: [] };
+
+        const context = createRuntimeContext(
+          this.applyHostTrust({ mode: 'live', deadline: new Date(Date.now() + 30_000).toISOString() }),
+        );
+        const plan = createGatewayRevertPlan({ gatewayId, revision }, context);
+        const result = await this.mutationBoundary.mutate({
+          plan,
+          context,
+          actor: {
+            actorId: this.runtimeId,
+            boundary: 'canonical-runtime',
+            grantedCapabilities: this.actorCapabilities,
+            verified: true,
+          },
+          mutationId: plan.selectedAction.id,
+          idempotencyKey: plan.selectedAction.id,
+          resourceId: 'gateway',
+          transactionId: nextId('transaction'),
+        });
+        const transaction = {
+          id: result.transactionId,
+          status: result.status,
+          phases: result.phases.map((phase) => `${phase.phase}:${phase.status}`),
+        };
+        if (result.status === 'blocked')
+          return { ...refused('not-authorized', result.reasons.join('; ')), transaction };
+        const report = result.execution?.metadata?.revert as GatewayRevertReport | undefined;
+        if (result.status === 'committed' && report) return { gatewayId, ...report, transaction };
+        return {
+          gatewayId,
+          outcome: report?.outcome === 'refused' ? 'refused' : 'incomplete',
+          ...(report?.code ? { code: report.code } : {}),
+          reason: report?.reason ?? (result.reasons.join('; ') || 'the revert was not verified'),
+          remaining: report?.remaining.length ? report.remaining : ['the revert was not verified'],
+          warnings: report?.warnings ?? [],
+          transaction,
+        };
+      },
+      () => refused('busy', 'a runtime cycle is active; retry when it finishes'),
+      options.waitMs ?? 15_000,
+    );
+  }
+  /** Releases the hold of an operator revert. Only the durable record changes. */
+  async resumeGateway(gatewayId: string): Promise<GatewayResumeReport> {
+    return this.exclusively<GatewayResumeReport>(
+      async () =>
+        (await this.networkControlPlane?.gatewaySelection?.resume?.(gatewayId)) ?? {
+          resumed: false,
+          code: 'not-configured',
+        },
+      () => ({ resumed: false, code: 'busy', reason: 'a runtime cycle is active; retry when it finishes' }),
+      15_000,
+    );
+  }
   async cycle(input: Partial<RuntimeContext> & { idempotencyKey?: string } = {}) {
     if (input.idempotencyKey && this.idempotency.has(input.idempotencyKey))
       return this.idempotency.get(input.idempotencyKey)!;
-    if (this.inFlight) throw new Error('runtime cycle already active');
+    if (this.inFlight || this.operatorMutation) throw new Error('runtime cycle already active');
     this.inFlight = this.executeCycle(input);
     try {
       const record = await this.inFlight;

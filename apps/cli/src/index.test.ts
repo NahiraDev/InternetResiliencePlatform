@@ -97,3 +97,28 @@ describe('CLI talks to the running daemon', () => {
     expect(process.exitCode).toBe(3);
   });
 });
+
+describe('irp gateway', () => {
+  it('inspects, reverts and resumes through the daemon', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url, method, body) => {
+      seen.push(`${method} ${url} ${body}`);
+      return url.endsWith('/revert') ? { outcome: 'reverted' } : { ok: true };
+    });
+    await run('gateway', 'status', '--socket', socket);
+    await run('gateway', 'revert', 'gw', '--revision', 'r1', '--socket', socket);
+    await run('gateway', 'resume', 'gw', '--socket', socket);
+    expect(seen).toEqual([
+      'GET /v1/gateway ',
+      'POST /v1/gateway/revert {"gatewayId":"gw","revision":"r1"}',
+      'POST /v1/gateway/resume {"gatewayId":"gw"}',
+    ]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('exits non-zero when the revert is incomplete', async () => {
+    const socket = await serve(() => ({ outcome: 'incomplete', remaining: ['interface'] }));
+    expect(await run('gateway', 'revert', 'gw', '--socket', socket)).toContain('incomplete');
+    expect(process.exitCode).toBe(1);
+  });
+});

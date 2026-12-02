@@ -372,7 +372,7 @@ export function createLinuxNetworkControlPlane(
       else if (recordFile && existsSync(recordFile)) {
         const record = new FileGatewayTransactionStore(recordFile).read();
         if (record) {
-          if (record.state === 'committed')
+          if (record.state === 'committed' || record.state === 'reverting')
             retain = [record.routePlan?.id, record.underlayPlan?.id].filter((id) => id !== undefined);
           abandoned = {
             outcome: 'pending',

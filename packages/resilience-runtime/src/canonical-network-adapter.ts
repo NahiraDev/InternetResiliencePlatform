@@ -53,6 +53,8 @@ export interface CanonicalTunnelControlPlane {
   readonly activeTunnel?: string | undefined;
   /** Managed tunnel ID remains available for recovery when its last connect failed. */
   readonly managedTunnel?: string | undefined;
+  /** Read-only ownership of the configured interface name. */
+  inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
   readonly connect: (request?: {
     providerId?: string;
     configuration?: TunnelConfiguration;
@@ -134,6 +136,76 @@ export interface CanonicalGatewaySelectionPlane {
   commit?(gatewayId: string): Promise<void>;
   /** Proves from observed state that nothing of the last establishment is left behind. */
   verifyRollback?(gatewayId: string): Promise<boolean>;
+  /** Read-only: whether an operator revert of this gateway may run. */
+  checkRevert?(gatewayId: string, revision?: string): Promise<GatewayRevertCheck>;
+  /** Reverts a committed gateway and holds gateway selection until {@link resume}. */
+  revertCommitted?(gatewayId: string, revision?: string): Promise<GatewayRevertReport>;
+  /** Proves from observed state that an operator revert left nothing behind. */
+  verifyReverted?(gatewayId: string): Promise<boolean>;
+  /** Releases the hold left by an operator revert. Changes no host state. */
+  resume?(gatewayId: string): Promise<GatewayResumeReport>;
+  inspect?(): Promise<GatewayInspection>;
+}
+
+export type GatewayRevertRefusal =
+  | 'not-configured'
+  | 'not-authorized'
+  | 'busy'
+  | 'unknown-gateway'
+  | 'gateway-mismatch'
+  | 'stale-revision'
+  | 'not-committed'
+  | 'record-unreadable'
+  | 'foreign-interface'
+  | 'interface-unknown';
+
+export interface GatewayRevertCheck {
+  readonly state: 'revertible' | 'already-reverted' | 'refused';
+  readonly code?: GatewayRevertRefusal;
+  readonly reason?: string;
+}
+
+export interface GatewayRevertReport {
+  /** `reverted` is only reported after the host was observed clean. */
+  readonly outcome: 'reverted' | 'already-reverted' | 'incomplete' | 'refused';
+  readonly code?: GatewayRevertRefusal;
+  readonly reason?: string;
+  /** What is still present, or could not be proven absent. */
+  readonly remaining: readonly string[];
+  readonly warnings: readonly string[];
+}
+
+export interface GatewayResumeReport {
+  readonly resumed: boolean;
+  readonly code?:
+    | 'not-configured'
+    | 'busy'
+    | 'not-held'
+    | 'gateway-mismatch'
+    | 'revert-incomplete'
+    | 'record-unreadable';
+  readonly reason?: string;
+}
+
+export interface GatewayInspection {
+  /** The durable record; `revision` identifies one commit of one gateway. */
+  readonly record?: {
+    readonly state: 'establishing' | 'committed' | 'reverting' | 'held';
+    readonly gatewayId: string;
+    readonly interfaceName: string;
+    readonly destination?: string;
+    readonly revision: string;
+  };
+  readonly recordError?: string;
+  /** Observed now, for the recorded interface. */
+  readonly interface?: 'absent' | 'owned' | 'foreign' | 'unknown';
+  readonly routes: readonly {
+    readonly role: 'tunnel' | 'endpoint';
+    readonly destination: string;
+    readonly state: 'removed' | 'present-or-unproven';
+  }[];
+  readonly destinationUsesTunnel?: boolean;
+  readonly selection: unknown;
 }
 
 export interface CanonicalDestinationOutcome {
@@ -213,7 +285,13 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
     subsystem: 'connectivity',
     version: '1.2.0',
     capabilities: ['connectivity.failover', 'route.write', 'network.observe', 'dns.write'],
-    supportedActions: ['connectivity_failover', 'provider_switch', 'route_change', 'dns_switch'],
+    supportedActions: [
+      'connectivity_failover',
+      'provider_switch',
+      'route_change',
+      'dns_switch',
+      'gateway_revert',
+    ],
     supportsSimulation: true,
     supportsSafe: true,
     supportsLive: true,
@@ -386,6 +464,20 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
             },
           };
         }
+        case 'gateway_revert': {
+          const gatewayId = plan.selectedAction.metadata.gatewayId;
+          const revision = plan.selectedAction.metadata.revision;
+          const revert = this.controlPlane.gatewaySelection?.revertCommitted;
+          if (!revert || typeof gatewayId !== 'string')
+            return createAdapterExecution(plan, context, false, 'failed');
+          const report = await this.controlPlane.gatewaySelection!.revertCommitted!(
+            gatewayId,
+            typeof revision === 'string' ? revision : undefined,
+          );
+          const done = report.outcome === 'reverted' || report.outcome === 'already-reverted';
+          const execution = createAdapterExecution(plan, context, false, done ? 'success' : 'failed');
+          return { ...execution, metadata: { ...execution.metadata, revert: report } };
+        }
         default:
           return createAdapterExecution(plan, context, false, 'failed');
       }
@@ -406,6 +498,14 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
     if (context.mode !== 'live') return createAdapterVerification(plan, context, 'success');
 
     try {
+      if (plan.selectedAction.intent === 'gateway_revert') {
+        const gatewayId = plan.selectedAction.metadata.gatewayId;
+        const proven =
+          typeof gatewayId === 'string' &&
+          (await this.controlPlane.gatewaySelection?.verifyReverted?.(gatewayId)) === true;
+        return createAdapterVerification(plan, context, proven ? 'success' : 'failed');
+      }
+
       if (
         plan.selectedAction.intent === 'connectivity_failover' ||
         plan.selectedAction.intent === 'provider_switch'
@@ -535,6 +635,9 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
 
   async verifyRollback(plan: ActionPlan, context: RuntimeContext): Promise<ActionVerification> {
     if (context.mode !== 'live') return createAdapterVerification(plan, context, 'success');
+    // A revert is never compensated, so there is no prior state to prove.
+    if (plan.selectedAction.intent === 'gateway_revert')
+      return createAdapterVerification(plan, context, 'failed');
     const gatewayPlane = this.provableGatewayPlane(plan);
     if (gatewayPlane) {
       const gatewayId = this.attemptedGateways.get(plan.selectedAction.id);
@@ -566,6 +669,9 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
 
   async rollback(plan: ActionPlan, context: RuntimeContext): Promise<ActionExecution> {
     if (context.mode !== 'live') return createAdapterExecution(plan, context, true);
+    // Re-establishing a gateway the operator asked to remove is not a compensation.
+    if (plan.selectedAction.intent === 'gateway_revert')
+      return createAdapterExecution(plan, context, false, 'failed');
 
     const gatewayPlane = this.provableGatewayPlane(plan);
     if (gatewayPlane) {

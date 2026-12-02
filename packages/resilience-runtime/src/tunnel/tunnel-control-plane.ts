@@ -138,6 +138,12 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     return { tunnelId: tunnel.id };
   }
 
+  /** Whether the configured interface name is free, carries IRP's configuration, or neither. */
+  async inspectInterface(): Promise<'absent' | 'owned' | 'foreign'> {
+    if (!this.provider?.inspectInterface) throw new Error('The tunnel provider cannot inspect interfaces');
+    return this.provider.inspectInterface();
+  }
+
   /** Removes an unmanaged leftover of an interrupted establishment. */
   async discardOrphan(): Promise<boolean> {
     if (this.managedTunnelId !== undefined) throw new Error('A managed tunnel is not an orphan');

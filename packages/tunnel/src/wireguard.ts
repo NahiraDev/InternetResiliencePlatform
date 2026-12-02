@@ -299,6 +299,19 @@ export class WireGuardProvider implements TunnelProvider {
       },
     };
   }
+  async inspectInterface(): Promise<'absent' | 'owned' | 'foreign'> {
+    let peers: string[] | undefined;
+    try {
+      peers = await this.existingPeers();
+    } catch (error) {
+      // A link with this name that is not WireGuard belongs to somebody else.
+      if (error instanceof TunnelError) return 'foreign';
+      throw error;
+    }
+    if (peers === undefined) return 'absent';
+    // The same ownership rule discardOrphan removes by.
+    return peers.every((key) => key === this.peer.publicKey) ? 'owned' : 'foreign';
+  }
   async discardOrphan(): Promise<boolean> {
     const peers = await this.existingPeers();
     if (peers === undefined) return false;

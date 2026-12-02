@@ -841,6 +841,23 @@ export class RuntimeDaemonHost {
     };
   }
 
+  private assertRunning(): void {
+    if (this.lifecycle !== 'running')
+      throw new ControlConflictError(`daemon is ${this.lifecycle}; retry when it is running`);
+  }
+
+  /** The recorded gateway next to what the host shows now. Read-only. */
+  private async gatewayStatus() {
+    return {
+      requested: this.networking.gatewaySelectionRequested ?? false,
+      configured: this.gatewaySelection?.configured ?? false,
+      configurationErrors: [...this.networking.errors],
+      revertAuthorized: this.authorization.liveActive,
+      startupRecovery: this.gatewayRecovery,
+      ...(this.gatewaySelection ? await this.gatewaySelection.inspect() : {}),
+    };
+  }
+
   controlPort(): ControlPort {
     return {
       health: () => this.health(),
@@ -914,6 +931,19 @@ export class RuntimeDaemonHost {
       },
       connectDevice: async (deviceId) => this.connectDeviceSource(deviceId),
       disconnectDevice: async (deviceId) => this.disconnectDeviceSource(deviceId),
+      gatewayStatus: () => this.gatewayStatus(),
+      gatewayRevert: async (request) => {
+        this.assertRunning();
+        const result = await this.runtime.revertGateway(request);
+        await this.runtime.events.emit('daemon.gateway-revert', { ...result });
+        return { ...result };
+      },
+      gatewayResume: async (gatewayId) => {
+        this.assertRunning();
+        const result = await this.runtime.resumeGateway(gatewayId);
+        await this.runtime.events.emit('daemon.gateway-resume', { gatewayId, ...result });
+        return { gatewayId, ...result };
+      },
     };
   }
 
@@ -1004,6 +1034,7 @@ export class RuntimeDaemonHost {
         committedGatewayId: gateway?.committedGatewayId,
         lastVerification: gateway?.lastVerification,
         unreconciled: gateway?.unreconciled,
+        held: gateway?.held,
         unaddressableSources: gateway?.unaddressableSources ?? {},
       },
       tunnel: {
