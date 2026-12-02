@@ -1,7 +1,7 @@
 # PROJECT_STATE — Internet Resilience Platform
 
 **Status:** prerelease / developer-preview (not production-certified)  
-**Last verification:** 2026-12-02 21:45 UTC  
+**Last verification:** 2026-12-03 02:15 UTC  
 **Branch:** `release/linux-enduser-ready`  
 **Base SHA (origin/main):** `77eb5932564e910a6513afaead4d244c16a98faa`  
 **Open PR for owner approval:** https://github.com/NahiraDev/InternetResiliencePlatform/pull/570
@@ -42,3 +42,5 @@ $ bash scripts/verify-linux-prerelease.sh
 This does NOT certify production readiness.
 EXIT 0
 ```
+
+Independent source inspection (2026-12-03) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact.
