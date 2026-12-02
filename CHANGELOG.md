@@ -1,3 +1,14 @@
+## [0.3.0-prerelease] — 2026-12-02 10:39 UTC
+
+### Notes
+- Continuous independent re-verification of Linux end-user path on `release/linux-enduser-ready`.
+- Branch tip prior to this commit: `58eeee5e39b312073508f18ea2e99fbe21def0d2`.
+- Base SHA `77eb5932564e910a6513afaead4d244c16a98faa` (origin/main).
+- `scripts/verify-linux-prerelease.sh` EXIT 0 — all contracts present in tree.
+- Confirmed: systemd User=irp least-privilege, fail-closed host trust (dns.write root+resolvectl only), dual live opt-in, control-server rejects live, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained 0.3.0-prerelease packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and daemon status.
+- Still **prerelease / developer-preview**. Not production-certified. PR #570 for repository owner approval.
+
 ## [0.3.0-prerelease] — 2026-12-02 09:40 UTC
 
 ### Notes
