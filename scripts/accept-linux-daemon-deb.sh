@@ -229,7 +229,7 @@ committed() { [ "$(gateway_status | json record.state)" = committed ]; }
 reverted_or_held() { [ "$(gateway_status | json record.state)" = held ]; }
 
 gateway_acceptance() {
-  local lab="$WORK/gateway-lab.json" labpid="" impl pub priv cred=/etc/credstore/irp-wireguard-key
+  local CREDENTIAL_DELIVERY=importcredential lab="$WORK/gateway-lab.json" labpid="" impl pub priv cred=/etc/credstore/irp-wireguard-key
   local env_backup="$WORK/irp.env.before-gateway"
 
   echo '== gateway: prerequisites'
@@ -253,23 +253,39 @@ gateway_acceptance() {
   echo '== gateway: systemd credential delivery on this machine'
   install -d -m 0700 /etc/credstore
   printf 'probe\n' >/etc/credstore/irp-acceptance-probe; chmod 0600 /etc/credstore/irp-acceptance-probe
+  cat >/run/irp-credential-probe.sh <<'PROBE'
+#!/bin/sh
+test "$(cat "$CREDENTIALS_DIRECTORY/irp-acceptance-probe")" = probe
+PROBE
+  chmod 0755 /run/irp-credential-probe.sh
   cat >/run/systemd/system/irp-credential-probe.service <<'UNIT'
 [Service]
 Type=oneshot
 User=irp
 ImportCredential=irp-acceptance-probe
-ExecStart=/bin/sh -c 'test "$(cat "$CREDENTIALS_DIRECTORY/irp-acceptance-probe")" = probe'
+ExecStart=/run/irp-credential-probe.sh
 UNIT
   systemctl daemon-reload
   if systemctl start irp-credential-probe.service 2>/dev/null; then
     pass 'systemd delivers imported credentials to an unprivileged service here'
+    CREDENTIAL_DELIVERY=importcredential
   elif [ "${IRP_ACCEPT_CREDENTIAL_WORKAROUND:-0}" = 1 ]; then
-    echo 'WARN  systemd credentials do not work on this machine; the operator-supplied workaround delivers the key instead (ImportCredential= is NOT exercised)'
+    echo 'WARN  systemd cannot deliver credentials here (typical for systemd inside a container).'
+    echo 'WARN  A TEST-ONLY drop-in hands the key to the daemon instead: ImportCredential= is NOT exercised by this run.'
+    mkdir -p /etc/systemd/system/irp-daemon.service.d
+    cat >/etc/systemd/system/irp-daemon.service.d/zz-test-credential-delivery.conf <<'DROPIN'
+# TEST ONLY (written by accept-linux-daemon-deb.sh): replaces systemd credential delivery.
+[Service]
+Environment=CREDENTIALS_DIRECTORY=/run/irp-test-credentials
+ExecStartPre=+/bin/sh -c 'rm -rf /run/irp-test-credentials; if [ -f /etc/credstore/irp-wireguard-key ]; then install -d -m 0700 -o irp /run/irp-test-credentials; install -m 0400 -o irp /etc/credstore/irp-wireguard-key /run/irp-test-credentials/irp-wireguard-key; fi'
+DROPIN
+    systemctl daemon-reload
+    CREDENTIAL_DELIVERY=test-dropin
   else
     rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service
     fail 'this machine cannot deliver systemd credentials to a service (environment limitation, independent of irp-daemon)'
   fi
-  rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service
+  rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service /run/irp-credential-probe.sh
   systemctl daemon-reload
 
   cp "$ENV_FILE" "$env_backup"
@@ -406,12 +422,13 @@ UNIT
   echo '== gateway: cleanup'
   systemctl stop irp-daemon
   kill "$labpid" 2>/dev/null || true; wait "$labpid" 2>/dev/null || true
-  rm -f "$cred" "$WORK/priv.pattern"
+  rm -f "$cred" "$WORK/priv.pattern" /etc/systemd/system/irp-daemon.service.d/zz-test-credential-delivery.conf
+  systemctl daemon-reload
   cp "$env_backup" "$ENV_FILE"; chown root:irp "$ENV_FILE"; chmod 0640 "$ENV_FILE"
   rm -rf /var/lib/irp/*
   [ -z "$(ip -o link show | grep -E "$tun|irpv|irpu")" ] || fail 'lab interfaces left behind'
   trap - RETURN
-  pass "gateway acceptance complete ($impl WireGuard; package-level integration evidence, not physical hardware)"
+  pass "gateway acceptance complete ($impl WireGuard, credential delivery: $CREDENTIAL_DELIVERY; package-level integration evidence, not physical hardware)"
 }
 
 gateway_skip() {

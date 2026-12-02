@@ -150,7 +150,7 @@ jobs:
           set -euo pipefail
           (cd artifact && sha256sum -c irp-daemon_*.deb.sha256)
           docker cp artifact irp:/root/artifact
-          docker exec -e IRP_ACCEPT_REQUIRE_SYSTEMD=1 -e IRP_ACCEPT_REQUIRE_GATEWAY=1 -e IRP_ACCEPT_ABSENT="$BUILD_CHECKOUT" irp \
+          docker exec -e IRP_ACCEPT_REQUIRE_SYSTEMD=1 -e IRP_ACCEPT_REQUIRE_GATEWAY=1 -e IRP_ACCEPT_CREDENTIAL_WORKAROUND=1 -e IRP_ACCEPT_ABSENT="$BUILD_CHECKOUT" irp \
             bash -c 'bash /root/artifact/accept-linux-daemon-deb.sh /root/artifact/irp-daemon_*.deb'
 
       - name: Diagnostics

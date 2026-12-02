@@ -308,7 +308,6 @@ export async function createGatewayEgressLab(
   const workDirectory = await makeTempDirectory(join(tmpdir(), 'irp-gateway-egress-'));
   const credentialsDirectory = join(workDirectory, 'credentials');
   const recordFile = join(workDirectory, 'observed-sources.txt');
-  const peerKeyFile = join(workDirectory, 'peer.key');
 
   let peerProcess: ChildProcess | undefined;
   let listener: ChildProcess | undefined;
@@ -410,25 +409,40 @@ export async function createGatewayEgressLab(
       options.clientPublicKey ?? (await runWithInput('wg', ['pubkey'], `${clientPrivateKey}\n`)).trim();
     const peerPrivateKey = (await run('wg', ['genkey'])).stdout.trim();
     const peerPublicKey = (await runWithInput('wg', ['pubkey'], `${peerPrivateKey}\n`)).trim();
-    await writeTextFile(peerKeyFile, `${peerPrivateKey}\n`, { mode: 0o600 });
 
     // The gateway peer: a real WireGuard interface that accepts the client's tunnel address.
     // The client interface itself is owned by the production provider and is therefore not
     // created here — the provider creates it, configures it and removes it again.
     await peer(['ip', 'link', 'add', peerTunnelInterface, 'type', 'wireguard']);
-    await peer([
-      'wg',
-      'set',
-      peerTunnelInterface,
-      'listen-port',
-      String(peerPort),
-      'private-key',
-      peerKeyFile,
-      'peer',
-      clientPublicKey,
-      'allowed-ips',
-      `${clientTunnelAddress}/32`,
-    ]);
+    // The key goes in on stdin: it never touches the disk, and does not depend on the permissions or
+    // security-module rules of a temporary path (a GitHub runner refused `wg` reading a root-owned
+    // 0600 file in /tmp with "fopen: Permission denied").
+    if (!peerProcess?.pid) throw new Error('the peer namespace is not running');
+    await runWithInput(
+      'nsenter',
+      [
+        '-t',
+        String(peerProcess.pid),
+        '-n',
+        // Node hands the child a socket as stdin and `wg` cannot open a socket as a key file
+        // (ENXIO), so a real pipe is made inside the namespace.
+        'sh',
+        '-c',
+        'IFS= read -r key; printf "%s\\n" "$key" | wg "$@"',
+        'sh',
+        'set',
+        peerTunnelInterface,
+        'listen-port',
+        String(peerPort),
+        'private-key',
+        '/dev/stdin',
+        'peer',
+        clientPublicKey,
+        'allowed-ips',
+        `${clientTunnelAddress}/32`,
+      ],
+      `${peerPrivateKey}\n`,
+    );
     await peer(['ip', 'addr', 'add', `${peerTunnelAddress}/32`, 'dev', peerTunnelInterface]);
     await peer(['ip', 'link', 'set', peerTunnelInterface, 'up']);
     await peer(['ip', 'route', 'add', `${clientTunnelAddress}/32`, 'dev', peerTunnelInterface]);
