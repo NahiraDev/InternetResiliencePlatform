@@ -52,10 +52,17 @@ sed -i 's#WorkingDirectory=/opt/irp/daemon#WorkingDirectory=/usr/lib/irp/daemon#
 sed -i 's#ExecStart=/usr/bin/node dist/index.js#ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js#' \
   "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service"
 
-for line in 'WorkingDirectory=/usr/lib/irp/daemon' 'ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js'; do
+for line in 'WorkingDirectory=/usr/lib/irp/daemon' 'ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js' 'ImportCredential=irp-wireguard-key'; do
   grep -qxF "$line" "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service" ||
     { echo "ERROR: packaged unit is missing: $line" >&2; exit 1; }
 done
+
+# Operator tool: installs the WireGuard private key as a root-only systemd credential.
+install -m 0755 "$ROOT_DIR/scripts/irp-provision-wireguard-key.sh" \
+  "$PKG_ROOT/usr/bin/irp-provision-wireguard-key"
+mkdir -p "$PKG_ROOT/usr/share/doc/irp-daemon"
+install -m 0644 "$ROOT_DIR/docs/operations/debian-wireguard-gateway.md" \
+  "$PKG_ROOT/usr/share/doc/irp-daemon/debian-wireguard-gateway.md"
 
 # Example environment (safe defaults)
 install -m 0644 "$ROOT_DIR/infra/systemd/irp.env.example" \
@@ -67,7 +74,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: nodejs (>= 24.0.0), iproute2
+Depends: nodejs (>= 24.0.0), iproute2, wireguard-tools, systemd (>= 254)
 Recommends: systemd-resolved
 Maintainer: Internet Resilience Platform contributors
 Description: Internet Resilience Platform daemon (Linux prerelease)
@@ -103,6 +110,9 @@ fi
 
 install -d -o irp -g irp -m 0750 /var/lib/irp
 install -d -m 0755 /etc/irp
+# Upgrade: /etc/irp/irp.env is operator configuration and is never replaced or edited. The key
+# credential lives in /etc/credstore (root-only) and is never created, read or removed here.
+# The gateway stays off unless the operator enabled it in irp.env.
 if [ ! -f /etc/irp/irp.env ]; then
   install -m 0640 -g irp /etc/irp/irp.env.example /etc/irp/irp.env
 fi

@@ -139,10 +139,20 @@ check_cli
 [ -z "$(find /usr/lib/irp /usr/bin/irp "$UNIT" \( ! -user root -o -perm /022 \) -print -quit)" ] || fail 'package files not root-owned or are writable by others'
 pass 'ownership and permissions'
 
+echo '== gateway provisioning files'
+[ -x /usr/bin/irp-provision-wireguard-key ] || fail 'irp-provision-wireguard-key missing'
+[ -f /usr/share/doc/irp-daemon/debian-wireguard-gateway.md ] || fail 'gateway doc missing'
+dpkg-query -W -f='${Depends}\n' irp-daemon | grep -q 'wireguard-tools' || fail 'wireguard-tools is not a dependency'
+command -v wg >/dev/null || fail 'wg not installed by the dependency'
+[ ! -e /etc/credstore/irp-wireguard-key ] || fail 'the package must not create a credential'
+! grep -Eq '^(IRP_TUNNEL_ENABLED|IRP_WIREGUARD_[A-Z_]+|IRP_GATEWAY_[A-Z_]+)=' "$ENV_FILE" || fail 'gateway enabled by default'
+pass 'provisioning tool and doc installed, wireguard-tools required, gateway off by default'
+
 echo '== systemd unit'
 for line in 'User=irp' 'Group=irp' 'NoNewPrivileges=true' 'ProtectSystem=strict' 'ProtectHome=true' 'PrivateTmp=true' \
   'CapabilityBoundingSet=CAP_NET_ADMIN' 'AmbientCapabilities=CAP_NET_ADMIN' \
   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK' \
+  'ImportCredential=irp-wireguard-key' \
   "WorkingDirectory=$DAEMON" "ExecStart=/usr/bin/node $DAEMON/dist/index.js"; do
   grep -qxF "$line" "$UNIT" || fail "unit lacks: $line"
 done

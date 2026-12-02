@@ -9,6 +9,13 @@ Type=simple
 User=irp
 Group=irp
 EnvironmentFile=-/etc/irp/irp.env
+# WireGuard private key, delivered as a systemd credential (see
+# /usr/share/doc/irp-daemon/ and irp-provision-wireguard-key). Only the credential file root
+# owns in /etc/credstore is read; the service gets a private copy under $CREDENTIALS_DIRECTORY
+# (a ramfs only this unit can see). The key never appears in the environment or on a command line.
+# ImportCredential= (systemd >= 254) silently skips a missing credential, so a host without a
+# gateway starts normally and the daemon reports the missing key only if a gateway is configured.
+ImportCredential=irp-wireguard-key
 Environment=IRP_STATE_DIR=/var/lib/irp
 Environment=IRP_CONTROL_SOCKET=/run/irp/irp.sock
 StateDirectory=irp

@@ -17,6 +17,8 @@ import {
   createLinuxNetworkControlPlane,
   LinuxObservationProvider,
   readLinuxNetworkingEnvironment,
+  diagnoseLinuxProvisioning,
+  type LinuxProvisioningReport,
   type LinuxNetworkingEnvironment,
   type LinuxRecoveryReport,
 } from '@irp/linux-client';
@@ -614,6 +616,8 @@ export class RuntimeDaemonHost {
   }
   /** Startup dependency failures are visible to operators; they never masquerade as healthy probes. */
   private readonly startupWarnings: string[] = [];
+  /** What is missing for the WireGuard gateway, found before anything is established. */
+  provisioning: LinuxProvisioningReport | undefined;
 
   async initialize() {
     // Initialize durable stores before any cycle can run. When DATABASE_URL is
@@ -667,6 +671,22 @@ export class RuntimeDaemonHost {
    */
   private async recoverInterruptedState(): Promise<void> {
     for (const error of this.networking.errors) this.startupWarnings.push(`configuration: ${error}`);
+    if (process.platform === 'linux') {
+      this.provisioning = await diagnoseLinuxProvisioning({
+        env: process.env,
+        configurationErrors: this.networking.errors,
+        credentialRef:
+          this.networking.wireGuard?.configuration.credentialRef ??
+          process.env.IRP_WIREGUARD_CREDENTIAL_REF?.trim(),
+        liveActive: this.authorization.liveActive,
+      });
+      // The configuration errors are already warned about above.
+      for (const problem of this.provisioning.problems)
+        if (problem.code !== 'invalid-configuration')
+          this.startupWarnings.push(`provisioning: ${problem.message}`);
+      for (const warning of this.provisioning.warnings)
+        this.startupWarnings.push(`provisioning: ${warning}`);
+    }
     const mayChangeHost = this.authorization.effectiveMode !== 'simulation';
     if (mayChangeHost) await this.restoreDns('startup-recovery');
     if (!this.linuxPlane) return;
@@ -852,6 +872,7 @@ export class RuntimeDaemonHost {
       requested: this.networking.gatewaySelectionRequested ?? false,
       configured: this.gatewaySelection?.configured ?? false,
       configurationErrors: [...this.networking.errors],
+      provisioning: this.provisioning ?? null,
       revertAuthorized: this.authorization.liveActive,
       startupRecovery: this.gatewayRecovery,
       ...(this.gatewaySelection ? await this.gatewaySelection.inspect() : {}),
@@ -1039,6 +1060,7 @@ export class RuntimeDaemonHost {
       },
       tunnel: {
         requested: process.env.IRP_TUNNEL_ENABLED === '1',
+        provisioning: this.provisioning ?? null,
         configured: this.tunnelPlane?.configured ?? false,
         activeTunnel,
         connected,
@@ -1234,7 +1256,10 @@ if (process.argv[1]?.endsWith('index.js')) {
     routeRecovery: host.routeRecovery ?? null,
     gatewayRecovery: host.gatewayRecovery ?? null,
     configurationErrors: host.networking.errors,
+    provisioning: host.provisioning ?? null,
   });
+  for (const problem of host.provisioning?.problems ?? [])
+    daemon.logger.error('gateway provisioning problem', { code: problem.code, message: problem.message });
   // Issue #11 / Phase 78: when IRP_LOOP_* is set, the production entrypoint
   // drives the canonical bounded closed loop. It is cooperative: SIGTERM/SIGINT
   // aborts before the next cycle starts (BoundedClosedLoopController checks the
