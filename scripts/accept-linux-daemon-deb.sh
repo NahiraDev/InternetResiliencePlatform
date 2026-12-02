@@ -292,7 +292,8 @@ UNIT
   echo '== gateway: lab (peer gateway + destination in a disposable namespace, two uplinks)'
   /usr/bin/node "$SCRIPT_DIR/accept-gateway-lab.mjs" --public-key "$pub" --credential-ref irp-wireguard-key --out "$lab" >"$WORK/lab.log" 2>&1 &
   labpid=$!
-  wait_for 90 'the gateway lab' test -s "$lab"
+  lab_ready() { kill -0 "$labpid" 2>/dev/null || { cat "$WORK/lab.log" >&2; fail 'the gateway lab exited'; }; test -s "$lab"; }
+  wait_for 90 'the gateway lab' lab_ready
   local dest port endpoint up1 up2 tun peerpid
   dest="$(json destination <"$lab")"; port="$(json destinationPort <"$lab")"; endpoint="$(json endpoint <"$lab")"
   up1="$(json uplinks.0.interfaceName <"$lab")"; up2="$(json uplinks.1.interfaceName <"$lab")"

@@ -141,6 +141,10 @@ if [ -d /run/systemd/system ]; then
     fi
     systemctl stop irp-daemon.service 2>/dev/null || true
   else
+    # Removing the package does not undo a live gateway: say so while the daemon can still answer.
+    if systemctl is-active --quiet irp-daemon.service && irp gateway status 2>/dev/null | grep -q '"state": *"committed"'; then
+      echo 'irp-daemon: a WireGuard gateway is still committed. Its interface and routes stay on this host after removal; run "irp gateway revert <id>" first (see irp gateway status).' >&2
+    fi
     systemctl stop irp-daemon.service 2>/dev/null || true
     systemctl disable irp-daemon.service 2>/dev/null || true
   fi

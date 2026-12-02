@@ -92,6 +92,12 @@ describe('operator revert', () => {
     expect(h.store.read()).toMatchObject({ state: 'held' });
   });
 
+  it('does not call a held gateway already reverted when the host cannot be observed', async () => {
+    const h = harness(committed({ state: 'held' }));
+    h.tunnel.inspectInterface.mockImplementation(async () => 'unknown' as never);
+    expect(await h.plane.checkRevert('gw')).toMatchObject({ state: 'refused', code: 'interface-unknown' });
+  });
+
   it('never calls it reverted while the interface is still observed', async () => {
     const h = await established();
     h.tunnel.rollback.mockImplementation(async () => true);

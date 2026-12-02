@@ -37,8 +37,11 @@ The private key is never placed in the environment, on a command line, in logs, 
 4. `sudo systemctl restart irp-daemon`, then `irp gateway status`.
 
 Configuration is validated at start. Nothing is silently enabled: if the gateway is requested
-and something is wrong, the daemon logs one error per problem, keeps running without mutating
-the host, and `irp gateway status` lists them.
+and something is wrong, the daemon logs one error per problem and `irp gateway status` lists
+them. The report is diagnostic: establishment then fails on its own (no key, no interface) and
+nothing is applied, but the report itself does not gate mutation. Warnings (for example "gateway
+configured but the runtime is not in live mode", or WireGuard kernel support that cannot be
+confirmed inside a container) are listed beside the problems.
 
 | Diagnostic code | Meaning / fix |
 |---|---|
@@ -48,7 +51,7 @@ the host, and `irp gateway status` lists them.
 | `tool-missing` | `wg` or `ip` not installed |
 | `capability-missing` | the process lacks `CAP_NET_ADMIN` (unit overridden) |
 | `wireguard-unavailable` | the host can create no WireGuard interface (module missing) |
-| `not-live` (warning) | gateway configured but runtime is not in live mode, so nothing will be applied |
+
 
 ## Operating
 
@@ -58,15 +61,28 @@ irp gateway revert <id> --revision <updatedAt>   # remove a committed gateway (i
 irp gateway resume <id>               # allow a held gateway to be used again
 ```
 
-Revert refuses an unknown, stale or ambiguous id/revision and never touches an interface or
-route IRP does not own. It reports success only after the host is observed clean, and says so
-plainly when it is only partly done. A restart finishes an interrupted revert.
+Revert refuses an unknown, stale or ambiguous id/revision and does not remove an interface that
+carries another WireGuard peer set or is not WireGuard. (Ownership is judged by the interface's
+peers: a peerless WireGuard link with the configured name is treated as IRP's.) It reports
+`reverted` / `already-reverted` only after the host is observed clean (an interface that cannot
+be inspected is refused, not assumed gone) and says plainly when it is only partly done. With
+live authority a restart finishes an interrupted revert; this is covered by in-memory tests, and
+the namespace E2E kills the daemon only after a revert has completed. `resume` only clears the
+operator hold; it needs the same access as every control-socket call (the socket is `0600`).
+
+## Removing the package
+
+`apt remove` stops the daemon but does **not** undo a live gateway: its interface and routes stay
+on the host and the record stays in `/var/lib/irp`. Run `irp gateway revert <id>` first (the
+package warns if it sees a committed gateway).
 
 ## Upgrade
 
 `apt install ./irp-daemon_<newer>.deb` keeps `/etc/irp/irp.env`, `/etc/credstore/*` and
 `/var/lib/irp`. The gateway is re-established or recovered from its persisted transaction record
-on start.
+on start. The daemon is restarted by the upgrade only if it was running **and the installed
+(old) package already carries this behaviour**; the first upgrade from an earlier build leaves it
+stopped, so run `systemctl start irp-daemon` once afterwards.
 
 ## Evidence
 

@@ -2028,7 +2028,22 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       return refused('not-committed', 'the gateway is being established and is not committed');
     const observed = await this.inspectInterface();
     if (record.state === 'held') {
-      if (observed !== 'owned') return { state: 'already-reverted' };
+      // "Already reverted" is a claim about the host, so it needs an observation: an interface we
+      // cannot inspect, or a recorded route still present, is not a clean host.
+      if (observed === 'unknown')
+        return refused(
+          'interface-unknown',
+          `ownership of interface ${record.interfaceName} could not be observed; nothing was changed`,
+        );
+      if (observed === 'owned') return { state: 'revertible' };
+      const routesLeft = [];
+      for (const { plan } of this.routePlansOf(record)) if (!(await this.routeRemoved(plan))) routesLeft.push(plan);
+      if (routesLeft.length === 0) return { state: 'already-reverted' };
+      if (observed === 'foreign')
+        return refused(
+          'foreign-interface',
+          `interface ${record.interfaceName} does not carry IRP's configuration; nothing was changed`,
+        );
       return { state: 'revertible' };
     }
     if (observed === 'foreign')

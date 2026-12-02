@@ -44,6 +44,7 @@ if [ "$(id -u)" != 0 ] && [ -z "${IRP_CREDSTORE_DIR:-}" ]; then
 fi
 command -v wg >/dev/null 2>&1 || { echo "wg not found: install wireguard-tools" >&2; exit 1; }
 
+[ "$NAME" = irp-wireguard-key ] || echo "note: irp-daemon.service imports only 'irp-wireguard-key'; add ImportCredential=$NAME in a drop-in and set IRP_WIREGUARD_CREDENTIAL_REF=$NAME" >&2
 TARGET="$DIR/$NAME"
 if [ -e "$TARGET" ] && [ "$FORCE" != 1 ]; then
   echo "$TARGET already exists; keeping it (use --force to replace)" >&2
@@ -55,6 +56,7 @@ if [ "$GENERATE" = 1 ]; then
 elif [ -t 0 ]; then
   printf 'WireGuard private key (input hidden): ' >&2
   stty -echo 2>/dev/null || true
+  trap 'stty echo 2>/dev/null || true' INT TERM EXIT
   IFS= read -r KEY || true
   stty echo 2>/dev/null || true
   echo >&2

@@ -14,7 +14,7 @@
         "daemon gateway execution in a disposable network namespace leaves an uplink whose link goes down, although the kernel already dropped its routes"
       ]
     },
-    { "file": "packages/resilience-runtime/tests/gateway-operator-revert.test.ts", "minTests": 17 },
+    { "file": "packages/resilience-runtime/tests/gateway-operator-revert.test.ts", "minTests": 21 },
     { "file": "packages/resilience-runtime/tests/gateway-ownership-and-rollback.test.ts", "minTests": 6 },
     { "file": "packages/resilience-runtime/tests/gateway-registry-plane.test.ts", "minTests": 65 },
     { "file": "packages/resilience-runtime/tests/gateway-restart-and-status.test.ts", "minTests": 4 },
