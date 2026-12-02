@@ -120,6 +120,13 @@ fi
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload
   systemctl enable irp-daemon.service || true
+  # An upgrade stops the daemon (prerm) so its files can be replaced. Start it again only if it was
+  # running, so a configured gateway is recovered from its persisted record rather than left
+  # unmanaged; a host where the operator had stopped the daemon stays stopped.
+  if [ -e /run/irp-daemon.restart-after-upgrade ]; then
+    rm -f /run/irp-daemon.restart-after-upgrade
+    systemctl start irp-daemon.service || true
+  fi
 fi
 exit 0
 EOF
@@ -128,8 +135,15 @@ cat > "$PKG_ROOT/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -eu
 if [ -d /run/systemd/system ]; then
-  systemctl stop irp-daemon.service 2>/dev/null || true
-  systemctl disable irp-daemon.service 2>/dev/null || true
+  if [ "${1:-}" = upgrade ]; then
+    if systemctl is-active --quiet irp-daemon.service; then
+      : > /run/irp-daemon.restart-after-upgrade
+    fi
+    systemctl stop irp-daemon.service 2>/dev/null || true
+  else
+    systemctl stop irp-daemon.service 2>/dev/null || true
+    systemctl disable irp-daemon.service 2>/dev/null || true
+  fi
 fi
 exit 0
 EOF

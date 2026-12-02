@@ -135,14 +135,24 @@ export async function diagnoseLinuxProvisioning(
     ['.ko', '.ko.xz', '.ko.zst', '.ko.gz'].some((ext) =>
       host.exists(`/lib/modules/${kernel}/kernel/drivers/net/wireguard/wireguard${ext}`),
     );
-  // Built into the kernel, or loadable on demand from a module path this check does not know.
   if (!wireguardKnown) {
     const builtin = host.readFile(`/lib/modules/${kernel}/modules.builtin`) ?? '';
-    if (!/(^|\/)wireguard\.ko$/m.test(builtin))
+    if (/(^|\/)wireguard\.ko$/m.test(builtin)) {
+      // built into the kernel
+    } else if (host.exists(`/lib/modules/${kernel}`)) {
+      // The module tree is visible and has no WireGuard: it cannot be loaded on demand either.
       problems.push({
         code: 'wireguard-unavailable',
         message: `kernel ${kernel} has no WireGuard support (module wireguard not found); install a kernel with it`,
       });
+    } else {
+      // A container shares the host kernel and has no module tree: absence of evidence only. The
+      // module loads on first use (CAP_NET_ADMIN is enough), so do not block on a guess.
+      warnings.push(
+        `WireGuard kernel support could not be confirmed for ${kernel} (no module tree visible); ` +
+          'if creating the interface fails, load the wireguard module on the host',
+      );
+    }
   }
 
   if (!input.liveActive)

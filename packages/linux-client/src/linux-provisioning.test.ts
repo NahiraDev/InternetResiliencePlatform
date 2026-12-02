@@ -61,13 +61,19 @@ describe('diagnoseLinuxProvisioning', () => {
   });
 
   it('reports missing tools, capability and kernel support', async () => {
-    const report = await diagnoseLinuxProvisioning(base(credentials(KEY)), host({ tools: ['ip'], caps: '0', kernelFiles: [] }));
+    const report = await diagnoseLinuxProvisioning(base(credentials(KEY)), host({ tools: ['ip'], caps: '0', kernelFiles: ['/lib/modules/6.12.0-test'] }));
     expect(report.problems.map((p) => [p.code, p.message.split(' ')[0]])).toEqual([
       ['tool-missing', 'wg'],
       ['capability-missing', 'CAP_NET_ADMIN'],
       ['wireguard-unavailable', 'kernel'],
     ]);
     expect(report.problems[0]!.message).toContain('wireguard-tools');
+  });
+
+  it('only warns when WireGuard support cannot be confirmed (container: no module tree)', async () => {
+    const report = await diagnoseLinuxProvisioning(base(credentials(KEY)), host({ kernelFiles: [] }));
+    expect(report.ready).toBe(true);
+    expect(report.warnings.join()).toMatch(/could not be confirmed/);
   });
 
   it('accepts a module file on disk and carries configuration errors through', async () => {
