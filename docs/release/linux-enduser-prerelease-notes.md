@@ -6,16 +6,16 @@
 
 ## Base
 
-Current main SHA at time of this note: `d6fa748f4526a75845b30c6aa1bdf5e9335cd614` (origin/main)
+Current main SHA at time of this note: `77eb5932564e910a6513afaead4d244c16a98faa` (origin/main)
 
 Branch used for continuous tracking: `release/linux-enduser-ready`
 
-Latest continuous verification: 2026-11-28 21:40 UTC (self-contained packaging integrated) (verify-linux-prerelease.sh all contracts green; independent source review of units, host trust, mutation boundary, status surfaces).
+Latest continuous verification: 2026-12-02 20:40 UTC (`scripts/verify-linux-prerelease.sh` EXIT 0; independent source review of units, host trust, mutation boundary, status surfaces, packaging, and operator docs).
 
 ## What works correctly today on Linux (Debian 13)
 
 - Daemon installs via Debian package (`irp-daemon_0.3.0~prerelease_amd64.deb`) or `scripts/install-linux.sh`. Package is fully self-contained (no build-checkout symlinks; uses assemble-linux-daemon-package.mjs).
-- Starts under systemd as `User=irp` / `Group=irp` with `CapabilityBoundingSet=CAP_NET_ADMIN` and `AmbientCapabilities=CAP_NET_ADMIN` only (no CAP_SYS_ADMIN).
+- Starts under systemd as `User=irp` / `Group=irp` with `CapabilityBoundingSet=CAP_NET_ADMIN` and `AmbientCapabilities=CAP_NET_ADMIN` only (no CAP_SYS_ADMIN). `NoNewPrivileges=true`, `ProtectSystem=strict`.
 - Host trust is fail-closed and correctly reported (probeHostFacts + authorizeHost). `dns.write` requires `euid === 0` + `resolvectl`.
 - Status is honest (live vs safe + explicit blockers + `releaseStatus: "prerelease / developer-preview (not production-certified)"` in `/v1/health` and `irp status` / `irp doctor`, plus `prereleaseBlockers` and `liveActive`).
 - All live mutations go only through `PrivilegedMutationBoundary` (prepare → snapshot → validate → policy → security → safety → apply → verify → commit; failure path: rollback → verifyRollback → recover).
