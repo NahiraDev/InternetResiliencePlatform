@@ -1,3 +1,13 @@
+## [0.3.0-prerelease] — 2026-12-03 01:40 UTC
+
+### Notes
+- Continuous independent re-verification of Linux end-user path on `release/linux-enduser-ready` after PR #570 merge.
+- Base SHA `d90834fa5b88cacd570773d7b7971655a0a10a55` (origin/main, merge of #570).
+- `scripts/verify-linux-prerelease.sh` EXIT 0 — all contracts present in tree.
+- Confirmed: systemd User=irp least-privilege, fail-closed host trust (dns.write root+resolvectl only), dual live opt-in, control-server rejects live, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained 0.3.0-prerelease packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and daemon status.
+- Still **prerelease / developer-preview**. Not production-certified. Final release approval remains with the repository owner.
+
 ## [0.3.0-prerelease] — 2026-12-03 00:45 UTC
 
 ### Notes
@@ -18,5 +28,3 @@
 - Confirmed: systemd User=irp least-privilege, fail-closed host trust (dns.write root+resolvectl only), dual live opt-in, control-server rejects live, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained 0.3.0-prerelease packaging, operator docs.
 - Explicit remaining blockers listed in PROJECT_STATE.md and daemon status.
 - Still **prerelease / developer-preview**. Not production-certified. PR #570 for repository owner approval.
-
-## [0.3.0-prerelease] — 2026-12-02 21:45 UTC
