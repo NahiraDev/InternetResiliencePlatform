@@ -1,10 +1,10 @@
 # PROJECT_STATE — Internet Resilience Platform
 
 **Status:** prerelease / developer-preview (not production-certified)  
-**Last verification:** 2026-12-03 02:15 UTC  
-**Branch:** `release/linux-enduser-ready`  
-**Base SHA (origin/main):** `77eb5932564e910a6513afaead4d244c16a98faa`  
-**Open PR for owner approval:** https://github.com/NahiraDev/InternetResiliencePlatform/pull/570
+**Last verification:** 2026-12-03 00:45 UTC  
+**Branch:** `release/linux-enduser-ready` (PR #570 merged to main)  
+**Base SHA (origin/main):** `d90834fa5b88cacd570773d7b7971655a0a10a55`  
+**Merged PR:** https://github.com/NahiraDev/InternetResiliencePlatform/pull/570 (merged 2026-12-02)
 
 ## What works correctly today on Linux
 
@@ -43,4 +43,4 @@ This does NOT certify production readiness.
 EXIT 0
 ```
 
-Independent source inspection (2026-12-03) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact.
+Independent source inspection (2026-12-03) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact. PR #570 has been merged to main; the Linux end-user path is available on the default branch as a prerelease.
