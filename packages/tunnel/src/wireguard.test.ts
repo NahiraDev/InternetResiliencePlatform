@@ -129,15 +129,19 @@ describe('WireGuardProvider', () => {
     expect(runner.calls.map((call) => call.command)).toEqual([
       'ip',
       'ip',
-      'wg',
+      'sh',
       'ip',
       'ip',
       'wg',
       'ip',
     ]);
-    const wgCall = runner.calls.find((call) => call.command === 'wg');
-    expect(wgCall?.args).toContain('private-key');
-    expect(wgCall?.args.join(' ')).not.toContain(PRIVATE_KEY);
+    const setCall = runner.calls.find((call) => call.command === 'sh');
+    // The key reaches `wg` on stdin: not in argv, and never in a file for a confined `wg` to refuse.
+    expect(setCall?.args.slice(2, 4)).toEqual(['sh', 'set']);
+    expect(setCall?.args).toContain('private-key');
+    expect(setCall?.args[setCall.args.indexOf('private-key') + 1]).toBe('/dev/stdin');
+    expect(setCall?.args.join(' ')).not.toContain(PRIVATE_KEY);
+    expect(setCall?.stdin).toBe(`${PRIVATE_KEY}\n`);
   });
 
   it('classifies a fresh WireGuard handshake and interface as healthy', async () => {
@@ -180,6 +184,10 @@ describe('WireGuardProvider', () => {
       /permission denied|WireGuard operation failed/,
     );
     expect(runner.calls.at(-1)?.args).toEqual(['link', 'del', 'dev', 'irpwg0']);
-    expect(runner.calls.some((call) => JSON.stringify(call).includes(PRIVATE_KEY))).toBe(false);
+    // The key is only ever handed to `wg` on stdin, never in a command line.
+    expect(
+      runner.calls.some((call) => `${call.command} ${call.args.join(' ')}`.includes(PRIVATE_KEY)),
+    ).toBe(false);
+    expect(runner.calls.filter((call) => call.stdin?.includes(PRIVATE_KEY))).toHaveLength(1);
   });
 });

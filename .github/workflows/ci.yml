@@ -251,26 +251,6 @@ jobs:
           npx vitest run --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/gateway-unit.json" \
             tests/gateway-*.test.ts tests/phase-89-gateway-regression.test.ts
 
-      - name: Probe where wg may read a private-key file (diagnostic)
-        # The first runs failed with "fopen: Permission denied" when wg (as root) read a root-owned
-        # 0600 key file under /tmp. This records which locations work on this runner and why.
-        continue-on-error: true
-        run: |
-          key="$(wg genkey)"
-          for dir in /tmp "$RUNNER_TEMP" /var/tmp /run "$HOME"; do
-            f="$dir/irp-wg-probe.key"
-            sudo sh -c "umask 077; mkdir -p '$dir'; printf '%s\n' '$key' > '$f'"
-            if sudo unshare -n sh -c "ip link add irpprobe0 type wireguard && wg set irpprobe0 private-key '$f'" 2>"$RUNNER_TEMP/probe.err"; then
-              echo "wg can read a key file in $dir"
-            else
-              echo "wg CANNOT read a key file in $dir: $(cat "$RUNNER_TEMP/probe.err")"
-            fi
-            sudo rm -f "$f"
-          done
-          echo "--- AppArmor"; (sudo aa-status 2>&1 | head -5) || true
-          echo "--- wg binary"; ls -l "$(command -v wg)"; sudo aa-status 2>/dev/null | grep -i " wg\|wireguard" || echo "no wg-related AppArmor profile listed"
-          echo "--- sysctl"; sysctl fs.protected_regular fs.protected_fifos 2>&1 || true
-
       - name: Gateway daemon E2E in an isolated network namespace (privileged)
         env:
           WG_SHIM: ${{ steps.wg.outputs.shim }}

@@ -200,7 +200,12 @@ describe('daemon gateway execution in a disposable network namespace', () => {
       operationalGatewayId: gateway,
     });
     expect(after.tunnel.connected).toBe(true);
-    expect((await first.decisions()).map((d) => d.outcome)).toContain('success');
+    // The decision is recorded just after the commit becomes visible, so wait for it (bounded).
+    await first.until(
+      'a success decision',
+      async () => ((await first.decisions()).some((d) => d.outcome === 'success') ? true : undefined),
+      15_000,
+    );
     // Facts from outside the daemon: kernel route and the source address the destination saw.
     expect(await lab.routeGet(lab.destination)).toContain(`dev ${lab.tunnelInterface}`);
     expect(await lab.observedPeerAddresses()).toContain(lab.clientTunnelAddress);
