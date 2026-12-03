@@ -1,3 +1,14 @@
+## [0.3.0-prerelease] — 2026-12-03 05:45 UTC
+
+### Notes
+- Merged origin/main into `release/linux-enduser-ready` and resolved PROJECT_STATE.md.
+- Continuous independent re-verification of Linux end-user path.
+- Base SHA now `e6bc7e17` (origin/main, post #570 and reconciliation).
+- `scripts/verify-linux-prerelease.sh` EXIT 0 — all contracts present in tree.
+- Confirmed: systemd User=irp least-privilege, fail-closed host trust (dns.write root+resolvectl only), dual live opt-in, control-server rejects live, PrivilegedMutationBoundary sole mutation path (apply → verify → rollback → verifyRollback), honest status surfaces, self-contained 0.3.0-prerelease packaging, operator docs.
+- Explicit remaining blockers listed in PROJECT_STATE.md and daemon status.
+- Still **prerelease / developer-preview**. Not production-certified. Final release approval remains with the repository owner.
+
 ## [0.3.0-prerelease] — 2026-12-03 04:40 UTC
 
 ### Notes
