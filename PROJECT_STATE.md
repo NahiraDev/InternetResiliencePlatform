@@ -1,10 +1,9 @@
 # PROJECT_STATE — Internet Resilience Platform
 
 **Status:** prerelease / developer-preview (not production-certified)  
-**Last verification:** 2026-12-03 02:15 UTC  
-**Branch:** `release/linux-enduser-ready`  
-**Base SHA (origin/main):** `77eb5932564e910a6513afaead4d244c16a98faa`  
-**Open PR for owner approval:** https://github.com/NahiraDev/InternetResiliencePlatform/pull/570
+**Last verification:** 2026-12-03 03:00 UTC  
+**Current main SHA:** `d90834fa5b88cacd570773d7b7971655a0a10a55` (includes merged PR #570 Linux end-user ready prerelease)  
+**Open PRs:** #572 (docs: gateway operations architecture, revert design and remaining blockers; Vercel rate-limit failure noted)
 
 ## What works correctly today on Linux
 
