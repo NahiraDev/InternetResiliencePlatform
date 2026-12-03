@@ -1,9 +1,9 @@
 # PROJECT_STATE — Internet Resilience Platform
 
 **Status:** prerelease / developer-preview (not production-certified)  
-**Last verification:** 2026-12-03 03:42 UTC  
+**Last verification:** 2026-12-03 11:11 +0330  
 **Current main SHA:** `d90834fa5b88cacd570773d7b7971655a0a10a55` (includes merged PR #570 Linux end-user ready prerelease)  
-**Open PRs:** #572 (docs: gateway operations architecture, revert design and remaining blockers; Vercel authorization required noted), #573 (this reconciliation)
+**Open PRs:** #572 (docs: gateway operations architecture, revert design and remaining blockers; head `fa983573c70f23c3047fd2f250ec44b15fd6d836`; Linux gateway E2E job failing, Vercel rate-limited)
 
 ## What works correctly today on Linux
 
@@ -22,7 +22,7 @@
 
 - Linux runtime soak / external validation evidence (#323)
 - PostgreSQL production deployment evidence (#410 / #411)
-- exact-SHA CI cleanliness for the full release gate
+- exact-SHA CI cleanliness for the full release gate (PR #572 gateway E2E currently failing on head)
 - DNS write under non-root `User=irp` (intentionally disabled; requires root or explicit polkit, not shipped)
 - Full production certification / Phase 150 evidence
 
@@ -35,22 +35,15 @@
 
 ## Verification evidence (this run)
 
-```
-$ bash scripts/verify-linux-prerelease.sh
-... all expected Linux prerelease contracts are present in the tree.
-This does NOT certify production readiness.
-EXIT 0
-```
+Independent source inspection (2026-12-03) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact on main.
 
-Independent source inspection (2026-12-03) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact.
-
-## Autonomous engineer checkpoint (2026-12-03 03:42 UTC)
+## Autonomous engineer checkpoint (2026-12-03 11:11 +0330)
 
 - Starting base SHA: d90834fa5b88cacd570773d7b7971655a0a10a55 (upstream/main post #570 merge)
 - Ending base SHA: (pending this PR merge)
-- Completed this run: reconciled PROJECT_STATE.md with live main SHA, closed #570, open #572/#573, and explicit remaining blockers. No runtime or contract changes. Confirmed Phase 94+ source presence is PARTIAL pending exact-SHA CI and external evidence.
-- Branches/PRs: chore/reconcile-project-state-post-570 (PR #573)
-- Actual CI: most checks success on head; overall status failure due to Vercel authorization required (external blocker, not code-related).
+- Completed this run: reconciled PROJECT_STATE.md with live main SHA, open #572 status (gateway E2E failure + Vercel rate limit), and explicit remaining blockers. No runtime or contract changes. Confirmed Phase 94+ source presence is PARTIAL pending exact-SHA CI and external evidence.
+- Branches/PRs: chore/checkpoint-2026-12-03-irp-status (this PR)
+- Actual CI: on #572 head most checks success; Linux gateway end-to-end failed; Vercel rate-limited (external).
 - Verified merges: #570 merged by nimarahimloo.
-- Blockers: Vercel deploy authorization for CI status; Linux runtime soak (#323); production PostgreSQL (#410/#411); Phase 150 evidence.
-- Next prioritized tasks: address Vercel auth or mark deploy checks optional if appropriate; continue Phase 94-150 evidence with exact-SHA CI; durable stores.
+- Blockers: Vercel deploy authorization/rate limit for CI status; Linux gateway E2E on #572; Linux runtime soak (#323); production PostgreSQL (#410/#411); Phase 150 evidence.
+- Next prioritized tasks: diagnose and fix Linux gateway E2E failure on #572 (or isolate); address Vercel auth or mark deploy checks optional if appropriate; continue Phase 94-150 evidence with exact-SHA CI; durable stores.
