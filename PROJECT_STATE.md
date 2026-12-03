@@ -1,7 +1,7 @@
 # PROJECT_STATE — Internet Resilience Platform
 
 **Status:** prerelease / developer-preview (not production-certified)  
-**Last verification:** 2026-12-03 09:40 UTC  
+**Last verification:** 2026-12-03 10:03 UTC  
 **Branch:** `release/linux-enduser-ready`  
 **Base SHA (origin/main):** `e6bc7e17` (includes merged PR #570 and subsequent reconciliation)  
 **Previous merged PR:** https://github.com/NahiraDev/InternetResiliencePlatform/pull/570 (merged 2026-12-02)
