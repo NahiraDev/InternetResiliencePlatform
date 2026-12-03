@@ -296,8 +296,12 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     if (!(await guard(() => ctx.skip()))) return;
     const { lab, dir, env } = await setUp();
     await lab.startDestinationListener();
+    // `tentative` is the kernel's own IPv6 duplicate-address-detection flag on a fresh link-local
+    // address; it clears by itself and says nothing about what the daemon changed.
     const snapshot = () =>
-      ['link', 'addr', 'route'].map((object) => execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }));
+      ['link', 'addr', 'route'].map((object) =>
+        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(' tentative', ''),
+      );
     const before = snapshot();
     const daemon = await startDaemon({ ...env, IRP_RUNTIME_MODE: 'simulation' });
     await daemon.until(
@@ -328,8 +332,12 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     );
     await live.stop('SIGTERM');
 
+    // `tentative` is the kernel's own IPv6 duplicate-address-detection flag on a fresh link-local
+    // address; it clears by itself and says nothing about what the daemon changed.
     const snapshot = () =>
-      ['link', 'addr', 'route'].map((object) => execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }));
+      ['link', 'addr', 'route'].map((object) =>
+        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(' tentative', ''),
+      );
     const committed = snapshot();
     const written = readFileSync(record, 'utf8');
     const simulated = await startDaemon({ ...env, IRP_RUNTIME_MODE: 'simulation' });
