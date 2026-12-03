@@ -2038,7 +2038,10 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       if (observed === 'owned') return { state: 'revertible' };
       const routesLeft = [];
       for (const { plan } of this.routePlansOf(record)) if (!(await this.routeRemoved(plan))) routesLeft.push(plan);
-      if (routesLeft.length === 0) return { state: 'already-reverted' };
+      // A tunnel the daemon still manages is not "reverted", even when its interface and routes
+      // are already gone: the managed state is released only by the teardown.
+      const stillManaged = this.options.tunnelControlPlane?.managedTunnel !== undefined;
+      if (routesLeft.length === 0 && !stillManaged) return { state: 'already-reverted' };
       if (observed === 'foreign')
         return refused(
           'foreign-interface',

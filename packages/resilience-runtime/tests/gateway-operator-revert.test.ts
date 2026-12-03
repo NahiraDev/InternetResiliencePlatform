@@ -98,6 +98,25 @@ describe('operator revert', () => {
     expect(await h.plane.checkRevert('gw')).toMatchObject({ state: 'refused', code: 'interface-unknown' });
   });
 
+  it('does not call a held gateway already reverted while the daemon still manages its tunnel', async () => {
+    const h = harness(committed({ state: 'held' }));
+    await h.tunnel.connect();
+    h.host.interfacePresent = false; // interface and routes are gone, the managed tunnel is not
+    expect(await h.plane.checkRevert('gw')).toEqual({ state: 'revertible' });
+
+    // A teardown that leaves the tunnel managed stays explicitly incomplete.
+    h.tunnel.rollback.mockImplementationOnce(async () => true);
+    const first = await h.plane.revertCommitted('gw');
+    expect(first.outcome).toBe('incomplete');
+    expect(first.remaining.join()).toMatch(/still managed/);
+    expect(h.tunnel.rollback).toHaveBeenCalledTimes(1);
+
+    // The retry performs the teardown and only then reports the revert complete.
+    expect((await h.plane.revertCommitted('gw')).outcome).toBe('reverted');
+    expect(h.tunnel.rollback).toHaveBeenCalledTimes(2);
+    expect(await h.plane.checkRevert('gw')).toEqual({ state: 'already-reverted' });
+  });
+
   it('never calls it reverted while the interface is still observed', async () => {
     const h = await established();
     h.tunnel.rollback.mockImplementation(async () => true);
