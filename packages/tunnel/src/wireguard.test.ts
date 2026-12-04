@@ -78,6 +78,86 @@ describe('WireGuardProvider', () => {
     expect(JSON.stringify(tunnel)).not.toContain(PRIVATE_KEY);
   });
 
+  it('clones all mutable tunnel configuration fields without sharing references', async () => {
+    const provider = new WireGuardProvider({
+      credentialStore,
+      peer: { publicKey: PUBLIC_KEY, allowedIPs: ['0.0.0.0/0'] },
+    });
+    const input = config();
+    input.endpoint.metadata = { source: 'test' };
+    input.capabilities.push('killSwitch');
+    input.mtu = {
+      configuredMtu: 1420,
+      effectiveMtu: 1400,
+      validationStatus: 'valid',
+    };
+    input.routingMode = 'splitTunnel';
+    input.splitTunnel = {
+      includedDestinations: ['203.0.113.0/24'],
+      excludedDestinations: ['10.0.0.0/8'],
+      precedence: 'include',
+      policyRef: 'policy:test',
+    };
+    input.metadata = { owner: 'test' };
+
+    const tunnel = await provider.create(input);
+
+    expect(tunnel.configuration.capabilities).toEqual(input.capabilities);
+    expect(tunnel.configuration.capabilities).not.toBe(input.capabilities);
+    expect(tunnel.configuration.mtu).toEqual(input.mtu);
+    expect(tunnel.configuration.mtu).not.toBe(input.mtu);
+    expect(tunnel.configuration.splitTunnel).toEqual(input.splitTunnel);
+    expect(tunnel.configuration.splitTunnel?.includedDestinations).not.toBe(
+      input.splitTunnel.includedDestinations,
+    );
+    expect(tunnel.configuration.endpoint.metadata).toEqual(input.endpoint.metadata);
+    expect(tunnel.configuration.endpoint.metadata).not.toBe(input.endpoint.metadata);
+    expect(tunnel.configuration.metadata).toEqual(input.metadata);
+    expect(tunnel.configuration.metadata).not.toBe(input.metadata);
+
+    input.capabilities.push('ipv6');
+    input.mtu.configuredMtu = 1300;
+    input.splitTunnel.includedDestinations.push('192.0.2.0/24');
+    input.endpoint.metadata.source = 'mutated';
+    input.metadata.owner = 'mutated';
+
+    expect(tunnel.configuration.capabilities).not.toContain('ipv6');
+    expect(tunnel.configuration.mtu.configuredMtu).toBe(1420);
+    expect(tunnel.configuration.splitTunnel?.includedDestinations).toEqual(['203.0.113.0/24']);
+    expect(tunnel.configuration.endpoint.metadata.source).toBe('test');
+    expect(tunnel.configuration.metadata?.owner).toBe('test');
+  });
+
+  it('formats IPv6 WireGuard endpoints with brackets', async () => {
+    const runner = new FakeRunner();
+    runner.queue({ stdout: '', stderr: 'not found', exitCode: 1 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    queueHealthyHandshake(runner);
+    const input = config();
+    input.endpoint = {
+      ...input.endpoint,
+      host: '2001:db8::10',
+      addressFamily: 'ipv6',
+    };
+    const provider = new WireGuardProvider({
+      commandRunner: runner,
+      credentialStore,
+      peer: { publicKey: PUBLIC_KEY, allowedIPs: ['::/0'] },
+      addressCidr: 'fd00::2/64',
+    });
+
+    const tunnel = await provider.create(input);
+    await provider.connect(tunnel);
+
+    const wgSet = runner.calls.find((call) => call.command === 'sh');
+    const endpointIndex = wgSet?.args.indexOf('endpoint') ?? -1;
+    expect(endpointIndex).toBeGreaterThanOrEqual(0);
+    expect(wgSet?.args[endpointIndex + 1]).toBe('[2001:db8::10]:51820');
+  });
+
   it('rejects non-key authentication', async () => {
     const provider = new WireGuardProvider({
       credentialStore,
