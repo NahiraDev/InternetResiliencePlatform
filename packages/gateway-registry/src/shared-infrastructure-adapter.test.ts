@@ -102,7 +102,7 @@ const createHarness = (options: {
   const verifier = options.verifier ?? (async () => ({
     verified: true,
     egressVerified: true,
-    measuredThroughputMbps: 68,
+    measuredThroughputMbps: 82,
     latencyMs: 37,
     verifiedAt: now().toISOString(),
   }));
@@ -162,9 +162,8 @@ describe('SharedInfrastructureAdapter', () => {
 
     const offers = await adapter.discoverOffers('eu-central-1');
 
-    expect(offers.map((offer) => offer.offerId)).toEqual([
-      expect.stringMatching(/^gw-1:/),
-    ]);
+    expect(offers).toHaveLength(1);
+    expect(offers[0]!.offerId).toMatch(/^gw-1:/);
     expect(offers[0]).toMatchObject({
       providerId: 'partner-provider',
       region: 'eu-central-1',
@@ -181,7 +180,7 @@ describe('SharedInfrastructureAdapter', () => {
       providerMetadata: {
         gatewayId: 'gw-1',
         evidenceRef: 'provider-capacity-report:report-2026-12-04-001',
-        evidenceSource: 'provider-attested',
+        evidenceSource: 'provider-reported',
       },
     });
   });
@@ -283,7 +282,7 @@ describe('SharedInfrastructureAdapter', () => {
     await expect(adapter.verify(result.acquisitionId)).resolves.toMatchObject({
       verified: true,
       egressVerified: true,
-      measuredThroughputMbps: 68,
+      measuredThroughputMbps: 82,
     });
   });
 
@@ -291,7 +290,7 @@ describe('SharedInfrastructureAdapter', () => {
     const verifier: SharedInfrastructureEgressVerifier = vi.fn(async () => ({
       verified: true,
       egressVerified: true,
-      measuredThroughputMbps: 68,
+      measuredThroughputMbps: 82,
       latencyMs: 37,
       verifiedAt: now().toISOString(),
     }));
@@ -313,7 +312,7 @@ describe('SharedInfrastructureAdapter', () => {
     expect(verification).toEqual({
       verified: true,
       egressVerified: true,
-      measuredThroughputMbps: 68,
+      measuredThroughputMbps: 82,
       latencyMs: 37,
       verifiedAt: expect.any(String),
     });
@@ -336,6 +335,28 @@ describe('SharedInfrastructureAdapter', () => {
       verified: false,
       egressVerified: false,
       failureReason: 'destination unreachable through the acquired gateway',
+    });
+  });
+
+  it('rejects measured throughput below the advertised capacity class', async () => {
+    const verifier: SharedInfrastructureEgressVerifier = vi.fn(async () => ({
+      verified: true,
+      egressVerified: true,
+      measuredThroughputMbps: 40,
+      latencyMs: 42,
+      verifiedAt: now().toISOString(),
+    }));
+    const { adapter } = createHarness({ ids: ['gw-1'], verifier });
+    const offer = firstOffer(await adapter.discoverOffers());
+    const entitlement = entitlementFor(offer);
+    const allocation = allocationFor(offer, entitlement);
+    const result = await adapter.acquire(offer, entitlement, allocation);
+
+    await expect(adapter.verify(result.acquisitionId)).resolves.toMatchObject({
+      verified: false,
+      egressVerified: true,
+      measuredThroughputMbps: 40,
+      failureReason: 'measured throughput did not meet the capacity offer minimum',
     });
   });
 

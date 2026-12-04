@@ -128,7 +128,7 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
 
     const offer: CapacityOffer = {
       offerId: `${gateway.id}:${profile.validatedAt}`,
-      providerId: gateway.providerId,
+      providerId,
       region: profile.region,
       ...(gateway.countryCode ? { countryCode: gateway.countryCode } : {}),
       model: this.model,
@@ -362,12 +362,18 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
         allocation: structuredClone(acquisition.allocation),
         tunnelConfig: structuredClone(acquisition.tunnelConfig),
       });
-      if (!Number.isFinite(Date.parse(result.verifiedAt))) {
+      const measuredAt = Date.parse(result.verifiedAt);
+      const completedAt = this.now().getTime();
+      if (
+        !Number.isFinite(measuredAt) ||
+        measuredAt > completedAt + 30_000 ||
+        completedAt - measuredAt > this.maxEvidenceAgeMs
+      ) {
         return {
           verified: false,
           egressVerified: false,
           verifiedAt,
-          failureReason: 'egress verifier returned an invalid verification timestamp',
+          failureReason: 'egress verifier returned stale or invalid verification evidence',
         };
       }
       if (
@@ -388,6 +394,19 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
           ...result,
           verified: false,
           failureReason: result.failureReason ?? 'external destination egress was not verified',
+        };
+      }
+      if (
+        result.verified &&
+        (result.measuredThroughputMbps === undefined ||
+          result.measuredThroughputMbps < acquisition.offer.throughputClassMbps)
+      ) {
+        return {
+          ...result,
+          verified: false,
+          failureReason:
+            result.failureReason ??
+            'measured throughput did not meet the capacity offer minimum',
         };
       }
       return result;
@@ -431,4 +450,14 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
       left.providerMetadata.evidenceRef === right.providerMetadata.evidenceRef &&
       left.providerMetadata.evidenceSource === right.providerMetadata.evidenceSource;
   }
+}
+
+/**
+ * Creates the adapter from an explicitly enrolled canonical registry/fleet and a real verifier.
+ * No defaults are supplied because they could imply capacity or trust that was never configured.
+ */
+export function createSharedInfrastructureAdapter(
+  config: SharedInfrastructureConfig,
+): SharedInfrastructureAdapter {
+  return new SharedInfrastructureAdapter(config);
 }
