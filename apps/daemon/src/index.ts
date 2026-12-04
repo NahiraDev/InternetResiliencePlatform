@@ -948,6 +948,8 @@ export class RuntimeDaemonHost {
           tunnels: this.tunnelPlane?.configured ? [{ id: this.tunnelPlane.activeTunnel ?? 'none', state: this.tunnelPlane.activeTunnel ? 'connected' : 'disconnected', type: 'tunnel' }] : [],
           providers: providers.map((p) => ({ id: p.id, type: 'provider', state: 'available' })),
           gateway: active ? { id: active.sourceId, gateway: active.gateway, interface: active.interfaceName } : null,
+          // Read-only MPTCP evidence is surfaced through the existing topology endpoint.
+          mptcp: this.linuxPlane ? await this.linuxPlane.mptcp.status() : null,
         };
       },
       connectDevice: async (deviceId) => this.connectDeviceSource(deviceId),

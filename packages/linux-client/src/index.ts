@@ -1,5 +1,6 @@
 export { LinuxObservationProvider } from './linux-observation-provider.js';
 export { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
+export { LinuxMptcpObservationProvider } from './linux-mptcp.js';
 
 import { execFile } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';

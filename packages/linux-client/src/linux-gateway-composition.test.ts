@@ -63,7 +63,11 @@ describe('Linux gateway composition', () => {
     const composed = compose();
     expect(composed.controlPlane.gatewaySelection).toBe(composed.gatewayPlane);
     expect(composed.controlPlane.tunnel?.configured).toBe(true);
-    expect(composed.observationProviders.map((p) => p.id)).toEqual(['linux-gateway-egress']);
+    expect(composed.observationProviders.map((p) => p.id)).toEqual([
+      'linux-mptcp',
+      'linux-gateway-egress',
+    ]);
+    expect(composed.mptcp.id).toBe('linux-mptcp');
   });
 
   it('gives no second path to connect the tunnel gateway selection owns', async () => {
