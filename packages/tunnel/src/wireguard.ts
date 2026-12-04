@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type {
   Endpoint,
@@ -505,60 +504,46 @@ function assertKey(value: string, label: string): void {
     throw new TunnelError(
       `invalid WireGuard ${label}`,
       'WireGuardInvalidKey',
-      'configurationFailure',
+      'configuration',
+      false,
     );
+}
+function assertInterfaceName(value: string): void {
+  if (!/^[A-Za-z0-9_-]{1,15}$/.test(value))
+    throw new Error('WireGuard interfaceName must be a short alphanumeric interface name');
 }
 function assertPeer(peer: WireGuardPeerConfig): void {
   assertKey(peer.publicKey, 'peer public key');
-  if (peer.allowedIPs.length === 0 || peer.allowedIPs.some((cidr) => !cidr.trim()))
+  if (peer.allowedIPs.length === 0)
     throw new Error('WireGuard peer must declare at least one allowed IP');
+  for (const cidr of peer.allowedIPs) {
+    if (!/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}\/(?:[0-9]|[1-2][0-9]|3[0-2])$|^[0-9a-fA-F:]+\/(?:[0-9]|[1-9][0-9]|1[0-2][0-8])$/.test(cidr))
+      throw new Error(`invalid WireGuard allowed IP: ${cidr}`);
+  }
+  if (peer.endpoint !== undefined && !/^[^\s:]+:\d+$/.test(peer.endpoint))
+    throw new Error('WireGuard peer endpoint must be host:port');
   if (
     peer.persistentKeepalive !== undefined &&
     (!Number.isInteger(peer.persistentKeepalive) ||
       peer.persistentKeepalive < 0 ||
       peer.persistentKeepalive > 65535)
   )
-    throw new Error('WireGuard persistentKeepalive must be an integer between 0 and 65535');
-  if (peer.endpoint !== undefined && (!peer.endpoint.trim() || peer.endpoint.length > 253))
-    throw new Error('WireGuard peer endpoint is invalid');
-}
-function assertInterfaceName(name: string): void {
-  if (!/^[A-Za-z0-9_.-]{1,15}$/.test(name)) throw new Error('WireGuard interface name is invalid');
+    throw new Error('WireGuard persistentKeepalive must be an integer 0-65535');
 }
 function formatEndpoint(endpoint: Endpoint): string {
-  const host =
-    endpoint.addressFamily === 'ipv6' && !endpoint.host.startsWith('[')
-      ? `[${endpoint.host}]`
-      : endpoint.host;
-  return `${host}:${endpoint.port}`;
-}
-function parseLatestHandshake(output: string): number | undefined {
-  const values = output
-    .split(/\s+/)
-    .map(Number)
-    .filter((value) => Number.isSafeInteger(value) && value > 0);
-  return values.length ? Math.max(...values) : undefined;
+  const port = endpoint.port ?? 51820;
+  return `${endpoint.host}:${port}`;
 }
 function cloneEndpoint(endpoint: Endpoint): Endpoint {
-  return { ...endpoint, metadata: { ...endpoint.metadata } };
+  return { ...endpoint };
 }
 function cloneConfig(config: TunnelConfiguration): TunnelConfiguration {
   return {
     ...config,
     endpoint: cloneEndpoint(config.endpoint),
     authentication: { ...config.authentication },
-    capabilities: [...config.capabilities],
     keepalive: { ...config.keepalive },
-    mtu: { ...config.mtu },
-    ...(config.splitTunnel
-      ? {
-          splitTunnel: {
-            ...config.splitTunnel,
-            includedDestinations: [...config.splitTunnel.includedDestinations],
-            excludedDestinations: [...config.splitTunnel.excludedDestinations],
-          },
-        }
-      : {}),
+    securityProfile: { ...config.securityProfile },
   };
 }
 function unknownHealth(checkedAt: string): TunnelHealth {
@@ -574,13 +559,19 @@ function unknownHealth(checkedAt: string): TunnelHealth {
     leakProtection: 'unknown',
   };
 }
+function parseLatestHandshake(stdout: string): number | undefined {
+  const lines = stdout.trim().split('\n').filter(Boolean);
+  let latest: number | undefined;
+  for (const line of lines) {
+    const parts = line.trim().split(/\s+/);
+    const timestamp = Number(parts[parts.length - 1]);
+    if (Number.isFinite(timestamp) && timestamp > 0 && (latest === undefined || timestamp > latest))
+      latest = timestamp;
+  }
+  return latest;
+}
 function sanitizeWireGuardError(error: unknown): Error {
   if (error instanceof TunnelError) return error;
-  const message = error instanceof Error ? error.message : 'WireGuard operation failed';
-  return new TunnelError(
-    message.replace(KEY_PATTERN, '[REDACTED_KEY]'),
-    'WireGuardOperationFailed',
-    'dependencyFailure',
-    true,
-  );
+  const message = error instanceof Error ? error.message : String(error);
+  return new TunnelError(message, 'WireGuardFailure', 'dependencyFailure', true);
 }
