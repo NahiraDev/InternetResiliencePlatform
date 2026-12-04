@@ -1,9 +1,9 @@
 # PROJECT_STATE — Internet Resilience Platform
 
 **Status:** prerelease / developer-preview (not production-certified)  
-**Last verification:** 2026-12-03 03:42 UTC  
-**Current main SHA:** `d90834fa5b88cacd570773d7b7971655a0a10a55` (includes merged PR #570 Linux end-user ready prerelease)  
-**Open PRs:** #572 (docs: gateway operations architecture, revert design and remaining blockers; Vercel authorization required noted), #573 (this reconciliation)
+**Last verification:** 2026-12-04  
+**Current main SHA:** `e6bc7e173dae8ab48db3bc3b1379a8bb7c65be77` (merge of PR #573 post-#570 Linux end-user ready prerelease)  
+**Open PRs:** #572 (docs: gateway operations architecture, revert design and remaining blockers; Vercel rate-limit + Validate repository failure on head)
 
 ## What works correctly today on Linux
 
@@ -22,9 +22,10 @@
 
 - Linux runtime soak / external validation evidence (#323)
 - PostgreSQL production deployment evidence (#410 / #411)
-- exact-SHA CI cleanliness for the full release gate
+- exact-SHA CI cleanliness for the full release gate (Phases 94–150 remain PARTIAL pending this)
 - DNS write under non-root `User=irp` (intentionally disabled; requires root or explicit polkit, not shipped)
 - Full production certification / Phase 150 evidence
+- Vercel deployment rate limit on open PRs (external)
 
 ## Hard constraints observed
 
@@ -35,22 +36,13 @@
 
 ## Verification evidence (this run)
 
-```
-$ bash scripts/verify-linux-prerelease.sh
-... all expected Linux prerelease contracts are present in the tree.
-This does NOT certify production readiness.
-EXIT 0
-```
+Independent source inspection (2026-12-04) confirmed current main at e6bc7e173dae8ab48db3bc3b1379a8bb7c65be77 after #573 merge. Phase documents 94–150 exist on main with PARTIAL status pending exact-SHA CI. ResilienceRuntime remains sole mutation authority.
 
-Independent source inspection (2026-12-03) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact.
+## Autonomous engineer checkpoint (2026-12-04)
 
-## Autonomous engineer checkpoint (2026-12-03 03:42 UTC)
-
-- Starting base SHA: d90834fa5b88cacd570773d7b7971655a0a10a55 (upstream/main post #570 merge)
-- Ending base SHA: (pending this PR merge)
-- Completed this run: reconciled PROJECT_STATE.md with live main SHA, closed #570, open #572/#573, and explicit remaining blockers. No runtime or contract changes. Confirmed Phase 94+ source presence is PARTIAL pending exact-SHA CI and external evidence.
-- Branches/PRs: chore/reconcile-project-state-post-570 (PR #573)
-- Actual CI: most checks success on head; overall status failure due to Vercel authorization required (external blocker, not code-related).
-- Verified merges: #570 merged by nimarahimloo.
-- Blockers: Vercel deploy authorization for CI status; Linux runtime soak (#323); production PostgreSQL (#410/#411); Phase 150 evidence.
-- Next prioritized tasks: address Vercel auth or mark deploy checks optional if appropriate; continue Phase 94-150 evidence with exact-SHA CI; durable stores.
+- Starting base SHA: e6bc7e173dae8ab48db3bc3b1379a8bb7c65be77
+- Completed this run: updated PROJECT_STATE with live main SHA, open PR #572 status (Vercel rate-limit + Validate repository failure), and explicit remaining external blockers. No runtime or contract changes.
+- Branches/PRs: chore/reconcile-project-state-2026-12-04
+- Actual CI: not yet run on this head.
+- Blockers: Vercel rate limit; Validate repository on #572; Linux runtime soak (#323); production PostgreSQL (#410/#411); Phase 150 exact-SHA evidence.
+- Next prioritized tasks: diagnose and fix Validate repository failure on #572 if root cause is in the branch; continue gathering exact-SHA CI evidence; durable stores.
