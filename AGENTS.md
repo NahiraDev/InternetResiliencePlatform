@@ -7,17 +7,18 @@
 
 It is the canonical contract for product identity, planes, runtime authority, control loop, security, ownership, prohibited drift, and done criteria. Extend it; never invent a competing control plane, decision engine, state model, roadmap, or product identity.
 
-1. Read `PROJECT_STATE.md`.
-2. Read `.github/ACTIVE_WORK.md` for the current implementation gate and coordination state.
-3. Read the **Superplatform Reference Architecture** above before making architectural decisions.
-4. Identify the active phase and its verification status.
-5. Read the phase document and relevant architecture contracts.
-6. Read `docs/roadmap/MASTER_ROADMAP_V2.md` for current post-70 planning; `ROADMAP.md` and `docs/architecture/product-roadmap-70-phases.md` are historical/v1 planning references.
-7. Read `.github/AGENT_PROTOCOL.md`.
-8. If touching CI/runtime, read `.github/CI_CONTRACT.md`.
-9. Declare a bounded scope before editing.
-10. Implement, test, typecheck, lint and build as applicable.
-11. Record evidence and hand off; never infer completion from source presence alone.
+1. Read `PROJECT_STATE.md` for verified implementation truth and blockers.
+2. Read `.github/ACTIVE_WORK.md` for active ownership, priorities, branches and PRs.
+3. Read `docs/PRODUCT_GOALS.md` for the canonical product mission, intended outcomes, non-goals and delivery order.
+4. Read the **Superplatform Reference Architecture** above before making architectural decisions.
+5. Read `.github/AGENT_PROTOCOL.md` and follow its source-of-truth hierarchy and task declaration.
+6. Inspect live `main`, open PRs/issues and exact-SHA CI; do not rely on stale handoffs.
+7. Identify the canonical package/domain owner and current production consumer before editing.
+8. Read the relevant subsystem/phase contract; read `docs/roadmap/MASTER_ROADMAP_V2.md` for planning only. `ROADMAP.md` and `docs/architecture/product-roadmap-70-phases.md` are historical/v1 references.
+9. If touching CI/runtime, read `.github/CI_CONTRACT.md`.
+10. Declare a bounded scope, explicit non-goals and evidence-based acceptance criteria.
+11. Implement, test, typecheck, lint and build as applicable; update canonical docs and handoff records.
+12. Record exact base/head SHAs, tests, CI and runtime evidence; never infer completion from source presence alone.
 
 ## Architectural invariants
 
