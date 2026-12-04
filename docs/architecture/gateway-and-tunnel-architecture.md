@@ -139,6 +139,17 @@ Each trusted source reaches the same WireGuard endpoint over its own route.
 - **No automatic failback.** A recovered preferred uplink is used again only when the current one fails.
 - The failure history is kept in memory and starts empty after a restart. A host-name endpoint is not pinned, so only the uplink the kernel already prefers can be used.
 
+### Reuse existing transport primitives
+
+IRP should compose proven protocols and open implementations instead of inventing a replacement VPN or multipath transport.
+
+- **Secure IP overlay — WireGuard.** Keep WireGuard as the current encrypted Layer-3 tunnel provider. WireGuard encapsulates IP packets over UDP and deliberately leaves peer discovery, key distribution and configuration to higher layers. IRP owns those higher layers: gateway trust, credential lifecycle, route policy, end-to-end destination verification and recovery. A WireGuard handshake alone is not proof that the destination has working Internet egress. References: [WireGuard protocol](https://www.wireguard.com/protocol/) and [known limitations](https://www.wireguard.com/known-limitations/).
+- **TCP multipath — Linux MPTCP.** Prefer the Linux kernel implementation, path manager and packet scheduler over a custom TCP bonding protocol. MPTCP can aggregate or fail over TCP subflows, but the remote peer must negotiate MPTCP support; unsupported paths can fall back to ordinary TCP. MPTCP is a TCP facility, not a way to carry the current WireGuard UDP packets. Any future MPTCP integration must be a separately capability-gated transport for compatible TCP sessions or a purpose-built relay, with ordinary TCP fallback. Reference: [Linux kernel MPTCP documentation](https://www.kernel.org/doc/html/latest/networking/mptcp.html).
+- **Packet-level bonding — Speedify as a design reference.** Packet distribution across independent uplinks and reassembly at a remote bonding server is a proven pattern. It requires a cooperating remote endpoint; a local-only scheduler cannot combine the capacity of unrelated paths for one arbitrary flow. IRP should reuse the pattern only with its own authenticated relay/gateway service and explicit capacity/cost policy, not reproduce a proprietary protocol. References: [Speedify channel bonding](https://speedify.com/features/channel-bonding/) and [how its client/server bonding works](https://support.speedify.com/article/273-how-speedify-works).
+- **Censorship-resistant relay discovery — Psiphon as an open reference.** Reuse the ideas of authenticated server entries, verified discovery updates, controlled enumeration, multiple transport options and racing candidate connections. Never treat arbitrary public proxy lists as trusted gateways. Discovery still requires at least one reachable bootstrap path; it cannot create international egress when every route to a relay is unavailable. References: [Psiphon system overview](https://github.com/Psiphon-Inc/psiphon) and [Psiphon tunnel-core server discovery and transport design](https://github.com/Psiphon-Labs/psiphon-tunnel-core).
+
+These are integration directions, not capabilities delivered by this PR. This PR implements the Linux WireGuard gateway lifecycle and operator recovery; it does not implement MPTCP, packet bonding, dynamic relay discovery, traffic obfuscation, full-tunnel routing, or active Starlink failover.
+
 ### Restart
 
 | Left behind | Live start | Safe start | Simulation start |
@@ -150,7 +161,7 @@ Each trusted source reaches the same WireGuard endpoint over its own route.
 
 A `failed` or `pending` record is never written over: nothing new is established, health reports it as `unreconciled`, and recovery is retried on later cycles. If gateway selection is no longer configured, the record, route and interface are left unchanged and reported. A Linux client that cannot recover a record refuses to start.
 
-Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client** reverts a gateway that this client process established, not one it adopted. There is no operator command to revert a committed daemon gateway yet; stopping the daemon and deleting the interface (`ip link del <name>`) removes its routes, and the next live start discards the record.
+Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client** reverts a gateway that this client process established, not one it adopted. A committed daemon gateway is reverted through `irp gateway revert <id> [--revision <r>]`; do not manually delete its interface or routes. The operator-revert flow uses the canonical runtime and is described below.
 
 ### Status
 
