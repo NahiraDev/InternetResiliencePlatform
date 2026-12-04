@@ -504,7 +504,7 @@ function assertKey(value: string, label: string): void {
     throw new TunnelError(
       `invalid WireGuard ${label}`,
       'WireGuardInvalidKey',
-      'configuration',
+      'configurationFailure',
       false,
     );
 }
@@ -531,19 +531,35 @@ function assertPeer(peer: WireGuardPeerConfig): void {
     throw new Error('WireGuard persistentKeepalive must be an integer 0-65535');
 }
 function formatEndpoint(endpoint: Endpoint): string {
+  const host =
+    endpoint.addressFamily === 'ipv6' && !endpoint.host.startsWith('[')
+      ? `[${endpoint.host}]`
+      : endpoint.host;
   const port = endpoint.port ?? 51820;
-  return `${endpoint.host}:${port}`;
+  return `${host}:${port}`;
 }
 function cloneEndpoint(endpoint: Endpoint): Endpoint {
-  return { ...endpoint };
+  return { ...endpoint, metadata: { ...endpoint.metadata } };
 }
 function cloneConfig(config: TunnelConfiguration): TunnelConfiguration {
   return {
     ...config,
     endpoint: cloneEndpoint(config.endpoint),
     authentication: { ...config.authentication },
+    capabilities: [...config.capabilities],
     keepalive: { ...config.keepalive },
-    securityProfile: { ...config.securityProfile },
+    mtu: { ...config.mtu },
+    securityProfile: config.securityProfile,
+    ...(config.splitTunnel
+      ? {
+          splitTunnel: {
+            ...config.splitTunnel,
+            includedDestinations: [...config.splitTunnel.includedDestinations],
+            excludedDestinations: [...config.splitTunnel.excludedDestinations],
+          },
+        }
+      : {}),
+    ...(config.metadata ? { metadata: { ...config.metadata } } : {}),
   };
 }
 function unknownHealth(checkedAt: string): TunnelHealth {
