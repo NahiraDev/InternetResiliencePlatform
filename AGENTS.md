@@ -35,10 +35,6 @@ It is the canonical contract for product identity, planes, runtime authority, co
 - Do not create artificial future phases as a substitute for fixing current integration gaps.
 - Never weaken tests, hide failures, skip gates, or manufacture green CI.
 
-## Preferred agent routing
-
-Use `irp-phase-implementer` for phase work, `irp-ci-runtime-engineer` for CI/runtime labs, `irp-architecture-reviewer` for architecture, `irp-test-verification-engineer` for verification, and `irp-integration-release-engineer` for release gates. For Phases 72–150, extend the canonical owner; never make a second architecture to cover an incomplete integration.
-
 ## Architecture enforcement gate
 
 The reference architecture is a repository contract enforced by the architecture check and repository validation.
