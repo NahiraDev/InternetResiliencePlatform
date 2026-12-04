@@ -186,8 +186,24 @@ describe('SharedInfrastructureAdapter', () => {
   });
 
   it('does not invent a provider identity when a gateway has no provider ID', async () => {
-    const { adapter, registry } = createHarness({ ids: ['gw-no-provider'] });
-    registry.update('gw-no-provider', { providerId: undefined });
+    const registry = new InMemoryGatewayRegistry();
+    const fleetManager = new InMemoryGatewayFleetManager(registry);
+    const gatewayWithoutProvider = gateway('gw-no-provider');
+    delete gatewayWithoutProvider.providerId;
+    fleetManager.register(gatewayWithoutProvider, provisioning);
+    fleetManager.setCapacityLimit('gw-no-provider', 2);
+    const adapter = new SharedInfrastructureAdapter({
+      adapterId: 'test-shared-infrastructure',
+      authorizedGatewayIds: ['gw-no-provider'],
+      registry,
+      fleetManager,
+      verifyEgress: async () => ({
+        verified: false,
+        egressVerified: false,
+        verifiedAt: now().toISOString(),
+      }),
+    });
+
     expect(await adapter.discoverOffers()).toEqual([]);
   });
 

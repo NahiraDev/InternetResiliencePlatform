@@ -108,9 +108,10 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
 
   /** Build a fresh offer from registry evidence without asserting spare capacity. */
   private offerFromGateway(gateway: GatewayMetadata, now: Date): CapacityOffer | undefined {
+    const providerId = gateway.providerId?.trim();
     const profile = gateway.serviceCapacity;
     const tunnel = gateway.tunnel;
-    if (!gateway.providerId?.trim() || !profile || !tunnel?.credentialRef?.trim())
+    if (!providerId || !profile || !tunnel?.credentialRef?.trim())
       return undefined;
     if (!SUPPORTED_TUNNEL_PROTOCOLS.has(tunnel.protocol as TunnelConfig['protocol']))
       return undefined;
