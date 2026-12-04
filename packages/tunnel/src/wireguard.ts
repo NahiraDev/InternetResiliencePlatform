@@ -1,8 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type {
   Endpoint,
@@ -25,6 +22,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_HANDSHAKE_MAX_AGE_MS = 180_000;
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
+const WG_SET_FROM_STDIN = 'IFS= read -r key; printf "%s\\n" "$key" | exec wg "$@"';
 
 export interface CommandResult {
   stdout: string;
@@ -200,16 +198,7 @@ export class WireGuardProvider implements TunnelProvider {
     let createdInterface = false;
     try {
       createdInterface = await this.ensureInterface();
-      const keyFile = await this.createPrivateKeyFile(privateKey);
-      try {
-        await this.runWgSet(
-          keyFile.path,
-          tunnel.configuration.keepalive.intervalMs,
-          tunnel.endpoint,
-        );
-      } finally {
-        await keyFile.cleanup();
-      }
+      await this.runWgSet(privateKey, tunnel.configuration.keepalive.intervalMs, tunnel.endpoint);
       if (this.addressCidr)
         await this.runIp(['address', 'replace', this.addressCidr, 'dev', this.interfaceName]);
       await this.runIp(['link', 'set', 'up', 'dev', this.interfaceName]);
@@ -298,6 +287,19 @@ export class WireGuardProvider implements TunnelProvider {
         uptimeMs: 0,
       },
     };
+  }
+  async inspectInterface(): Promise<'absent' | 'owned' | 'foreign'> {
+    let peers: string[] | undefined;
+    try {
+      peers = await this.existingPeers();
+    } catch (error) {
+      // A link with this name that is not WireGuard belongs to somebody else.
+      if (error instanceof TunnelError) return 'foreign';
+      throw error;
+    }
+    if (peers === undefined) return 'absent';
+    // The same ownership rule discardOrphan removes by.
+    return peers.every((key) => key === this.peer.publicKey) ? 'owned' : 'foreign';
   }
   async discardOrphan(): Promise<boolean> {
     const peers = await this.existingPeers();
@@ -438,7 +440,7 @@ export class WireGuardProvider implements TunnelProvider {
     return true;
   }
   private async runWgSet(
-    privateKeyFile: string,
+    privateKey: string,
     keepaliveMs: number,
     endpoint: Endpoint,
   ): Promise<void> {
@@ -450,7 +452,9 @@ export class WireGuardProvider implements TunnelProvider {
       'set',
       this.interfaceName,
       'private-key',
-      privateKeyFile,
+      // The key is never written to disk or put in argv: it reaches `wg` on a pipe. A key file in
+      // a temporary directory is refused by confined `wg` builds (Ubuntu's AppArmor profile).
+      '/dev/stdin',
       'peer',
       this.peer.publicKey,
       'allowed-ips',
@@ -459,7 +463,10 @@ export class WireGuardProvider implements TunnelProvider {
       peerEndpoint,
     ];
     if (keepaliveSeconds > 0) args.push('persistent-keepalive', String(keepaliveSeconds));
-    const result = await this.commandRunner.run(WG_COMMAND, args, {
+    // Node hands a child a socket as stdin, and `wg` cannot open a socket as a key file (ENXIO),
+    // so a real pipe is made by the shell: `read` and the `printf` builtin keep the key out of argv.
+    const result = await this.commandRunner.run('sh', ['-c', WG_SET_FROM_STDIN, 'sh', ...args], {
+      stdin: `${privateKey}\n`,
       timeoutMs: this.commandTimeoutMs,
     });
     if (result.exitCode !== 0) throw new Error(result.stderr || 'WireGuard configuration failed');
@@ -469,19 +476,6 @@ export class WireGuardProvider implements TunnelProvider {
       timeoutMs: this.commandTimeoutMs,
     });
     if (result.exitCode !== 0) throw new Error(result.stderr || `ip ${args.join(' ')} failed`);
-  }
-  private async createPrivateKeyFile(
-    privateKey: string,
-  ): Promise<{ path: string; cleanup: () => Promise<void> }> {
-    const dir = await mkdtemp(join(tmpdir(), 'irp-wg-'));
-    const path = join(dir, 'privatekey');
-    try {
-      await writeFile(path, `${privateKey}\n`, { mode: 0o600 });
-    } catch (error) {
-      await rm(dir, { recursive: true, force: true });
-      throw error;
-    }
-    return { path, cleanup: () => rm(dir, { recursive: true, force: true }) };
   }
   private async waitForHealthy(tunnel: Tunnel): Promise<TunnelHealth> {
     const deadline = Date.now() + this.startupTimeoutMs;
@@ -511,38 +505,38 @@ function assertKey(value: string, label: string): void {
       `invalid WireGuard ${label}`,
       'WireGuardInvalidKey',
       'configurationFailure',
+      false,
     );
+}
+function assertInterfaceName(value: string): void {
+  if (!/^[A-Za-z0-9_-]{1,15}$/.test(value))
+    throw new Error('WireGuard interfaceName must be a short alphanumeric interface name');
 }
 function assertPeer(peer: WireGuardPeerConfig): void {
   assertKey(peer.publicKey, 'peer public key');
-  if (peer.allowedIPs.length === 0 || peer.allowedIPs.some((cidr) => !cidr.trim()))
+  if (peer.allowedIPs.length === 0)
     throw new Error('WireGuard peer must declare at least one allowed IP');
+  for (const cidr of peer.allowedIPs) {
+    if (!/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}\/(?:[0-9]|[1-2][0-9]|3[0-2])$|^[0-9a-fA-F:]+\/(?:[0-9]|[1-9][0-9]|1[0-2][0-8])$/.test(cidr))
+      throw new Error(`invalid WireGuard allowed IP: ${cidr}`);
+  }
+  if (peer.endpoint !== undefined && !/^[^\s:]+:\d+$/.test(peer.endpoint))
+    throw new Error('WireGuard peer endpoint must be host:port');
   if (
     peer.persistentKeepalive !== undefined &&
     (!Number.isInteger(peer.persistentKeepalive) ||
       peer.persistentKeepalive < 0 ||
       peer.persistentKeepalive > 65535)
   )
-    throw new Error('WireGuard persistentKeepalive must be an integer between 0 and 65535');
-  if (peer.endpoint !== undefined && (!peer.endpoint.trim() || peer.endpoint.length > 253))
-    throw new Error('WireGuard peer endpoint is invalid');
-}
-function assertInterfaceName(name: string): void {
-  if (!/^[A-Za-z0-9_.-]{1,15}$/.test(name)) throw new Error('WireGuard interface name is invalid');
+    throw new Error('WireGuard persistentKeepalive must be an integer 0-65535');
 }
 function formatEndpoint(endpoint: Endpoint): string {
   const host =
     endpoint.addressFamily === 'ipv6' && !endpoint.host.startsWith('[')
       ? `[${endpoint.host}]`
       : endpoint.host;
-  return `${host}:${endpoint.port}`;
-}
-function parseLatestHandshake(output: string): number | undefined {
-  const values = output
-    .split(/\s+/)
-    .map(Number)
-    .filter((value) => Number.isSafeInteger(value) && value > 0);
-  return values.length ? Math.max(...values) : undefined;
+  const port = endpoint.port ?? 51820;
+  return `${host}:${port}`;
 }
 function cloneEndpoint(endpoint: Endpoint): Endpoint {
   return { ...endpoint, metadata: { ...endpoint.metadata } };
@@ -555,6 +549,7 @@ function cloneConfig(config: TunnelConfiguration): TunnelConfiguration {
     capabilities: [...config.capabilities],
     keepalive: { ...config.keepalive },
     mtu: { ...config.mtu },
+    securityProfile: config.securityProfile,
     ...(config.splitTunnel
       ? {
           splitTunnel: {
@@ -564,6 +559,7 @@ function cloneConfig(config: TunnelConfiguration): TunnelConfiguration {
           },
         }
       : {}),
+    ...(config.metadata ? { metadata: { ...config.metadata } } : {}),
   };
 }
 function unknownHealth(checkedAt: string): TunnelHealth {
@@ -579,13 +575,19 @@ function unknownHealth(checkedAt: string): TunnelHealth {
     leakProtection: 'unknown',
   };
 }
+function parseLatestHandshake(stdout: string): number | undefined {
+  const lines = stdout.trim().split('\n').filter(Boolean);
+  let latest: number | undefined;
+  for (const line of lines) {
+    const parts = line.trim().split(/\s+/);
+    const timestamp = Number(parts[parts.length - 1]);
+    if (Number.isFinite(timestamp) && timestamp > 0 && (latest === undefined || timestamp > latest))
+      latest = timestamp;
+  }
+  return latest;
+}
 function sanitizeWireGuardError(error: unknown): Error {
   if (error instanceof TunnelError) return error;
-  const message = error instanceof Error ? error.message : 'WireGuard operation failed';
-  return new TunnelError(
-    message.replace(KEY_PATTERN, '[REDACTED_KEY]'),
-    'WireGuardOperationFailed',
-    'dependencyFailure',
-    true,
-  );
+  const message = error instanceof Error ? error.message : String(error);
+  return new TunnelError(message, 'WireGuardFailure', 'dependencyFailure', true);
 }

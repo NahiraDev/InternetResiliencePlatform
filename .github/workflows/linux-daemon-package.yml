@@ -90,7 +90,7 @@ jobs:
           dpkg-deb --contents "$deb" > contents.txt
           echo "entries: $(wc -l < contents.txt)"
           echo "symlinks: $(awk '$1 ~ /^l/' contents.txt | wc -l)"
-          cp ../../scripts/accept-linux-daemon-deb.sh .
+          cp ../../scripts/accept-linux-daemon-deb.sh ../../scripts/accept-gateway-lab.mjs .
 
       - name: Upload the package
         uses: actions/upload-artifact@v7.0.1
@@ -100,6 +100,7 @@ jobs:
             dist/linux/irp-daemon_*.deb
             dist/linux/irp-daemon_*.deb.sha256
             dist/linux/accept-linux-daemon-deb.sh
+            dist/linux/accept-gateway-lab.mjs
           if-no-files-found: error
           retention-days: 14
 
@@ -107,7 +108,7 @@ jobs:
     name: Clean Debian 13 install under systemd
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     # Deliberately no checkout step.
     steps:
       - name: Download the package
@@ -123,7 +124,7 @@ jobs:
           FROM debian:13
           ENV DEBIAN_FRONTEND=noninteractive
           RUN apt-get update \
-           && apt-get install -y --no-install-recommends systemd systemd-sysv iproute2 ca-certificates curl gnupg \
+           && apt-get install -y --no-install-recommends systemd systemd-sysv iproute2 nftables ca-certificates curl gnupg \
            && curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource.sh \
            && bash /tmp/nodesource.sh \
            && apt-get install -y --no-install-recommends nodejs \
@@ -149,7 +150,7 @@ jobs:
           set -euo pipefail
           (cd artifact && sha256sum -c irp-daemon_*.deb.sha256)
           docker cp artifact irp:/root/artifact
-          docker exec -e IRP_ACCEPT_REQUIRE_SYSTEMD=1 -e IRP_ACCEPT_ABSENT="$BUILD_CHECKOUT" irp \
+          docker exec -e IRP_ACCEPT_REQUIRE_SYSTEMD=1 -e IRP_ACCEPT_REQUIRE_GATEWAY=1 -e IRP_ACCEPT_CREDENTIAL_WORKAROUND=1 -e IRP_ACCEPT_ABSENT="$BUILD_CHECKOUT" irp \
             bash -c 'bash /root/artifact/accept-linux-daemon-deb.sh /root/artifact/irp-daemon_*.deb'
 
       - name: Diagnostics

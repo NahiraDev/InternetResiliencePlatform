@@ -244,6 +244,8 @@ export interface TunnelProvider {
    * nothing to remove and throws when the leftover cannot be proven to belong to this provider.
    */
   discardOrphan?(): Promise<boolean>;
+  /** Whether the managed interface name is free, carries this configuration, or something else. */
+  inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
 }
 export interface PlatformTunnelAdapter {
   readonly platform: 'linux' | 'windows' | 'macos' | 'unknown';

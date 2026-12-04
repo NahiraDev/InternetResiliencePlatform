@@ -12,6 +12,9 @@
  * - Requests cannot request live mutation. `cycle` accepts only `simulation` or `safe`; the mode
  *   the daemon mutates in is fixed by its own configuration. Every cycle still runs through
  *   `ResilienceRuntime`, which stays the sole mutation authority.
+ * - Gateway revert is the one request that changes the host. It grants no authority: it runs only
+ *   when the daemon is already live-authorized, through the same privileged boundary as a cycle,
+ *   and names the exact gateway to remove.
  * - Bodies are size-limited and JSON-only.
  */
 
@@ -34,7 +37,49 @@ export interface ControlPort {
   topology(): Promise<unknown>;
   connectDevice(deviceId: string): Promise<unknown>;
   disconnectDevice(deviceId: string): Promise<unknown>;
+  gatewayStatus(): Promise<unknown>;
+  gatewayRevert(request: { gatewayId: string; revision?: string }): Promise<GatewayOperationResult>;
+  gatewayResume(gatewayId: string): Promise<GatewayOperationResult>;
 }
+
+export interface GatewayOperationResult {
+  readonly code?: string;
+  readonly reason?: string;
+  readonly [key: string]: unknown;
+}
+
+const GATEWAY_REFUSAL_STATUS: Readonly<Record<string, number>> = {
+  'not-authorized': 403,
+  'unknown-gateway': 404,
+};
+
+/** Only the named fields, all non-empty strings: anything else is ambiguous and refused. */
+const gatewayRequest = (body: unknown, optional: readonly string[] = []) => {
+  const fields = typeof body === 'object' && body !== null ? Object.entries(body) : [];
+  const valid =
+    fields.every(
+      ([key, value]) =>
+        (key === 'gatewayId' || optional.includes(key)) &&
+        typeof value === 'string' &&
+        value.length > 0 &&
+        value.length <= 128,
+    ) && fields.some(([key]) => key === 'gatewayId');
+  if (!valid)
+    throw Object.assign(
+      new Error(`expected only ${['gatewayId', ...optional].join(', ')} as non-empty strings`),
+      { status: 400 },
+    );
+  return Object.fromEntries(fields) as { gatewayId: string; revision?: string };
+};
+
+/** A refusal is an error status that still carries the whole result. */
+const sendGatewayResult = (res: ServerResponse, result: GatewayOperationResult): void => {
+  if (result.code === undefined || result.outcome === 'incomplete') return send(res, 200, result);
+  send(res, GATEWAY_REFUSAL_STATUS[result.code] ?? 409, {
+    ...result,
+    error: `${result.code}: ${result.reason ?? 'refused'}`,
+  });
+};
 
 /** Thrown by a ControlPort when the request is valid but conflicts with current runtime state. */
 export class ControlConflictError extends Error {
@@ -134,6 +179,11 @@ export class ControlServer {
             return send(res, 400, { error: 'mode must be simulation or safe; live execution is configured on the daemon, not requested over the socket' });
           return send(res, 200, await this.port.cycle(mode));
         }
+        case 'GET /v1/gateway': return send(res, 200, await this.port.gatewayStatus());
+        case 'POST /v1/gateway/revert':
+          return sendGatewayResult(res, await this.port.gatewayRevert(gatewayRequest(await readJson(req), ['revision'])));
+        case 'POST /v1/gateway/resume':
+          return sendGatewayResult(res, await this.port.gatewayResume(gatewayRequest(await readJson(req)).gatewayId));
         default: return send(res, 404, { error: 'not found' });
       }
     } catch (error) {

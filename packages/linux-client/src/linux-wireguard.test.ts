@@ -186,7 +186,10 @@ describe('Linux WireGuard canonical control-plane integration', () => {
 
     await expect(integration!.controlPlane.rollback()).resolves.toBe(true);
     expect(integration!.controlPlane.managedTunnel).toBeUndefined();
-    expect(commandRunner.calls.some((call) => call.command === 'wg' && call.args[0] === 'set')).toBe(true);
+    // `wg set` runs through a shell pipe that carries the key on stdin (never in argv).
+    const setCall = commandRunner.calls.find((call) => call.command === 'sh' && call.args[3] === 'set');
+    expect(setCall?.args).toContain('/dev/stdin');
+    expect(setCall?.args.join(' ')).not.toContain(PRIVATE_KEY);
     expect(commandRunner.calls.some((call) => call.command === 'ip' && call.args[0] === 'address')).toBe(true);
   });
 });

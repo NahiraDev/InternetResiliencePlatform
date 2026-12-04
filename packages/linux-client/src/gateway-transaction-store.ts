@@ -25,7 +25,7 @@ const isRecord = (value: unknown): value is GatewayTransactionRecord => {
   const r = value as Record<string, unknown>;
   return (
     r.schemaVersion === 1 &&
-    (r.state === 'establishing' || r.state === 'committed') &&
+    ['establishing', 'committed', 'reverting', 'held'].includes(r.state as string) &&
     typeof r.gatewayId === 'string' &&
     typeof r.interfaceName === 'string' &&
     INTERFACE_NAME_PATTERN.test(r.interfaceName)

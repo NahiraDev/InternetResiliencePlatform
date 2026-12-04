@@ -92,9 +92,10 @@ export const createProgram = (): Command => {
     method: 'GET' | 'POST',
     path: string,
     body?: unknown,
+    timeoutMs?: number,
   ): Promise<unknown> => {
     try {
-      return await controlRequest(socketFor(opts), method, path, body);
+      return await controlRequest(socketFor(opts), method, path, body, timeoutMs);
     } catch (error) {
       if (error instanceof ControlClientError && error.code === 'unreachable')
         throw new CliError(
@@ -124,6 +125,39 @@ export const createProgram = (): Command => {
   });
   remote(program.command('reload').description('Ask the running daemon to reload its configuration')).action(
     async (opts: { socket?: string }) => printJson(await ask(opts, 'POST', '/v1/reload')),
+  );
+
+  const gateway = program
+    .command('gateway')
+    .description('Inspect and revert the gateway the running daemon established');
+  remote(
+    gateway
+      .command('status')
+      .description('Show the recorded gateway and the interface and routes observed now'),
+  ).action(async (opts: { socket?: string }) => printJson(await ask(opts, 'GET', '/v1/gateway')));
+  remote(
+    gateway
+      .command('revert <gatewayId>')
+      .description('Remove the committed gateway, verify it is gone, and hold selection until resume')
+      .option('--revision <revision>', 'only revert this commit, as shown by gateway status'),
+  ).action(async (gatewayId: string, opts: { socket?: string; revision?: string }) => {
+    const result = (await ask(
+      opts,
+      'POST',
+      '/v1/gateway/revert',
+      { gatewayId, ...(opts.revision ? { revision: opts.revision } : {}) },
+      90_000,
+    )) as { outcome?: string };
+    printJson(result);
+    if (result.outcome !== 'reverted' && result.outcome !== 'already-reverted')
+      process.exitCode = EXIT.error;
+  });
+  remote(
+    gateway
+      .command('resume <gatewayId>')
+      .description('Release the hold left by a revert; the daemon may establish a gateway again'),
+  ).action(async (gatewayId: string, opts: { socket?: string }) =>
+    printJson(await ask(opts, 'POST', '/v1/gateway/resume', { gatewayId }, 60_000)),
   );
 
   const runtime = program

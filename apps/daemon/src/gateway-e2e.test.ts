@@ -12,7 +12,7 @@
  * and with IRP_REQUIRE_NETNS_E2E=1 an unmet requirement fails instead of skipping.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -125,10 +125,37 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
       if (value !== undefined) return value;
       await delay(500);
     }
-    throw new Error(`timed out waiting for ${what}\n${logs.slice(-6000)}`);
+    throw new Error(`timed out waiting for ${what}\n${logs.slice(-6000)}\n${await diagnostics()}`);
+  };
+  // What a failing run needs to be understood from its CI log alone: the daemon's own view (gateway
+  // status, latest decisions) and the kernel's (addresses, routes, WireGuard), with no key material.
+  const diagnostics = async (): Promise<string> => {
+    const parts: string[] = [];
+    const tryJson = async (label: string, path: string) => {
+      try {
+        const value = await get<unknown>(path);
+        const text = JSON.stringify(Array.isArray(value) ? value.slice(-3) : value);
+        parts.push(`--- ${label}: ${text.slice(0, 3000)}`);
+      } catch (error) {
+        parts.push(`--- ${label}: unavailable (${error instanceof Error ? error.message : String(error)})`);
+      }
+    };
+    await tryJson('GET /v1/gateway', '/v1/gateway');
+    await tryJson('GET /v1/decisions (last 3)', '/v1/decisions');
+    for (const [file, args] of [
+      ['ip', ['-br', 'addr']],
+      ['ip', ['route']],
+      ['wg', ['show', 'all']],
+    ] as const) {
+      const result = spawnSync(file, [...args], { encoding: 'utf8', timeout: 5000 });
+      const text = `${result.stdout ?? ''}${result.stderr ?? ''}`.replace(/^[A-Za-z0-9+/]{43}=\s/gm, '<key>');
+      parts.push(`--- ${file} ${args.join(' ')}: ${text.trim().slice(0, 1500)}`);
+    }
+    return parts.join('\n');
   };
   await until('the daemon to run', async () => ((await health()).lifecycle === 'running' ? true : undefined), 40_000);
-  return { stop, health, until, decisions: () => get<Decision[]>('/v1/decisions'), logs: () => logs };
+  const post = <T>(path: string, body: unknown) => controlRequest(socket, 'POST', path, body, 60_000) as Promise<T>;
+  return { stop, health, until, get, post, decisions: () => get<Decision[]>('/v1/decisions'), logs: () => logs };
 }
 
 describe('daemon gateway execution in a disposable network namespace', () => {
@@ -173,7 +200,12 @@ describe('daemon gateway execution in a disposable network namespace', () => {
       operationalGatewayId: gateway,
     });
     expect(after.tunnel.connected).toBe(true);
-    expect((await first.decisions()).map((d) => d.outcome)).toContain('success');
+    // The decision is recorded just after the commit becomes visible, so wait for it (bounded).
+    await first.until(
+      'a success decision',
+      async () => ((await first.decisions()).some((d) => d.outcome === 'success') ? true : undefined),
+      15_000,
+    );
     // Facts from outside the daemon: kernel route and the source address the destination saw.
     expect(await lab.routeGet(lab.destination)).toContain(`dev ${lab.tunnelInterface}`);
     expect(await lab.observedPeerAddresses()).toContain(lab.clientTunnelAddress);
@@ -264,8 +296,12 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     if (!(await guard(() => ctx.skip()))) return;
     const { lab, dir, env } = await setUp();
     await lab.startDestinationListener();
+    // `tentative` is the kernel's own IPv6 duplicate-address-detection flag on a fresh link-local
+    // address; it clears by itself and says nothing about what the daemon changed.
     const snapshot = () =>
-      ['link', 'addr', 'route'].map((object) => execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }));
+      ['link', 'addr', 'route'].map((object) =>
+        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(' tentative', ''),
+      );
     const before = snapshot();
     const daemon = await startDaemon({ ...env, IRP_RUNTIME_MODE: 'simulation' });
     await daemon.until(
@@ -296,8 +332,12 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     );
     await live.stop('SIGTERM');
 
+    // `tentative` is the kernel's own IPv6 duplicate-address-detection flag on a fresh link-local
+    // address; it clears by itself and says nothing about what the daemon changed.
     const snapshot = () =>
-      ['link', 'addr', 'route'].map((object) => execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }));
+      ['link', 'addr', 'route'].map((object) =>
+        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(' tentative', ''),
+      );
     const committed = snapshot();
     const written = readFileSync(record, 'utf8');
     const simulated = await startDaemon({ ...env, IRP_RUNTIME_MODE: 'simulation' });
@@ -320,6 +360,117 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     expect(await lab.clientWireguard(['dump']).catch(() => 'absent')).toBe('absent');
     expect(existsSync(record)).toBe(false);
     await revoked.stop('SIGTERM');
+  }, 300_000);
+
+  it('lets an operator inspect and revert a committed gateway, across restarts', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, dir, env } = await setUp();
+    await lab.startDestinationListener();
+    const gateway = `linux-host:${lab.underlayInterface}`;
+    const record = () => JSON.parse(readFileSync(join(dir, 'state', 'gateway-transaction.json'), 'utf8')) as { state: string };
+    const hostState = () =>
+      ['link', 'route'].map((object) => execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }));
+    const before = await lab.routeGet(lab.destination);
+    const clean = hostState();
+    const committed = (daemon: Awaited<ReturnType<typeof startDaemon>>) =>
+      daemon.until(
+        'a committed gateway',
+        async () => ((await daemon.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined),
+        CYCLE_WAIT_MS,
+      );
+    // A cycle may hold the runtime; the daemon says so and the operator retries.
+    const revert = (daemon: Awaited<ReturnType<typeof startDaemon>>, body: object = { gatewayId: gateway }) =>
+      daemon.until(
+        'the revert to run',
+        async () => {
+          try {
+            return await daemon.post<{ outcome: string; remaining: string[] }>('/v1/gateway/revert', body);
+          } catch (error) {
+            if (String(error).includes('busy:')) return undefined;
+            return { outcome: String(error), remaining: [] };
+          }
+        },
+        60_000,
+      );
+    const expectClean = async () => {
+      expect(await lab.routeGet(lab.destination)).toBe(before);
+      expect(await lab.clientWireguard(['dump']).catch(() => 'absent')).toBe('absent');
+      expect(hostState()).toEqual(clean);
+    };
+
+    const first = await startDaemon(env);
+    await committed(first);
+    const inspected = await first.get<{ record: { revision: string } }>('/v1/gateway');
+    expect(inspected).toMatchObject({
+      revertAuthorized: true,
+      record: { state: 'committed', gatewayId: gateway, interfaceName: lab.tunnelInterface },
+      interface: 'owned',
+      destinationUsesTunnel: true,
+      routes: expect.arrayContaining([expect.objectContaining({ role: 'tunnel', state: 'present-or-unproven' })]),
+    });
+    const live = hostState();
+    expect((await revert(first, { gatewayId: 'linux-host:nope' })).outcome).toContain('gateway-mismatch');
+    expect((await revert(first, { gatewayId: gateway, revision: 'stale' })).outcome).toContain('stale-revision');
+    expect(hostState()).toEqual(live);
+
+    expect(await revert(first, { gatewayId: gateway, revision: inspected.record.revision })).toMatchObject({
+      outcome: 'reverted',
+      remaining: [],
+    });
+    await expectClean();
+    expect(record().state).toBe('held');
+    expect((await revert(first)).outcome).toBe('already-reverted');
+    // Live cycles keep running and must not bring it back.
+    const runs = (await first.health()).scheduler.runsTotal;
+    await first.until(
+      'another scheduled cycle',
+      async () => ((await first.health()).scheduler.runsTotal >= runs + 1 ? true : undefined),
+      CYCLE_WAIT_MS,
+    );
+    await delay(5_000);
+    await expectClean();
+
+    await first.stop('SIGKILL');
+    const second = await startDaemon(env);
+    expect((await second.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'held' });
+    expect((await revert(second)).outcome).toBe('already-reverted');
+    await expectClean();
+    await second.post('/v1/gateway/resume', { gatewayId: gateway });
+    await committed(second);
+
+    // A gateway adopted by a new process can be reverted just the same.
+    await second.stop('SIGKILL');
+    const third = await startDaemon(env);
+    expect((await third.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'restored' });
+    expect((await revert(third)).outcome).toBe('reverted');
+    await expectClean();
+    await third.stop('SIGTERM');
+  }, 420_000);
+
+  it('refuses to remove an interface of the same name that it does not own', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env } = await setUp();
+    await lab.startDestinationListener();
+    const gateway = `linux-host:${lab.underlayInterface}`;
+    const first = await startDaemon(env);
+    await first.until(
+      'a committed gateway',
+      async () => ((await first.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined),
+      CYCLE_WAIT_MS,
+    );
+    await first.stop('SIGTERM');
+    // Someone else now uses the interface name.
+    execFileSync('ip', ['link', 'del', 'dev', lab.tunnelInterface]);
+    execFileSync('ip', ['link', 'add', lab.tunnelInterface, 'type', 'bridge']);
+    cleanup.push(() => execFileSync('ip', ['link', 'del', 'dev', lab.tunnelInterface]));
+    execFileSync('ip', ['link', 'set', lab.tunnelInterface, 'up']);
+    execFileSync('ip', ['route', 'add', `${lab.destination}/32`, 'dev', lab.tunnelInterface, 'metric', '10']);
+
+    const second = await startDaemon({ ...env, IRP_RUNTIME_ENABLED: '0' });
+    await expect(second.post('/v1/gateway/revert', { gatewayId: gateway })).rejects.toThrow(/foreign-interface/);
+    expect(execFileSync('ip', ['-o', 'link', 'show', lab.tunnelInterface], { encoding: 'utf8' })).toContain(lab.tunnelInterface);
+    expect(execFileSync('ip', ['route', 'show', lab.destination], { encoding: 'utf8' })).toContain(lab.tunnelInterface);
+    await second.stop('SIGTERM');
   }, 300_000);
 
   it('moves to the other uplink when the preferred one fails upstream with its link still up', async (ctx) => {

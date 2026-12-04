@@ -139,6 +139,17 @@ Each trusted source reaches the same WireGuard endpoint over its own route.
 - **No automatic failback.** A recovered preferred uplink is used again only when the current one fails.
 - The failure history is kept in memory and starts empty after a restart. A host-name endpoint is not pinned, so only the uplink the kernel already prefers can be used.
 
+### Reuse existing transport primitives
+
+IRP should compose proven protocols and open implementations instead of inventing a replacement VPN or multipath transport.
+
+- **Secure IP overlay — WireGuard.** Keep WireGuard as the current encrypted Layer-3 tunnel provider. WireGuard encapsulates IP packets over UDP and deliberately leaves peer discovery, key distribution and configuration to higher layers. IRP owns those higher layers: gateway trust, credential lifecycle, route policy, end-to-end destination verification and recovery. A WireGuard handshake alone is not proof that the destination has working Internet egress. References: [WireGuard protocol](https://www.wireguard.com/protocol/) and [known limitations](https://www.wireguard.com/known-limitations/).
+- **TCP multipath — Linux MPTCP.** Prefer the Linux kernel implementation, path manager and packet scheduler over a custom TCP bonding protocol. MPTCP can aggregate or fail over TCP subflows, but the remote peer must negotiate MPTCP support; unsupported paths can fall back to ordinary TCP. MPTCP is a TCP facility, not a way to carry the current WireGuard UDP packets. Any future MPTCP integration must be a separately capability-gated transport for compatible TCP sessions or a purpose-built relay, with ordinary TCP fallback. Reference: [Linux kernel MPTCP documentation](https://www.kernel.org/doc/html/latest/networking/mptcp.html).
+- **Packet-level bonding — Speedify as a design reference.** Packet distribution across independent uplinks and reassembly at a remote bonding server is a proven pattern. It requires a cooperating remote endpoint; a local-only scheduler cannot combine the capacity of unrelated paths for one arbitrary flow. IRP should reuse the pattern only with its own authenticated relay/gateway service and explicit capacity/cost policy, not reproduce a proprietary protocol. References: [Speedify channel bonding](https://speedify.com/features/channel-bonding/) and [how its client/server bonding works](https://support.speedify.com/article/273-how-speedify-works).
+- **Censorship-resistant relay discovery — Psiphon as an open reference.** Reuse the ideas of authenticated server entries, verified discovery updates, controlled enumeration, multiple transport options and racing candidate connections. Never treat arbitrary public proxy lists as trusted gateways. Discovery still requires at least one reachable bootstrap path; it cannot create international egress when every route to a relay is unavailable. References: [Psiphon system overview](https://github.com/Psiphon-Inc/psiphon) and [Psiphon tunnel-core server discovery and transport design](https://github.com/Psiphon-Labs/psiphon-tunnel-core).
+
+These are integration directions, not capabilities delivered by this PR. This PR implements the Linux WireGuard gateway lifecycle and operator recovery; it does not implement MPTCP, packet bonding, dynamic relay discovery, traffic obfuscation, full-tunnel routing, or active Starlink failover.
+
 ### Restart
 
 | Left behind | Live start | Safe start | Simulation start |
@@ -150,7 +161,7 @@ Each trusted source reaches the same WireGuard endpoint over its own route.
 
 A `failed` or `pending` record is never written over: nothing new is established, health reports it as `unreconciled`, and recovery is retried on later cycles. If gateway selection is no longer configured, the record, route and interface are left unchanged and reported. A Linux client that cannot recover a record refuses to start.
 
-Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client** reverts a gateway that this client process established, not one it adopted. There is no operator command to revert a committed daemon gateway yet; stopping the daemon and deleting the interface (`ip link del <name>`) removes its routes, and the next live start discards the record.
+Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client** reverts a gateway that this client process established, not one it adopted. A committed daemon gateway is reverted through `irp gateway revert <id> [--revision <r>]`; do not manually delete its interface or routes. The operator-revert flow uses the canonical runtime and is described below.
 
 ### Status
 
@@ -168,7 +179,8 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 | Kill switch, DNS through the tunnel | Not applied by this path (reported as not active) |
 | Failover of one tunnel endpoint between two uplinks (upstream loss, link down) | Operational in network namespaces, IPv4 |
 | IPv6 uplink pinning | Implemented, not tested |
-| Full-tunnel routing, more than one tunnel endpoint, operator revert command | Not implemented |
+| Operator inspect / revert / resume of a committed gateway (`irp gateway status|revert|resume`, daemon control API) | Operational in network namespaces |
+| Full-tunnel routing, more than one tunnel endpoint | Not implemented |
 
 Only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel.
 
@@ -188,11 +200,14 @@ pnpm turbo run build --filter=@irp/daemon...
 (cd packages/linux-client && IRP_REQUIRE_NETNS_E2E=1 npx vitest run src/linux-chain.e2e.test.ts src/linux-route-mutation.integration.test.ts)
 ```
 
-These two WireGuard suites are skipped in an ordinary `pnpm test` run, and CI does not yet require them.
+The gateway daemon E2E and the gateway unit suites are a **required CI job** (`linux-gateway-e2e`): `scripts/require-test-results.mjs` fails it if any listed test is skipped, failed, undiscovered or unlisted (`infra/ci/gateway-e2e-required.json`). The job uses kernel WireGuard when the runner has it and test-only `wireguard-go` otherwise, and records which in its summary; userspace runs are not kernel validation.
+
+### Operator revert design
+
+`irp gateway revert <id> [--revision <r>]` goes through `ResilienceRuntime.revertGateway` and the privileged mutation boundary (intent `gateway_revert`), never around it. The record moves `committed` to `reverting` (persisted before the first mutation, so a restart finishes the revert rather than adopting the gateway), then the existing rollback removes the tunnel and pinned routes, and the record becomes `held` only after the host is observed clean. `held` blocks re-establishment until `irp gateway resume <id>`. Ids and revisions that do not match, interfaces IRP does not own, or interfaces that cannot be inspected are refused with nothing changed. Operator mutations exclude the scheduled cycle. Operations guide: `docs/operations/debian-wireguard-gateway.md`.
 
 ### Remaining blockers for a personal Linux Alpha
 
-1. The Debian package and systemd unit do not provision the tunnel: no `wireguard-tools` dependency, no `LoadCredential=` for the peer key, no example `IRP_WIREGUARD_*` / `IRP_GATEWAY_*` settings.
-2. Nothing has run with kernel WireGuard, as the unprivileged `irp` user with `CAP_NET_ADMIN`, or on physical Ubuntu 24.04 with a real uplink and server.
-3. No operator command to inspect and revert a committed gateway.
-4. CI does not run the WireGuard namespace suites.
+1. Nothing has run with kernel WireGuard end to end, or on physical hardware with a real uplink and server. The Debian 13 package acceptance (`linux-daemon-package.yml`) has not run yet on this branch; the local rehearsal used Ubuntu 24.04, userspace WireGuard and a hand-delivered credential.
+2. `apt remove` does not undo a live gateway (documented; revert first).
+3. IPv6 pinning is untested; no automatic failback.

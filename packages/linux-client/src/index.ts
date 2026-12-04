@@ -645,6 +645,7 @@ export * from './linux-gateway-selection.js';
 
 export * from './linux-observation-provider.js';
 export * from './linux-wireguard.js';
+export * from './linux-provisioning.js';
 export * from './linux-host-authorization.js';
 export * from './gateway-transaction-store.js';
 export * from './linux-gateway-probe.js';
