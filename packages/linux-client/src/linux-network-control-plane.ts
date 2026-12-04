@@ -42,6 +42,7 @@ import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import { createLinuxGatewaySelectionPlane, GATEWAY_TRANSACTION_FILE } from './linux-gateway-selection.js';
 import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
 import { LinuxGatewayEgressObservationProvider } from './linux-gateway-egress-observation-provider.js';
+import { LinuxMptcpObservationProvider } from './linux-mptcp.js';
 import { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
 import type { RouteRecoveryReport } from './linux-route-executor.js';
 import type { LinuxWireGuardIntegration } from './linux-wireguard.js';
@@ -76,6 +77,11 @@ export interface LinuxNetworkControlPlaneOptions {
   readonly registerHostConnectivity?: boolean;
   /** Whether to register the Starlink dish provider. Default: true. */
   readonly registerStarlink?: boolean;
+  /**
+   * Include read-only Linux MPTCP capability, endpoint and path-manager observations.
+   * Defaults to true on Linux. This never changes sysctls or MPTCP endpoint configuration.
+   */
+  readonly registerMptcp?: boolean;
   /** Starlink provider options (target, grpcurl, etc.) */
   readonly starlinkOptions?: {
     readonly target?: string;
@@ -143,6 +149,8 @@ export interface LinuxNetworkControlPlane {
   readonly wireGuard?: LinuxWireGuardIntegration;
   /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
   readonly gatewayPlane?: GatewayRegistrySelectionPlane;
+  /** Read-only MPTCP kernel and endpoint diagnostics for the host network namespace. */
+  readonly mptcp: LinuxMptcpObservationProvider;
   /** Observation providers this composition needs the runtime to collect from. */
   readonly observationProviders: readonly ObservationProvider[];
   /** Reconciles interrupted and committed state once at startup, before any cycle. */
@@ -210,6 +218,7 @@ export function createLinuxNetworkControlPlane(
   metrics?: MetricsRegistry,
 ): LinuxNetworkControlPlane {
   const { enableLiveRouteMutation = false, netns, connectivityProviders = [] } = options;
+  const mptcp = new LinuxMptcpObservationProvider();
 
   // 1. Create the kernel and register the production routing contract.
   const kernel = new KernelRuntime(undefined, NETWORK_ROUTE_PRINCIPAL);
@@ -335,7 +344,8 @@ export function createLinuxNetworkControlPlane(
   };
 
   // One owner of the tunnel lifecycle: the gateway when it exists, otherwise the handshake observer.
-  const observationProviders: ObservationProvider[] = [];
+  const observationProviders: ObservationProvider[] =
+    (options.registerMptcp ?? process.platform === 'linux') ? [mptcp] : [];
   const gatewayDestination = options.gatewaySelection?.destination;
   if (gatewayPlane && gatewayDestination) {
     const probeDestination = createLinuxDestinationVerifier({
@@ -410,6 +420,7 @@ export function createLinuxNetworkControlPlane(
     principal: NETWORK_ROUTE_PRINCIPAL,
     ...(wireGuard ? { wireGuard } : {}),
     ...(gatewayPlane ? { gatewayPlane } : {}),
+    mptcp,
     observationProviders,
     recover,
   };

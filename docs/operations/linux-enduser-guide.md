@@ -103,8 +103,15 @@ Under the shipped unit (`User=irp`), DNS write is never granted and appears in `
 
 Mutation authority is exclusively `@irp/resilience-runtime` + `PrivilegedMutationBoundary`. The CLI and control socket can only request safe/simulation cycles; live mutation cannot be enabled from the socket.
 
+## MPTCP readiness diagnostics
+
+The daemon's existing read-only `GET /v1/topology` response includes an `mptcp` object on Linux. It reports kernel support and enablement, the selected path manager and scheduler, configured endpoints, and kernel subflow/address limits. This evidence is also collected by the canonical runtime.
+
+The MPTCP observer does not change sysctls or endpoint entries. It deliberately leaves configuration ownership with the host network manager or an explicitly installed `mptcpd` service. A peer must support MPTCP and an application must opt into MPTCP sockets before additional subflows can carry traffic. This diagnostic does not turn ordinary TCP or WireGuard UDP into multipath traffic.
+
 ## Current limitations (do not ignore)
 
+- Linux MPTCP is currently observed, not automatically configured or enforced for all applications.
 - DNS write under `User=irp` is disabled by design.
 - No production soak evidence yet (Linux runtime soak #323).
 - PostgreSQL stores exist but production deployment evidence is incomplete (#410/#411).
