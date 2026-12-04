@@ -50,6 +50,56 @@ export interface GatewayOwnership {
   managedBy: 'local' | 'control-plane' | 'provider';
 }
 
+/**
+ * Provider/operator evidence describing the actual service capacity of an enrolled gateway.
+ * This is not inferred from fleet reservation units. The evidence reference must identify the
+ * provider report or operator authorization that supports these claims. Provider-reported values
+ * are not cryptographically attested by this profile; gateway trust is enforced separately.
+ */
+export interface GatewayServiceCapacityProfile {
+  readonly region: string;
+  readonly throughputClassMbps: number;
+  readonly burstThroughputMbps?: number;
+  readonly quotaBytes: number;
+  readonly termsRef: string;
+  readonly trustScore: number;
+  readonly failureDomain: string;
+  readonly entitlementScope: string;
+  readonly evidenceRef: string;
+  readonly evidenceSource: 'provider-reported' | 'operator-authorized';
+  readonly validatedAt: string;
+  readonly expiresAt: string;
+}
+
+function assertGatewayServiceCapacityProfile(profile: GatewayServiceCapacityProfile): void {
+  if (!profile.region.trim()) throw new Error('gateway service capacity region is required');
+  if (!Number.isFinite(profile.throughputClassMbps) || profile.throughputClassMbps <= 0)
+    throw new Error('gateway service capacity throughputClassMbps must be positive');
+  if (
+    profile.burstThroughputMbps !== undefined &&
+    (!Number.isFinite(profile.burstThroughputMbps) ||
+      profile.burstThroughputMbps < profile.throughputClassMbps)
+  ) throw new Error('gateway service capacity burstThroughputMbps must be at least throughputClassMbps');
+  if (!Number.isSafeInteger(profile.quotaBytes) || profile.quotaBytes < 0)
+    throw new Error('gateway service capacity quotaBytes must be a non-negative safe integer');
+  if (!profile.termsRef.trim()) throw new Error('gateway service capacity termsRef is required');
+  if (!Number.isFinite(profile.trustScore) || profile.trustScore < 0 || profile.trustScore > 1)
+    throw new Error('gateway service capacity trustScore must be between 0 and 1');
+  if (!profile.failureDomain.trim()) throw new Error('gateway service capacity failureDomain is required');
+  if (!profile.entitlementScope.trim()) throw new Error('gateway service capacity entitlementScope is required');
+  if (!profile.evidenceRef.trim()) throw new Error('gateway service capacity evidenceRef is required');
+  if (profile.evidenceSource !== 'provider-reported' && profile.evidenceSource !== 'operator-authorized')
+    throw new Error('gateway service capacity evidenceSource is invalid');
+  if (!Number.isFinite(Date.parse(profile.validatedAt)))
+    throw new Error('gateway service capacity validatedAt must be a valid ISO timestamp');
+  if (!Number.isFinite(Date.parse(profile.expiresAt)))
+    throw new Error('gateway service capacity expiresAt must be a valid ISO timestamp');
+  if (Date.parse(profile.expiresAt) <= Date.parse(profile.validatedAt))
+    throw new Error('gateway service capacity expiresAt must be after validatedAt');
+}
+
+
+
 export interface GatewayMetadata {
   id: GatewayId;
   name: string;
@@ -62,6 +112,8 @@ export interface GatewayMetadata {
   capabilities: GatewayCapabilities;
   /** How traffic reaches this gateway through a tunnel, when the gateway is tunnel-addressable. */
   tunnel?: GatewayTunnelDeclaration;
+  /** Provider/operator evidence for externally consumable egress capacity, when enrolled. */
+  serviceCapacity?: GatewayServiceCapacityProfile;
   lifecycle: GatewayLifecycle;
   trust: GatewayTrust;
   tags: string[];
@@ -81,6 +133,7 @@ export interface GatewayPatch {
   ownership?: GatewayOwnership;
   capabilities?: GatewayCapabilities;
   tunnel?: GatewayTunnelDeclaration;
+  serviceCapacity?: GatewayServiceCapacityProfile;
   tags?: string[];
 }
 
@@ -132,6 +185,8 @@ function assertGateway(gateway: GatewayMetadata): void {
   if (gateway.capabilities.addressFamilies.length === 0)
     throw new Error('gateway must declare address families');
   if (gateway.tunnel !== undefined) assertTunnelDeclaration(gateway.tunnel);
+  if (gateway.serviceCapacity !== undefined)
+    assertGatewayServiceCapacityProfile(gateway.serviceCapacity);
 }
 
 /**
@@ -213,6 +268,9 @@ export class InMemoryGatewayRegistry implements GatewayRegistry {
       ...(patch.tunnel === undefined
         ? {}
         : { tunnel: { ...patch.tunnel } as GatewayTunnelDeclaration }),
+      ...(patch.serviceCapacity === undefined
+        ? {}
+        : { serviceCapacity: { ...patch.serviceCapacity } }),
       tags: patch.tags ? [...patch.tags] : [...current.tags],
       updatedAt: new Date().toISOString(),
     };
