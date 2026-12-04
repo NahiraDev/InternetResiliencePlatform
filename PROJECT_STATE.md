@@ -1,9 +1,9 @@
 # PROJECT_STATE — Internet Resilience Platform
 
 **Status:** prerelease / developer-preview (not production-certified)  
-**Last verification:** 2026-12-03 03:42 UTC  
-**Current main SHA:** `d90834fa5b88cacd570773d7b7971655a0a10a55` (includes merged PR #570 Linux end-user ready prerelease)  
-**Open PRs:** #572 (docs: gateway operations architecture, revert design and remaining blockers; Vercel authorization required noted), #573 (this reconciliation)
+**Last verification:** 2026-12-04 08:11 UTC  
+**Current main SHA:** `e6bc7e173dae8ab48db3bc3b1379a8bb7c65be77` (includes merged PR #573 PROJECT_STATE reconciliation post-#570)  
+**Open PRs:** #572 (docs: gateway operations architecture, revert design and remaining blockers; Vercel authorization required noted)
 
 ## What works correctly today on Linux
 
@@ -35,22 +35,15 @@
 
 ## Verification evidence (this run)
 
-```
-$ bash scripts/verify-linux-prerelease.sh
-... all expected Linux prerelease contracts are present in the tree.
-This does NOT certify production readiness.
-EXIT 0
-```
+Independent source inspection (2026-12-04) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact. Phase 94–150 source modules exist in resilience-runtime and are marked PARTIAL pending exact-SHA CI and external evidence.
 
-Independent source inspection (2026-12-03) confirmed the systemd unit, host-authorization fail-closed path, PrivilegedMutationBoundary sole mutation path, and honest status surfaces remain intact.
+## Autonomous engineer checkpoint (2026-12-04 08:11 UTC)
 
-## Autonomous engineer checkpoint (2026-12-03 03:42 UTC)
-
-- Starting base SHA: d90834fa5b88cacd570773d7b7971655a0a10a55 (upstream/main post #570 merge)
+- Starting base SHA: e6bc7e173dae8ab48db3bc3b1379a8bb7c65be77 (upstream/main post #573 merge)
 - Ending base SHA: (pending this PR merge)
-- Completed this run: reconciled PROJECT_STATE.md with live main SHA, closed #570, open #572/#573, and explicit remaining blockers. No runtime or contract changes. Confirmed Phase 94+ source presence is PARTIAL pending exact-SHA CI and external evidence.
-- Branches/PRs: chore/reconcile-project-state-post-570 (PR #573)
-- Actual CI: most checks success on head; overall status failure due to Vercel authorization required (external blocker, not code-related).
-- Verified merges: #570 merged by nimarahimloo.
+- Completed this run: reconciled PROJECT_STATE.md with live main SHA e6bc7e1, closed reference to merged #573, confirmed open #572, and explicit remaining blockers. No runtime or contract changes. Confirmed Phase 94+ source presence is PARTIAL pending exact-SHA CI and external evidence.
+- Branches/PRs: chore/reconcile-project-state-current-e6bc7e1 (this PR)
+- Actual CI: not yet run on this head.
+- Verified merges: #573 merged.
 - Blockers: Vercel deploy authorization for CI status; Linux runtime soak (#323); production PostgreSQL (#410/#411); Phase 150 evidence.
-- Next prioritized tasks: address Vercel auth or mark deploy checks optional if appropriate; continue Phase 94-150 evidence with exact-SHA CI; durable stores.
+- Next prioritized tasks: address Vercel auth or mark deploy checks optional if appropriate; continue Phase 94-150 evidence with exact-SHA CI; durable stores; implement any remaining source gaps in high phases.
