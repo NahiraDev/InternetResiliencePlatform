@@ -62,7 +62,7 @@ export interface CapacityOffer {
 /**
  * Validates a CapacityOffer for freshness and required fields
  */
-export function assertCapacityOffer(offer: CapacityOffer): void {
+export function assertCapacityOffer(offer: CapacityOffer, now: Date = new Date()): void {
   if (!offer.offerId.trim()) throw new Error('offerId is required');
   if (!offer.providerId.trim()) throw new Error('providerId is required');
   if (!offer.region.trim()) throw new Error('region is required');
@@ -81,7 +81,7 @@ export function assertCapacityOffer(offer: CapacityOffer): void {
   const validated = new Date(offer.validatedAt);
   if (isNaN(validated.getTime())) throw new Error('validatedAt must be valid ISO 8601');
 
-  if (expires <= new Date()) throw new Error('offer has expired');
+  if (expires <= now) throw new Error('offer has expired');
 }
 
 /**
