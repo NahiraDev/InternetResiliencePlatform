@@ -4,6 +4,10 @@
  * Implements the canonical transactional capacity provisioning flow:
  * Intent → Discovery → Ranking → Reservation → Acquisition → Tunnel → Route → Verification → Commit
  * with full rollback and recovery semantics.
+ *
+ * NOT PRODUCTION-WIRED. Synthetic usage metering has been removed. Real byte accounting
+ * requires an injected measurement source connected through ResilienceRuntime. Do not
+ * treat this service as a complete provisioning implementation.
  */
 
 import {
@@ -89,6 +93,14 @@ export interface ProvisioningSessionStore {
   put(session: ProvisioningSession): Promise<void>;
 }
 
+/** Optional real usage measurement injected by the host/runtime. Must not be synthetic. */
+export type UsageMeasurement = {
+  bytesIn: number;
+  bytesOut: number;
+  windowMs: number;
+  source: string;
+};
+
 export interface CapacityProvisioningDependencies {
   entitlementStore: EntitlementStore;
   allocationStore: AllocationStore;
@@ -105,6 +117,11 @@ export interface CapacityProvisioningDependencies {
   getDecisionEpoch: () => number;
   // Fencing token generator
   generateFencingToken: () => string;
+  /**
+   * Optional real usage measurement. If omitted, no usage is recorded.
+   * Synthetic or random values are forbidden.
+   */
+  measureUsage?: (session: ProvisioningSession) => Promise<UsageMeasurement | undefined>;
 }
 
 export class CapacityProvisioningService {
@@ -213,7 +230,7 @@ export class CapacityProvisioningService {
       await this.transition(session, 'ACTIVE');
       session.completedAt = new Date().toISOString();
 
-      // Start usage metering
+      // Start usage metering only if a real measurement source is injected
       this.startUsageMetering(session);
     } catch (error) {
       await this.rollback(session, error instanceof Error ? error : new Error(String(error)));
@@ -368,13 +385,13 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Start usage metering for active session
+   * Start usage metering for active session.
+   * Only records real measurements supplied by the injected measureUsage function.
+   * If no measurement source is provided, metering is skipped (no synthetic data).
    */
   private startUsageMetering(session: ProvisioningSession): void {
-    if (!session.allocation || !session.acquisitionResult) return;
+    if (!session.allocation || !session.acquisitionResult || !this.deps.measureUsage) return;
 
-    // In a real implementation, this would poll tunnel counters or flow accounting
-    // and append to the usage ledger periodically
     const interval = setInterval(async () => {
       const currentSession = this.activeSessions.get(session.sessionId);
       if (!currentSession || currentSession.state !== 'ACTIVE') {
@@ -382,29 +399,32 @@ export class CapacityProvisioningService {
         return;
       }
 
-      // Simulate usage measurement from tunnel counters
-      const bytesIn = Math.floor(Math.random() * 1024 * 1024); // 1MB random
-      const bytesOut = Math.floor(Math.random() * 1024 * 1024);
+      try {
+        const measurement = await this.deps.measureUsage!(currentSession);
+        if (!measurement) return;
 
-      const entry: UsageLedgerEntry = {
-        entryId: `usage-${randomUUID()}`,
-        allocationId: session.allocation!.allocationId,
-        timestamp: new Date().toISOString(),
-        bytesOut,
-        bytesIn,
-        windowMs: 60_000, // 1 minute window
-        source: 'tunnel-counter',
-      };
+        const entry: UsageLedgerEntry = {
+          entryId: `usage-${randomUUID()}`,
+          allocationId: session.allocation!.allocationId,
+          timestamp: new Date().toISOString(),
+          bytesOut: measurement.bytesOut,
+          bytesIn: measurement.bytesIn,
+          windowMs: measurement.windowMs,
+          source: measurement.source,
+        };
 
-      assertUsageLedgerEntry(entry);
-      await this.deps.usageLedgerStore.append(entry);
+        assertUsageLedgerEntry(entry);
+        await this.deps.usageLedgerStore.append(entry);
 
-      // Update entitlement usage
-      if (currentSession.entitlement) {
-        await this.deps.entitlementStore.updateUsage(
-          currentSession.entitlement.entitlementId,
-          bytesIn + bytesOut,
-        );
+        // Update entitlement usage
+        if (currentSession.entitlement) {
+          await this.deps.entitlementStore.updateUsage(
+            currentSession.entitlement.entitlementId,
+            measurement.bytesIn + measurement.bytesOut,
+          );
+        }
+      } catch (error) {
+        console.error('Usage measurement failed:', error);
       }
     }, 60_000); // Every minute
   }
