@@ -117,6 +117,53 @@ describe('CanonicalDecisionProvider', () => {
     expect(result[0]?.intent).toBe('noop');
   });
 
+  it('prioritizes an observation-driven route switch without requiring an incident', async () => {
+    let pathEvidenceCalls = 0;
+    const provider = new CanonicalDecisionProvider(undefined, {
+      pathEvidence: {
+        evaluate: async () => {
+          pathEvidenceCalls += 1;
+          return {
+            destination: '0.0.0.0/0',
+            recommendation: 'switch',
+            currentPathId: 'path:primary',
+            selectedPathId: 'path:secondary',
+            currentScore: 0,
+            selectedScore: 90,
+            candidatePaths: [
+              { id: 'path:primary', type: 'direct', score: 0, state: 'failed', failureDomains: ['isp-a'] },
+              { id: 'path:secondary', type: 'direct', score: 90, state: 'available', failureDomains: ['isp-b'] },
+            ],
+            diverseAlternativeCount: 1,
+            confidence: 0.9,
+            expectedBenefit: 0.9,
+            risk: 0.1,
+            explanation: ['the active uplink failed and a healthy alternative is available'],
+          };
+        },
+      },
+    });
+    const failed = batch({ destination_egress_reachable: false });
+    const observationSnapshot = {
+      ...failed,
+      observations: failed.observations.map((observation) => ({
+        ...observation,
+        metadata: { destination: '0.0.0.0/0' },
+      })),
+    };
+
+    const result = await provider.decide([], context(observationSnapshot));
+
+    expect(pathEvidenceCalls).toBe(1);
+    expect(result[0]?.intent).toBe('route_change');
+    expect(result.some((candidate) => candidate.intent === 'noop')).toBe(false);
+    expect(result[0]?.metadata).toMatchObject({
+      destination: '0.0.0.0/0',
+      pathId: 'path:secondary',
+      pathEvidence: { recommendation: 'switch', selectedPathId: 'path:secondary' },
+    });
+  });
+
   it('carries a compiled intent into candidate metadata without granting execution authority', async () => {
     const intent = {
       ...createNetworkIntent({
