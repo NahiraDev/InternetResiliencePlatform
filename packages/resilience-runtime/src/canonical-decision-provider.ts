@@ -202,9 +202,8 @@ const applyPathEvidence = (
       : candidates;
   }
 
-  // A positive routing decision is stronger than the subsystem's fallback noop. Keep the
-  // actionable alternatives, but put the route selected by the routing engine first so a
-  // missing advisory model recommendation cannot turn an observed path failure into a noop.
+  // A confirmed switch makes the fallback noop contradictory. Remove only that noop;
+  // preserve the ordering of every other actionable candidate (including security responses).
   const actionableCandidates = candidates.filter((candidate) => candidate.intent !== 'noop');
   const routeCandidate = actionableCandidates.find((candidate) => candidate.intent === 'route_change');
   if (routeCandidate) {
@@ -215,10 +214,9 @@ const applyPathEvidence = (
       confidence: Math.max(routeCandidate.confidence, evidence.confidence),
       metadata: { ...routeCandidate.metadata, ...metadata },
     };
-    return [
-      updatedRouteCandidate,
-      ...actionableCandidates.filter((candidate) => candidate !== routeCandidate),
-    ];
+    return actionableCandidates.map((candidate) =>
+      candidate === routeCandidate ? updatedRouteCandidate : candidate,
+    );
   }
 
   const confidence = Math.max(0.01, Math.min(1, evidence.confidence));
@@ -240,7 +238,7 @@ const applyPathEvidence = (
     rollbackStrategy: 'restore-previous-route',
     rejectionReasons: [],
   };
-  return [candidate, ...actionableCandidates];
+  return [...actionableCandidates, candidate];
 };
 const withIntentMetadata = (
   candidates: readonly CandidateAction[],
