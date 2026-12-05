@@ -721,7 +721,32 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       timeoutMs: 2_000,
       interfaceName: secondary.interfaceName,
     }).probe(lab.destination);
-    expect(['connected', 'refused']).toContain(secondaryProbe.outcome);
+    const diagnostic = (file: string, args: string[]): string => {
+      const result = spawnSync(file, args, { encoding: 'utf8' });
+      return JSON.stringify({
+        status: result.status,
+        stdout: result.stdout?.trim(),
+        stderr: result.stderr?.trim(),
+      });
+    };
+    const secondaryProbeDiagnostics = {
+      probe: secondaryProbe,
+      rules: diagnostic('ip', ['-4', 'rule', 'show']),
+      mainRoutes: diagnostic('ip', ['-4', 'route', 'show', 'table', 'main']),
+      probeRoutes: diagnostic('ip', ['-4', 'route', 'show', 'table', '102']),
+      boundRouteLookup: diagnostic('ip', [
+        '-4', 'route', 'get', lab.destination, 'oif', secondary.interfaceName,
+      ]),
+      unboundRouteLookup: diagnostic('ip', ['-4', 'route', 'get', lab.destination]),
+      rpFilterAll: diagnostic('sysctl', ['-n', 'net.ipv4.conf.all.rp_filter']),
+      rpFilterDefault: diagnostic('sysctl', ['-n', 'net.ipv4.conf.default.rp_filter']),
+      rpFilterSecondary: diagnostic('sysctl', [
+        '-n', `net.ipv4.conf.${secondary.interfaceName}.rp_filter`,
+      ]),
+      neighbors: diagnostic('ip', ['neigh', 'show', 'dev', secondary.interfaceName]),
+    };
+    expect(['connected', 'refused'], JSON.stringify(secondaryProbeDiagnostics))
+      .toContain(secondaryProbe.outcome);
     const unboundProbe = await new LinuxTcpDestinationProbe({
       port: lab.destinationPort,
       timeoutMs: 2_000,
