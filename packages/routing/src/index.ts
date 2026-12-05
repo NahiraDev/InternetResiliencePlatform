@@ -366,6 +366,12 @@ export interface RouteDiscoveryProvider {
    * (rollback took effect). Distinct from `verify`, which confirms the route IS installed.
    */
   verifyRolledBack?(plan: RoutePlan): Promise<boolean>;
+  /**
+   * Names the route the host is using for `destination` right now, as read from the system rather
+   * than remembered by this process. Consulted only when the caller names no current path, and it
+   * wins over the engine's in-memory record, which does not survive a restart.
+   */
+  currentRouteId?(destination: RoutingDestination): Promise<string | undefined>;
 }
 export interface RoutingPluginExtension {
   routeProviders?: RouteDiscoveryProvider[];
@@ -660,10 +666,18 @@ export class RoutingEngine {
       (a, b) =>
         b.totalScore - a.totalScore || a.metric - b.metric || a.route.id.localeCompare(b.route.id),
     );
-    const current = context.currentPathId
-      ? (paths.find((p) => p.id === context.currentPathId) ??
-        this.active.get(this.key(context.destination)))
-      : this.active.get(this.key(context.destination));
+    const observedRouteId = context.currentPathId
+      ? undefined
+      : await this.observedCurrentRouteId(context.destination);
+    const observedCurrent = observedRouteId
+      ? paths.find((p) => p.route.id === observedRouteId)
+      : undefined;
+    const current =
+      observedCurrent ??
+      (context.currentPathId
+        ? (paths.find((p) => p.id === context.currentPathId) ??
+          this.active.get(this.key(context.destination)))
+        : this.active.get(this.key(context.destination)));
     let selected = eligible[0];
     if (current && selected && current.id !== selected.path.id) {
       const currentCandidate = eligible.find((c) => c.path.id === current.id);
@@ -892,6 +906,18 @@ export class RoutingEngine {
       override,
     });
     return { ...context, manualOverride: override.mode === 'clear' ? undefined : override };
+  }
+  private async observedCurrentRouteId(destination: RoutingDestination): Promise<string | undefined> {
+    for (const provider of this.providers) {
+      if (!provider.currentRouteId) continue;
+      try {
+        const id = await provider.currentRouteId(destination);
+        if (id) return id;
+      } catch {
+        // A provider that cannot tell leaves the engine's own record in charge.
+      }
+    }
+    return undefined;
   }
   private async discover(context: RoutingDecisionContext): Promise<DiscoveredRoute[]> {
     const all = (await Promise.all(this.providers.map((p) => p.discoverRoutes(context)))).flat();

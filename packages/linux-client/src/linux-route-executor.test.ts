@@ -354,11 +354,12 @@ describe('LinuxRouteExecutor', () => {
       expect(rollbackResult.error).toContain('No snapshot');
     });
 
-    it('rejects apply when multiple prior routes exist and rollback cannot be guaranteed', async () => {
-      const plan = makePlan();
+    it('rejects apply when the route at the planned key cannot be replayed exactly', async () => {
+      const plan = makePlan(); // default via eth0 at metric 100
       runner.setResult('show', 'default', {
         stdout: JSON.stringify([
-          { dst: 'default', gateway: '10.0.0.1', dev: 'eth0', metric: 100 },
+          // The route the apply would displace carries an attribute that cannot be replayed.
+          { dst: 'default', gateway: '10.0.0.1', dev: 'eth0', metric: 100, mtu: 1400 },
           { dst: 'default', gateway: '10.0.0.2', dev: 'eth1', metric: 200 },
         ]),
       });
@@ -369,10 +370,108 @@ describe('LinuxRouteExecutor', () => {
       // Must reject before mutation when rollback cannot be guaranteed.
       expect(result.ok).toBe(false);
       expect(result.error).toContain('cannot guarantee exact rollback');
+      expect(runner.calls.find((c) => c.args.includes('replace'))).toBeUndefined();
+    });
 
-      // No mutation command should have been run.
-      const replaceCall = runner.calls.find((c) => c.args.includes('replace'));
-      expect(replaceCall).toBeUndefined();
+    it('changes one of several default routes without touching the others, and undoes only its own', async () => {
+      // Two uplinks, two default routes. The plan's key (default, main, metric 100) matches
+      // neither, so the apply adds a route and displaces nothing.
+      const plan = makePlan({
+        selectedPath: {
+          id: 'path:steer',
+          type: 'direct',
+          hops: ['10.0.1.1'],
+          route: makeRoute({ gateway: '10.0.1.1', interfaceName: 'eth1', metric: 10 }),
+          capabilities: ['ipv4'],
+          state: 'active',
+          metadata: {},
+        },
+      });
+      runner.setResult('show', 'default', {
+        stdout: JSON.stringify([
+          { dst: 'default', gateway: '10.0.0.1', dev: 'eth0', metric: 100 },
+          { dst: 'default', gateway: '10.0.1.1', dev: 'eth1', metric: 200 },
+        ]),
+      });
+      runner.setResult('replace', 'default', { stdout: '', exitCode: 0 });
+      runner.setResult('del', 'default', { stdout: '', exitCode: 0 });
+
+      expect((await executor.applyRoutePlan(plan)).ok).toBe(true);
+      const replace = runner.calls.find((c) => c.args.includes('replace'))!;
+      expect(replace.args.join(' ')).toContain('default via 10.0.1.1 dev eth1 metric 10');
+
+      expect((await executor.rollbackRoutePlan(plan)).ok).toBe(true);
+      // Only the route this plan added is removed; the two foreign routes are never named.
+      const del = runner.calls.filter((c) => c.args.includes('del'));
+      expect(del).toHaveLength(1);
+      expect(del[0]!.args.join(' ')).toContain('default via 10.0.1.1 dev eth1 metric 10');
+    });
+
+    it('restores the previous route at its own key when a later plan replaces it', async () => {
+      const tagged = (gateway: string, dev: string) =>
+        makePlan({
+          selectedPath: {
+            id: `path:${dev}`,
+            type: 'direct',
+            hops: [gateway],
+            route: makeRoute({
+              gateway,
+              interfaceName: dev,
+              metric: 10,
+              metadata: { pathType: 'direct', kernelProtocol: '250' },
+            }),
+            capabilities: ['ipv4'],
+            state: 'active',
+            metadata: {},
+          },
+        });
+      const plan = tagged('10.0.1.1', 'eth1');
+      runner.setResult('show', 'default', {
+        stdout: JSON.stringify([
+          { dst: 'default', gateway: '10.0.0.1', dev: 'eth0', protocol: '250', metric: 10 },
+          { dst: 'default', gateway: '10.0.0.1', dev: 'eth0', metric: 100 },
+          { dst: 'default', gateway: '10.0.1.1', dev: 'eth1', metric: 200 },
+        ]),
+      });
+      runner.setResult('replace', 'default', { stdout: '', exitCode: 0 });
+
+      expect((await executor.applyRoutePlan(plan)).ok).toBe(true);
+      expect(runner.calls.find((c) => c.args.includes('replace') && c.args.includes('proto'))).toBeDefined();
+      expect((await executor.rollbackRoutePlan(plan)).ok).toBe(true);
+      // The route that was at the key (IRP's own, via eth0) is put back; nothing is deleted.
+      const replaces = runner.calls.filter((c) => c.args.includes('replace'));
+      expect(replaces).toHaveLength(2);
+      expect(replaces[1]!.args.join(' ')).toContain('default via 10.0.0.1 dev eth0 metric 10 proto 250');
+      expect(runner.calls.some((c) => c.args.includes('del'))).toBe(false);
+    });
+
+    it('never replaces a route that IRP did not install at a tagged plan\'s key', async () => {
+      const plan = makePlan({
+        selectedPath: {
+          id: 'path:tagged',
+          type: 'direct',
+          hops: ['10.0.1.1'],
+          route: makeRoute({
+            gateway: '10.0.1.1',
+            interfaceName: 'eth1',
+            metric: 10,
+            metadata: { pathType: 'direct', kernelProtocol: '250' },
+          }),
+          capabilities: ['ipv4'],
+          state: 'active',
+          metadata: {},
+        },
+      });
+      runner.setResult('show', 'default', {
+        // A route at metric 10 that carries no IRP tag: it belongs to someone else.
+        stdout: JSON.stringify([
+          { dst: 'default', gateway: '10.0.0.1', dev: 'eth0', protocol: 'dhcp', metric: 10 },
+        ]),
+      });
+      const result = await executor.applyRoutePlan(plan);
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain('did not install');
+      expect(runner.calls.find((c) => c.args.includes('replace'))).toBeUndefined();
     });
 
     it('rejects apply when pre-mutation route has unsupported attributes (multipath, onlink, mtu)', async () => {
@@ -406,12 +505,21 @@ describe('LinuxRouteExecutor', () => {
     it('verifies route exists after apply', async () => {
       const plan = makePlan();
       runner.setResult('show', 'default', {
-        // `ip -j route show` always reports the device alongside the gateway.
-        stdout: JSON.stringify([{ dst: 'default', gateway: '10.0.0.1', dev: 'eth0' }]),
+        // `ip -j route show` always reports the device alongside the gateway, and the metric
+        // the route was installed with.
+        stdout: JSON.stringify([{ dst: 'default', gateway: '10.0.0.1', dev: 'eth0', metric: 100 }]),
       });
 
       const verified = await executor.verifyRoutePlan(plan);
       expect(verified).toBe(true);
+    });
+
+    it('rejects the same gateway and device at another metric', async () => {
+      const plan = makePlan();
+      runner.setResult('show', 'default', {
+        stdout: JSON.stringify([{ dst: 'default', gateway: '10.0.0.1', dev: 'eth0', metric: 600 }]),
+      });
+      expect(await executor.verifyRoutePlan(plan)).toBe(false);
     });
 
     it('rejects a route to the same prefix through a different gateway', async () => {

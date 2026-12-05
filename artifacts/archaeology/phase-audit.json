@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "89aeea12533e8660a8dcf3851ea06d82712f53ed454cb020cc58f71e4c792adc",
+  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
   "phases": [
     {
       "file": "docs/phases/README.md",
@@ -805,7 +805,9 @@
       "pinnedShas": [
         "ec6daceb56f98f9dff84bafe1d9cf20532c30a61"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "ec6daceb56f98f9dff84bafe1d9cf20532c30a61"
+      ],
       "evidenceClass": "evidence-backed"
     },
     {
@@ -1047,7 +1049,9 @@
       "pinnedShas": [
         "a2facc37a6f8607554971d69b0cb89baf88b4cbb"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "a2facc37a6f8607554971d69b0cb89baf88b4cbb"
+      ],
       "evidenceClass": "claim-with-citation"
     },
     {
@@ -1085,7 +1089,9 @@
       "pinnedShas": [
         "04266a639c800fba020eb7a2b38aa2426e7dd446"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "04266a639c800fba020eb7a2b38aa2426e7dd446"
+      ],
       "evidenceClass": "evidence-backed"
     },
     {
@@ -1135,7 +1141,9 @@
       "pinnedShas": [
         "164c9793ac8819492939d9d59b6c3b529cc506cd"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "164c9793ac8819492939d9d59b6c3b529cc506cd"
+      ],
       "evidenceClass": "evidence-backed"
     },
     {
@@ -1173,7 +1181,9 @@
       "pinnedShas": [
         "decd9211406e330a1efd0e086beb29820ec210b7"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "decd9211406e330a1efd0e086beb29820ec210b7"
+      ],
       "evidenceClass": "descriptive"
     },
     {
@@ -1187,7 +1197,9 @@
       "pinnedShas": [
         "decd9211406e330a1efd0e086beb29820ec210b7"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "decd9211406e330a1efd0e086beb29820ec210b7"
+      ],
       "evidenceClass": "evidence-backed"
     },
     {
@@ -1201,7 +1213,9 @@
       "pinnedShas": [
         "decd9211406e330a1efd0e086beb29820ec210b7"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "decd9211406e330a1efd0e086beb29820ec210b7"
+      ],
       "evidenceClass": "descriptive"
     },
     {
@@ -1407,7 +1421,9 @@
       "pinnedShas": [
         "8f598afbcc001e57c27f7917a9b871e21fe86a61"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "8f598afbcc001e57c27f7917a9b871e21fe86a61"
+      ],
       "evidenceClass": "evidence-backed"
     },
     {
@@ -1421,7 +1437,9 @@
       "pinnedShas": [
         "7f8e80559df67fcf43f8fbfc3962b2064b98a185"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "7f8e80559df67fcf43f8fbfc3962b2064b98a185"
+      ],
       "evidenceClass": "evidence-backed"
     },
     {
@@ -1567,7 +1585,9 @@
       "pinnedShas": [
         "7f8e80559df67fcf43f8fbfc3962b2064b98a185"
       ],
-      "stalePins": [],
+      "stalePins": [
+        "7f8e80559df67fcf43f8fbfc3962b2064b98a185"
+      ],
       "evidenceClass": "claim-with-citation"
     },
     {
@@ -1579,13 +1599,13 @@
       "citesEvidence": true,
       "hasTestEvidence": false,
       "pinnedShas": [
-        "200de484edb0ed3105f094fba8daf85dab81158c",
-        "3a5ce2dd3c4f14356e374c6853a77fb0119951d1"
+        "01bab7cb7e196cc538ebc1d81c248d65da0dfca4",
+        "01bab7cb7e196cc538ebc1d81c248d65da0dfca4"
       ],
       "stalePins": [],
       "behindHead": [
-        "200de484edb0ed3105f094fba8daf85dab81158c",
-        "3a5ce2dd3c4f14356e374c6853a77fb0119951d1"
+        "01bab7cb7e196cc538ebc1d81c248d65da0dfca4",
+        "01bab7cb7e196cc538ebc1d81c248d65da0dfca4"
       ],
       "evidenceClass": "behind-head"
     },
@@ -1595,12 +1615,16 @@
       "number": null,
       "beyondPhase78": false,
       "claimsImplementation": true,
-      "citesEvidence": false,
+      "citesEvidence": true,
       "hasTestEvidence": false,
-      "pinnedShas": [],
+      "pinnedShas": [
+        "01bab7cb7e196cc538ebc1d81c248d65da0dfca4"
+      ],
       "stalePins": [],
-      "behindHead": [],
-      "evidenceClass": "descriptive"
+      "behindHead": [
+        "01bab7cb7e196cc538ebc1d81c248d65da0dfca4"
+      ],
+      "evidenceClass": "behind-head"
     }
   ],
   "summary": {
@@ -1696,8 +1720,14 @@
       {
         "file": "PROJECT_STATE.md",
         "behindHead": [
-          "200de484edb0ed3105f094fba8daf85dab81158c",
-          "3a5ce2dd3c4f14356e374c6853a77fb0119951d1"
+          "01bab7cb7e196cc538ebc1d81c248d65da0dfca4",
+          "01bab7cb7e196cc538ebc1d81c248d65da0dfca4"
+        ]
+      },
+      {
+        "file": ".github/ACTIVE_WORK.md",
+        "behindHead": [
+          "01bab7cb7e196cc538ebc1d81c248d65da0dfca4"
         ]
       }
     ]

@@ -38,6 +38,7 @@ import type { LinuxRouteExecutor } from './linux-route-executor.js';
 import { FileRouteJournal } from './route-journal.js';
 import { LinuxRouteDiscoveryProvider, type LinuxRouteInterfaceMonitor } from './linux-route-discovery.js';
 import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
+import { LinuxUplinkFailover, type LinuxUplinkFailoverOptions } from './linux-uplink-failover.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import { createLinuxGatewaySelectionPlane, GATEWAY_TRANSACTION_FILE } from './linux-gateway-selection.js';
 import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
@@ -116,6 +117,14 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly timeoutMs?: number;
   };
   /**
+   * Local uplink failover between existing uplinks: moves the host's IPv4 default route from an
+   * uplink that stopped reaching the probe target to one that still does. The composition adds the
+   * measurement, the candidate routes and the observation; the change itself is made by the
+   * canonical runtime through the existing route executor. Mutually exclusive with gateway
+   * selection, which owns routing for its own destination.
+   */
+  readonly uplinkFailover?: Omit<LinuxUplinkFailoverOptions, 'netns'>;
+  /**
    * The configured tunnel. Its control plane, route discovery, interface monitor and handshake
    * observation are all wired from this one object.
    */
@@ -147,6 +156,8 @@ export interface LinuxNetworkControlPlane {
   readonly routeExecutor: LinuxRouteExecutor;
   /** The configured tunnel integration, if any. */
   readonly wireGuard?: LinuxWireGuardIntegration;
+  /** Uplink failover, when configured. */
+  readonly uplinkFailover?: LinuxUplinkFailover;
   /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
   readonly gatewayPlane?: GatewayRegistrySelectionPlane;
   /** Read-only MPTCP kernel and endpoint diagnostics for the host network namespace. */
@@ -238,6 +249,15 @@ export function createLinuxNetworkControlPlane(
     ...(metrics ? { metrics } : {}),
   });
 
+  if (options.uplinkFailover && (options.gatewaySelection || options.enableGatewaySelection)) {
+    throw new Error(
+      'uplink failover and gateway selection both manage routes and cannot be enabled together',
+    );
+  }
+  const uplinkFailover = options.uplinkFailover
+    ? new LinuxUplinkFailover({ ...options.uplinkFailover, ...(netns ? { netns } : {}) })
+    : undefined;
+
   const wireGuard = options.wireGuard ?? options.gatewaySelection?.tunnel;
   const interfaceMonitors = [
     ...(options.routeInterfaceMonitors ?? []),
@@ -248,8 +268,10 @@ export function createLinuxNetworkControlPlane(
     new LinuxRouteDiscoveryProvider({
       ...(netns ? { netns } : {}),
       ...(interfaceMonitors.length ? { interfaceMonitors } : {}),
+      ...(uplinkFailover ? { excludeRoute: uplinkFailover.excludesFromGeneralDiscovery } : {}),
     });
   routing.registerProvider(discoveryProvider);
+  if (uplinkFailover) routing.registerProvider(uplinkFailover.routeProvider);
   for (const provider of [
     ...(options.routeDiscoveryProviders ?? []),
     ...(wireGuard ? [wireGuard.routeDiscoveryProvider] : []),
@@ -269,6 +291,9 @@ export function createLinuxNetworkControlPlane(
   if (options.registerHostConnectivity !== false) {
     const hostProvider = new LinuxHostConnectivityProvider({
       ...(netns ? { netns } : {}),
+      ...(uplinkFailover
+        ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
+        : {}),
     });
     providers.push(hostProvider);
   }
@@ -293,7 +318,7 @@ export function createLinuxNetworkControlPlane(
   }
 
   // 4. Compose extensions into the single canonical control plane.
-  const verifyDestination =
+  const generalVerifyDestination =
     options.canonicalExtensions?.verifyDestination ??
     (options.destinationProbe
       ? createLinuxDestinationVerifier({
@@ -304,6 +329,15 @@ export function createLinuxNetworkControlPlane(
           ...(netns ? { netns } : {}),
         })
       : undefined);
+  // The default route is verified against the uplink probe target; every other destination keeps
+  // the verifier it already had, and without one it still fails closed.
+  const verifyDestination: CanonicalNetworkControlPlane['verifyDestination'] = uplinkFailover
+    ? async (destination, context) =>
+        (await uplinkFailover.verifyDefaultRoute(destination)) ??
+        (generalVerifyDestination
+          ? generalVerifyDestination(destination, context)
+          : { status: 'unknown' as const, reason: 'no destination verifier is configured' })
+    : generalVerifyDestination;
   if (options.enableGatewaySelection === true && !options.gatewaySelection) {
     throw new Error(
       'enableGatewaySelection requires a gatewaySelection configuration with a real tunnel, ' +
@@ -346,6 +380,7 @@ export function createLinuxNetworkControlPlane(
   // One owner of the tunnel lifecycle: the gateway when it exists, otherwise the handshake observer.
   const observationProviders: ObservationProvider[] =
     (options.registerMptcp ?? process.platform === 'linux') ? [mptcp] : [];
+  if (uplinkFailover) observationProviders.push(uplinkFailover.observationProvider);
   const gatewayDestination = options.gatewaySelection?.destination;
   if (gatewayPlane && gatewayDestination) {
     const probeDestination = createLinuxDestinationVerifier({
@@ -419,6 +454,7 @@ export function createLinuxNetworkControlPlane(
     routeExecutor,
     principal: NETWORK_ROUTE_PRINCIPAL,
     ...(wireGuard ? { wireGuard } : {}),
+    ...(uplinkFailover ? { uplinkFailover } : {}),
     ...(gatewayPlane ? { gatewayPlane } : {}),
     mptcp,
     observationProviders,

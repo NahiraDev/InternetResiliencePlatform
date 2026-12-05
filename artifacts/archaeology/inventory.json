@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "89aeea12533e8660a8dcf3851ea06d82712f53ed454cb020cc58f71e4c792adc",
+  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
   "packages": [
     {
       "group": "apps",
@@ -42,8 +42,8 @@
         "prom-client",
         "zod"
       ],
-      "sourceFiles": 34,
-      "testFiles": 14,
+      "sourceFiles": 55,
+      "testFiles": 24,
       "hasTests": true
     },
     {
@@ -120,11 +120,12 @@
         "typecheck"
       ],
       "dependencies": [
+        "@irp/security",
         "yaml",
         "zod"
       ],
-      "sourceFiles": 2,
-      "testFiles": 1,
+      "sourceFiles": 10,
+      "testFiles": 2,
       "hasTests": true
     },
     {
@@ -196,8 +197,8 @@
         "@irp/security",
         "@irp/tunnel"
       ],
-      "sourceFiles": 16,
-      "testFiles": 9,
+      "sourceFiles": 19,
+      "testFiles": 12,
       "hasTests": true
     },
     {
@@ -355,14 +356,15 @@
       ],
       "dependencies": [
         "@irp/connectivity",
+        "@irp/gateway-registry",
         "@irp/kernel",
         "@irp/resilience-runtime",
         "@irp/routing",
         "@irp/telemetry",
         "@irp/tunnel"
       ],
-      "sourceFiles": 37,
-      "testFiles": 18,
+      "sourceFiles": 48,
+      "testFiles": 23,
       "hasTests": true
     },
     {
@@ -685,8 +687,8 @@
         "@irp/tunnel",
         "@irp/utils"
       ],
-      "sourceFiles": 169,
-      "testFiles": 83,
+      "sourceFiles": 170,
+      "testFiles": 90,
       "hasTests": true
     },
     {
@@ -908,18 +910,18 @@
     "nativeClients": 2,
     "packagesWithoutTests": 0,
     "workflows": 16,
-    "docs": 238,
+    "docs": 249,
     "phaseDocs": 115
   },
   "infrastructure": {
     "workflows": [
       ".github/workflows/android-client.yml",
       ".github/workflows/ci.yml",
-      ".github/workflows/codeql.yml",
       ".github/workflows/dependency-review.yml",
       ".github/workflows/docker-publish.yml",
       ".github/workflows/ios-client.yml",
       ".github/workflows/ios-network-integration.yml",
+      ".github/workflows/linux-daemon-package.yml",
       ".github/workflows/linux-primary-device.yml",
       ".github/workflows/macos-client.yml",
       ".github/workflows/public-runtime-lab.yml",
@@ -931,12 +933,15 @@
       ".github/workflows/windows-client.yml"
     ],
     "scripts": [
+      "scripts/accept-gateway-lab.mjs",
       "scripts/archaeology.mjs",
       "scripts/architecture/validate-architecture.mjs",
       "scripts/architecture/validate-architecture.test.mjs",
       "scripts/architecture-guards.cjs",
       "scripts/architecture-guards.mjs",
       "scripts/assemble-linux-client-package.mjs",
+      "scripts/assemble-linux-daemon-package.mjs",
+      "scripts/assemble-linux-daemon-package.test.mjs",
       "scripts/clean.mjs",
       "scripts/conflict-markers.mjs",
       "scripts/dev-local.mjs",
@@ -961,9 +966,11 @@
       "scripts/production-certification.test.mjs",
       "scripts/regional-online-test.mjs",
       "scripts/repository-deep-audit.mjs",
+      "scripts/require-test-results.mjs",
       "scripts/runtime-entrypoint.mjs",
       "scripts/validate-architecture.mjs",
       "scripts/validate-documentation.mjs",
+      "scripts/validate-production-api-env.mjs",
       "scripts/validate-repository.mjs",
       "scripts/validate-repository.test.mjs",
       "scripts/wait-for-database.mjs"
@@ -1006,6 +1013,7 @@
       "release.yml"
     ],
     "docs": [
+      "docs/PRODUCT_GOALS.md",
       "docs/README.md",
       "docs/adr/0001-network-kernel.md",
       "docs/adr/0001-repository-architecture.md",
@@ -1019,10 +1027,13 @@
       "docs/adr/template.md",
       "docs/api/README.md",
       "docs/api/control-plane-contract.md",
+      "docs/api/organizations.md",
       "docs/api/overview.md",
       "docs/api/platform-status-api.md",
       "docs/architecture/IRP-SUPERPLATFORM-REFERENCE-ARCHITECTURE.md",
       "docs/architecture/README.md",
+      "docs/architecture/api-state-durability.md",
+      "docs/architecture/architecture-overview-diagram.md",
       "docs/architecture/autonomous-capacity-provisioning.md",
       "docs/architecture/connectivity.md",
       "docs/architecture/control-plane-ownership.md",
@@ -1086,20 +1097,25 @@
       "docs/getting-started/client-onboarding.md",
       "docs/getting-started/platform-support.md",
       "docs/getting-started/quick-start.md",
+      "docs/guides/production-database.md",
       "docs/guides/testing.md",
       "docs/guides/troubleshooting.md",
       "docs/integrations/starlink-egress-resources.md",
       "docs/integrations/starlink-egress.md",
       "docs/integrations/starlink.md",
       "docs/javascript-snippets.md",
+      "docs/local-secure-config-portal.md",
       "docs/network/README.md",
       "docs/network/measurement-model.md",
       "docs/observability.md",
       "docs/operations/autopilot-runbook.md",
+      "docs/operations/debian-wireguard-gateway.md",
       "docs/operations/deployment-model.md",
       "docs/operations/deployment.md",
       "docs/operations/docker.md",
       "docs/operations/incident-response.md",
+      "docs/operations/linux-enduser-guide.md",
+      "docs/operations/linux-uplink-failover.md",
       "docs/operations/observability.md",
       "docs/operations/platform-verification.md",
       "docs/operations/recovery.md",
@@ -1223,6 +1239,7 @@
       "docs/reference/README.md",
       "docs/reference/packages.md",
       "docs/regional-validation.md",
+      "docs/release/FINAL_PRODUCT_READINESS.md",
       "docs/release/RELEASE_GATE_ROADMAP.md",
       "docs/release/ci-release-gate-matrix-2026-10-12.md",
       "docs/release/debian-device-acceptance.md",
@@ -1231,6 +1248,7 @@
       "docs/release/full-system-assurance.md",
       "docs/release/integration-baseline.md",
       "docs/release/linux-bundle-README.md",
+      "docs/release/linux-enduser-prerelease-notes.md",
       "docs/release/linux-primary-platform.md",
       "docs/release/phase-69-compatibility-matrix.md",
       "docs/release/production-assurance.md",

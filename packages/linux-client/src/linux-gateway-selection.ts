@@ -18,6 +18,7 @@
  * discovered.
  */
 
+import { LinuxUplinkFailover } from './linux-uplink-failover.js';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import type { ConnectivityManager } from '@irp/connectivity';
@@ -226,6 +227,61 @@ export function readLinuxGatewaySelectionEnvironment(
   return { enabled, trustedSourceIds, destination };
 }
 
+/** Operator configuration of local uplink failover; see `IRP_UPLINK_FAILOVER_*`. */
+export interface LinuxUplinkFailoverEnvironment {
+  readonly uplinks: readonly string[];
+  readonly probeHost: string;
+  readonly probePort: number;
+  readonly probeTimeoutMs?: number;
+  readonly reservedMetric?: number;
+  readonly failureThreshold?: number;
+}
+
+const positiveInteger = (name: string, raw: string | undefined, max: number): number | undefined => {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    throw new Error(`${name} must be an integer between 1 and ${String(max)}`);
+  }
+  return value;
+};
+
+/**
+ * Reads uplink failover configuration. Every input is explicit: the operator enables the feature,
+ * names the uplink interfaces in order of preference and names the IPv4 target and port that each
+ * uplink must be able to reach. Nothing is guessed from the routing table.
+ */
+export function readLinuxUplinkFailoverEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): LinuxUplinkFailoverEnvironment | undefined {
+  if (!TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase())) return undefined;
+  const uplinks = (env.IRP_UPLINK_FAILOVER_INTERFACES ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const probeHost = (env.IRP_UPLINK_FAILOVER_PROBE_HOST ?? '').trim();
+  const probePort = positiveInteger('IRP_UPLINK_FAILOVER_PROBE_PORT', env.IRP_UPLINK_FAILOVER_PROBE_PORT, 65_535);
+  const missing = [
+    ...(uplinks.length >= 2 ? [] : ['IRP_UPLINK_FAILOVER_INTERFACES (at least two interfaces)']),
+    ...(probeHost ? [] : ['IRP_UPLINK_FAILOVER_PROBE_HOST']),
+    ...(probePort ? [] : ['IRP_UPLINK_FAILOVER_PROBE_PORT']),
+  ];
+  if (missing.length) throw new Error(`uplink failover: requires ${missing.join(', ')}`);
+  const timeout = positiveInteger('IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS', env.IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS, 30_000);
+  const metric = positiveInteger('IRP_UPLINK_FAILOVER_RESERVED_METRIC', env.IRP_UPLINK_FAILOVER_RESERVED_METRIC, 1_000_000);
+  const threshold = positiveInteger('IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD', env.IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD, 10);
+  // Validate the whole set (interface names, IPv4 literal, uniqueness) with the module's own rules.
+  new LinuxUplinkFailover({ uplinks, probeHost, probePort: probePort! });
+  return {
+    uplinks,
+    probeHost,
+    probePort: probePort!,
+    ...(timeout !== undefined ? { probeTimeoutMs: timeout } : {}),
+    ...(metric !== undefined ? { reservedMetric: metric } : {}),
+    ...(threshold !== undefined ? { failureThreshold: threshold } : {}),
+  };
+}
+
 export interface LinuxNetworkingEnvironment {
   readonly wireGuard?: LinuxWireGuardIntegration;
   /** Present only when gateway selection was enabled and every input it needs is valid. */
@@ -235,6 +291,8 @@ export interface LinuxNetworkingEnvironment {
   };
   /** The operator asked for gateway selection, whether or not it could be configured. */
   readonly gatewaySelectionRequested?: boolean;
+  /** Present only when uplink failover was enabled and every input it needs is valid. */
+  readonly uplinkFailover?: LinuxUplinkFailoverEnvironment;
   /** Why something the operator asked for is not configured. Never contains key material. */
   readonly errors: readonly string[];
 }
@@ -279,9 +337,20 @@ export function readLinuxNetworkingEnvironment(
   } catch (error) {
     errors.push(`gateway selection: ${message(error)}`);
   }
+  let uplinkFailover: LinuxUplinkFailoverEnvironment | undefined;
+  try {
+    uplinkFailover = readLinuxUplinkFailoverEnvironment(env);
+    if (uplinkFailover && gatewaySelectionRequested) {
+      uplinkFailover = undefined;
+      errors.push('uplink failover: cannot be enabled together with gateway selection; both manage routes');
+    }
+  } catch (error) {
+    errors.push(message(error));
+  }
   return {
     ...(wireGuard ? { wireGuard } : {}),
     ...(gatewaySelection ? { gatewaySelection } : {}),
+    ...(uplinkFailover ? { uplinkFailover } : {}),
     gatewaySelectionRequested,
     errors,
   };

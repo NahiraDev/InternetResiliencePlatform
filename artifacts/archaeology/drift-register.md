@@ -10,6 +10,8 @@
 | MINOR | duplicate-contract:CapabilityStatus | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:CircuitBreaker | contract-duplication | packages/failover | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:CircuitBreakerState | contract-duplication | packages/dns | pnpm run architecture:archaeology |
+| MINOR | duplicate-contract:CommandResult | contract-duplication | packages/config | pnpm run architecture:archaeology |
+| MINOR | duplicate-contract:CommandRunner | contract-duplication | packages/config | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:compareVersions | contract-duplication | packages/plugin-loader | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:createHttpControlPlaneClient | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:CredentialReport | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |
