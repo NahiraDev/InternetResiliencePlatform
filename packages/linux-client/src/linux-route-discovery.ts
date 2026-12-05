@@ -118,6 +118,8 @@ export function ipRouteToDiscovered(raw: IpRouteJson): DiscoveredRoute {
     metadata: {
       pathType: 'direct',
       rawTable: table,
+      // The raw kernel protocol, so a route IRP tagged as its own can be told from a foreign one.
+      ...(raw.protocol ? { kernelProtocol: raw.protocol } : {}),
       ...(raw.flags ? { flags: raw.flags } : {}),
     },
   };

@@ -67,6 +67,42 @@ export const TCP_PROBE_SCRIPT = [
   '});',
 ].join('\n');
 
+/**
+ * Fixed probe program for a connection that has to leave through one named interface. It is
+ * constant and takes `host port timeoutMs interface` as argv, and prints the same single JSON line
+ * as {@link TCP_PROBE_SCRIPT}.
+ *
+ * Node has no way to bind a socket to a device, and binding to the interface's address does not
+ * choose the outgoing interface (the routing table does). `SO_BINDTODEVICE` does, and needs no
+ * privilege on Linux 5.7 and later. Perl is used because `perl-base` is an essential Debian
+ * package, so the probe needs no new dependency; the option value 25 is the Linux constant, used
+ * if the `Socket` module does not export it.
+ */
+export const BOUND_TCP_PROBE_SCRIPT = [
+  'use strict; use warnings; use Socket; use Errno;',
+  'my ($host, $port, $timeout_ms, $dev) = @ARGV;',
+  'my $hires = eval { require Time::HiRes; 1 };',
+  'my $t0 = $hires ? Time::HiRes::time() : time;',
+  'sub finish {',
+  '  my ($outcome, $code) = @_;',
+  '  my $ms = ((($hires ? Time::HiRes::time() : time)) - $t0) * 1000;',
+  '  print sprintf(q({"outcome":"%s","code":"%s","latencyMs":%.1f}), $outcome, $code, $ms), chr(10);',
+  '  exit 0;',
+  '}',
+  '$SIG{ALRM} = sub { finish("timeout", "ETIMEDOUT") };',
+  'alarm(int($timeout_ms / 1000) + 1);',
+  'socket(my $s, PF_INET, SOCK_STREAM, 0) or finish("error", "SOCKET");',
+  'my $opt = eval { Socket::SO_BINDTODEVICE() } // 25;',
+  'setsockopt($s, SOL_SOCKET, $opt, $dev) or finish("error", $!{EPERM} ? "EPERM" : $!{ENODEV} ? "ENODEV" : "BINDTODEVICE");',
+  'my $addr = inet_aton($host) or finish("error", "BADADDR");',
+  'if (connect($s, pack_sockaddr_in($port, $addr))) { finish("connected", ""); }',
+  'finish("refused", "ECONNREFUSED") if $!{ECONNREFUSED};',
+  'finish("unreachable", $!{ENETUNREACH} ? "ENETUNREACH" : $!{EHOSTUNREACH} ? "EHOSTUNREACH" : "ENETDOWN") if $!{ENETUNREACH} || $!{EHOSTUNREACH} || $!{ENETDOWN};',
+  'finish("error", "UNKNOWN");',
+].join('\n');
+
+const INTERFACE_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}$/;
+
 /** What the TCP connection attempt did. `unavailable` means the probe itself could not run. */
 export type TcpProbeOutcome =
   | 'connected'
@@ -143,6 +179,13 @@ export interface LinuxDestinationProbeOptions {
   readonly runner?: ProbeCommandRunner;
   /** Path of the Node.js binary used to run the probe program. Defaults to the current one. */
   readonly nodeBinary?: string;
+  /**
+   * Make every connection leave through this interface (`SO_BINDTODEVICE`), whatever the routing
+   * table says. The result then describes that uplink alone. IPv4 destinations only.
+   */
+  readonly interfaceName?: string;
+  /** Path of the Perl binary used for an interface-bound probe. Default `perl`. */
+  readonly perlBinary?: string;
 }
 
 function assertValidPort(port: number, label: string): void {
@@ -167,6 +210,9 @@ export class LinuxTcpDestinationProbe {
     assertValidPort(options.port, 'probe port');
     if (options.netns !== undefined && !NETNS_NAME_PATTERN.test(options.netns)) {
       throw new RangeError(`invalid network namespace name '${options.netns}'`);
+    }
+    if (options.interfaceName !== undefined && !INTERFACE_NAME_PATTERN.test(options.interfaceName)) {
+      throw new RangeError(`invalid interface name '${options.interfaceName}'`);
     }
     this.runner = options.runner ?? new ExecFileProbeCommandRunner();
     this.timeoutMs = clampTimeout(options.timeoutMs);
@@ -195,11 +241,25 @@ export class LinuxTcpDestinationProbe {
       };
     }
 
-    const probeArgs = ['-e', TCP_PROBE_SCRIPT, host, String(port), String(this.timeoutMs)];
+    const bound = this.options.interfaceName;
+    if (bound !== undefined && isIP(host) !== 4) {
+      return {
+        ...base,
+        outcome: 'unavailable',
+        latencyMs: 0,
+        code: 'INVALID_HOST',
+        detail: `'${host}' is not an IPv4 literal; an interface-bound probe supports IPv4 only`,
+      };
+    }
+    const binary = bound !== undefined ? (this.options.perlBinary ?? 'perl') : this.nodeBinary;
+    const probeArgs =
+      bound !== undefined
+        ? ['-e', BOUND_TCP_PROBE_SCRIPT, host, String(port), String(this.timeoutMs), bound]
+        : ['-e', TCP_PROBE_SCRIPT, host, String(port), String(this.timeoutMs)];
     const [file, args] =
       this.options.netns !== undefined
-        ? (['ip', ['netns', 'exec', this.options.netns, this.nodeBinary, ...probeArgs]] as const)
-        : ([this.nodeBinary, probeArgs] as const);
+        ? (['ip', ['netns', 'exec', this.options.netns, binary, ...probeArgs]] as const)
+        : ([binary, probeArgs] as const);
 
     const started = Date.now();
     const result = await this.runner.run(file, args, {

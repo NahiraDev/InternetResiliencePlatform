@@ -239,8 +239,29 @@ function mutationArgs(
   if (route.gateway) args.push('via', route.gateway);
   if (route.interfaceName) args.push('dev', route.interfaceName);
   if (route.metric && route.metric !== 0) args.push('metric', String(route.metric));
+  const kernelProtocol = kernelProtocolOf(route);
+  if (kernelProtocol !== undefined) args.push('proto', kernelProtocol);
   if (table !== 'main') args.push('table', table);
   return args;
+}
+
+/**
+ * The kernel route protocol a plan asks the route to be tagged with, when it asks for one.
+ *
+ * Tagging marks a route as IRP's own, so that later code (and an operator reading `ip route`)
+ * can tell it from a route the network manager or the operator installed. A plan without the tag
+ * is applied exactly as before.
+ */
+export function kernelProtocolOf(route: { readonly metadata?: Record<string, unknown> }): string | undefined {
+  const value = route.metadata?.kernelProtocol;
+  return typeof value === 'string' && /^[0-9]{1,3}$/.test(value) ? value : undefined;
+}
+
+/** Whether a raw `ip -j route` entry sits at the route key (prefix, table, metric) of a plan. */
+function atMetric(raw: unknown, metric: number): boolean {
+  if (typeof raw !== 'object' || raw === null) return false;
+  const value = (raw as Record<string, unknown>).metric;
+  return (typeof value === 'number' ? value : 0) === metric;
 }
 
 /**
@@ -288,7 +309,10 @@ function restoreArgsFromRoute(
   if (typeof raw.metric === 'number') args.push('metric', String(raw.metric));
   if (typeof raw.src === 'string') args.push('src', raw.src);
   if (typeof raw.scope === 'string') args.push('scope', raw.scope);
-  if (typeof raw.proto === 'string') args.push('proto', raw.proto);
+  // iproute2's JSON names the field `protocol`; without it a restored route would lose the tag
+  // (`proto dhcp`, or IRP's own) it had before the change.
+  const protocol = typeof raw.protocol === 'string' ? raw.protocol : raw.proto;
+  if (typeof protocol === 'string') args.push('proto', protocol);
   if (table !== 'main') args.push('table', table);
   return args;
 }
@@ -403,6 +427,14 @@ export class LinuxRouteExecutor {
       // Non-JSON output means no route matched (some `ip` versions emit empty).
       rawRoutes = [];
     }
+    // `ip route replace` identifies a route by prefix, table and metric, so when several routes
+    // share the prefix (two uplinks' default routes, for instance) only the one at the planned
+    // metric can be displaced by the apply. The others are neither touched nor part of what a
+    // rollback has to restore; without this a host with two default routes could never be changed.
+    if (rawRoutes.length > 1) {
+      const plannedMetric = plan.selectedPath?.route.metric ?? 0;
+      rawRoutes = rawRoutes.filter((entry) => atMetric(entry, plannedMetric));
+    }
 
     const exists = rawRoutes.length > 0;
     // Check if the captured route can be exactly replayed for rollback.
@@ -492,6 +524,20 @@ export class LinuxRouteExecutor {
           planId: plan.id,
           error: `Pre-mutation state for ${snapshot.target} captured ${snapshot.rawRoutes.length} prior routes; cannot guarantee exact rollback — mutation rejected`,
         };
+      }
+
+      // A tagged plan may replace a route at its key only if that route carries the same tag: a
+      // route the network manager or the operator installed is never overwritten.
+      const wantedProtocol = plan.selectedPath ? kernelProtocolOf(plan.selectedPath.route) : undefined;
+      if (wantedProtocol !== undefined && snapshot.exists) {
+        const existing = snapshot.rawRoutes[0] as Record<string, unknown> | undefined;
+        if (existing?.protocol !== wantedProtocol) {
+          return {
+            ok: false,
+            planId: plan.id,
+            error: `a route that IRP did not install already occupies ${snapshot.target} at metric ${String(plan.selectedPath?.route.metric ?? 0)}; it was left untouched`,
+          };
+        }
       }
 
       const target = targetFor(plan);
@@ -607,6 +653,10 @@ export class LinuxRouteExecutor {
       const r = entry as Record<string, unknown>;
       if (wanted?.gateway && r.gateway !== wanted.gateway) return false;
       if (wanted?.interfaceName && r.dev !== wanted.interfaceName) return false;
+      // Another uplink's route to the same prefix is not this change.
+      if (wanted?.metric && r.metric !== wanted.metric) return false;
+      const wantedProtocol = wanted ? kernelProtocolOf(wanted) : undefined;
+      if (wantedProtocol !== undefined && r.protocol !== wantedProtocol) return false;
       return true;
     });
     if (matches) {
