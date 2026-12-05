@@ -61,7 +61,18 @@ export class CanonicalDecisionProvider implements DecisionProvider {
       await this.subsystem.decide(incidents, context),
       context.compiledIntent,
     );
-    if ((!incidents.length && !context.compiledIntent) || !context.observationSnapshot)
+    const hasObservedEgressFailure =
+      context.observationSnapshot?.observations.some(
+        (observation) =>
+          observation.metric === 'destination_egress_reachable' &&
+          observation.value === false &&
+          typeof observation.metadata.destination === 'string' &&
+          observation.metadata.destination.length > 0,
+      ) ?? false;
+    if (
+      (!incidents.length && !context.compiledIntent && !hasObservedEgressFailure) ||
+      !context.observationSnapshot
+    )
       return candidates;
 
     const pathEvidence = await this.pathFor(context);
@@ -174,13 +185,14 @@ const applyPathEvidence = (
   context: RuntimeContext,
 ): readonly CandidateAction[] => {
   if (!evidence) return candidates;
-  const routeCandidate = candidates.find((candidate) => candidate.intent === 'route_change');
   const metadata = {
     pathEvidence: evidence,
     destination: evidence.destination,
     ...(evidence.selectedPathId ? { pathId: evidence.selectedPathId } : {}),
   };
+
   if (evidence.recommendation !== 'switch') {
+    const routeCandidate = candidates.find((candidate) => candidate.intent === 'route_change');
     return routeCandidate
       ? candidates.map((candidate) =>
           candidate === routeCandidate
@@ -189,43 +201,47 @@ const applyPathEvidence = (
         )
       : candidates;
   }
-  if (routeCandidate) {
-    return candidates.map((candidate) =>
-      candidate === routeCandidate
-        ? {
-            ...candidate,
-            expectedBenefit: Math.max(candidate.expectedBenefit, evidence.expectedBenefit),
-            risk: Math.min(candidate.risk, evidence.risk),
-            confidence: Math.max(candidate.confidence, evidence.confidence),
-            metadata: { ...candidate.metadata, ...metadata },
-          }
-        : candidate,
-    );
-  }
-  const confidence = Math.max(0.01, Math.min(1, evidence.confidence));
-  return [
-    ...candidates,
-    {
-      id: nextId('candidate'),
-      schemaVersion: 1,
-      createdAt: nowIso(),
-      correlationId: context.correlationId,
-      source: 'routing-path-evidence',
-      metadata,
-      intent: 'route_change',
-      expectedBenefit: evidence.expectedBenefit,
-      risk: evidence.risk,
-      confidence,
-      requiredCapabilities: ['route.write'],
-      dependencies: ['route_change', evidence.selectedPathId ?? 'routing'],
-      postconditions: ['route_change verified', 'destination reachable'],
-      verificationRequirements: ['route_change postcondition', 'destination outcome'],
-      rollbackStrategy: 'restore-previous-route',
-      rejectionReasons: [],
-    },
-  ];
-};
 
+  // A positive routing decision is stronger than the subsystem's fallback noop. Keep the
+  // actionable alternatives, but put the route selected by the routing engine first so a
+  // missing advisory model recommendation cannot turn an observed path failure into a noop.
+  const actionableCandidates = candidates.filter((candidate) => candidate.intent !== 'noop');
+  const routeCandidate = actionableCandidates.find((candidate) => candidate.intent === 'route_change');
+  if (routeCandidate) {
+    const updatedRouteCandidate = {
+      ...routeCandidate,
+      expectedBenefit: Math.max(routeCandidate.expectedBenefit, evidence.expectedBenefit),
+      risk: Math.min(routeCandidate.risk, evidence.risk),
+      confidence: Math.max(routeCandidate.confidence, evidence.confidence),
+      metadata: { ...routeCandidate.metadata, ...metadata },
+    };
+    return [
+      updatedRouteCandidate,
+      ...actionableCandidates.filter((candidate) => candidate !== routeCandidate),
+    ];
+  }
+
+  const confidence = Math.max(0.01, Math.min(1, evidence.confidence));
+  const candidate: CandidateAction = {
+    id: nextId('candidate'),
+    schemaVersion: 1,
+    createdAt: nowIso(),
+    correlationId: context.correlationId,
+    source: 'routing-path-evidence',
+    metadata,
+    intent: 'route_change',
+    expectedBenefit: evidence.expectedBenefit,
+    risk: evidence.risk,
+    confidence,
+    requiredCapabilities: ['route.write'],
+    dependencies: ['route_change', evidence.selectedPathId ?? 'routing'],
+    postconditions: ['route_change verified', 'destination reachable'],
+    verificationRequirements: ['route_change postcondition', 'destination outcome'],
+    rollbackStrategy: 'restore-previous-route',
+    rejectionReasons: [],
+  };
+  return [candidate, ...actionableCandidates];
+};
 const withIntentMetadata = (
   candidates: readonly CandidateAction[],
   intent: CompiledIntent | undefined,
