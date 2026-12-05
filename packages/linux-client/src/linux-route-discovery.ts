@@ -125,6 +125,21 @@ export function ipRouteToDiscovered(raw: IpRouteJson): DiscoveredRoute {
   };
 }
 
+function taggedProtocol(route: { readonly metadata?: Readonly<Record<string, unknown>> }): string | undefined {
+  const tag = route.metadata?.['kernelProtocol'];
+  return typeof tag === 'string' && /^[0-9]{1,3}$/.test(tag) ? tag : undefined;
+}
+
+/** True when a kernel route carries the plan's tag and sits at the plan's metric. */
+function atTaggedKey(
+  entry: Readonly<Record<string, unknown>>,
+  expected: { readonly metric?: number },
+  tag: string,
+): boolean {
+  if (String(entry['protocol']) !== tag) return false;
+  return !expected.metric || Number(entry['metric'] ?? 0) === expected.metric;
+}
+
 /**
  * Real Linux route discovery provider.
  *
@@ -146,6 +161,11 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
         ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
       };
       readonly interfaceMonitors?: readonly LinuxRouteInterfaceMonitor[];
+      /**
+       * Drops discovered routes another provider reports instead, so one default route is never
+       * offered twice under two identities.
+       */
+      readonly excludeRoute?: (route: DiscoveredRoute) => boolean;
     } = {},
   ) {}
 
@@ -190,7 +210,10 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
     try {
       const parsed = JSON.parse(result.stdout);
       if (!Array.isArray(parsed)) return [];
-      const routes = parsed.map((entry) => ipRouteToDiscovered(entry as IpRouteJson));
+      const exclude = this.options.excludeRoute;
+      const routes = parsed
+        .map((entry) => ipRouteToDiscovered(entry as IpRouteJson))
+        .filter((route) => !exclude?.(route));
       return await Promise.all(routes.map(async (route) => {
         const monitor = this.options.interfaceMonitors?.find(
           (candidate) => candidate.interfaceName === route.interfaceName,
@@ -272,7 +295,11 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
     // Presence alone is not enough: a pre-existing route through another
     // interface/gateway must not verify a candidate that was meant to use the
     // selected tunnel or uplink. Check every path attribute the plan specified.
+    const tag = taggedProtocol(expected);
     return routes.some((route) => {
+      // A route IRP tagged as its own is verified at its own key: the native route through the
+      // same uplink at another metric must not stand in for it.
+      if (tag !== undefined && !atTaggedKey(route, expected, tag)) return false;
       if (expected.interfaceName !== undefined && route['dev'] !== expected.interfaceName) {
         return false;
       }
@@ -300,8 +327,10 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
     if (!wanted) return false;
     const routes = await this.installedRoutes(plan);
     if (routes === undefined) return false;
+    const tag = taggedProtocol(wanted);
     return !routes.some(
       (entry) =>
+        (tag === undefined || atTaggedKey(entry, wanted, tag)) &&
         (wanted.gateway === undefined || entry['gateway'] === wanted.gateway) &&
         (wanted.interfaceName === undefined || entry['dev'] === wanted.interfaceName),
     );

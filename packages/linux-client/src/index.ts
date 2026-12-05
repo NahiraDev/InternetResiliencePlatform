@@ -265,6 +265,7 @@ export interface LinuxProductionRuntimeOptions {
   readonly canonicalExtensions?: LinuxCanonicalNetworkExtensions;
   readonly wireGuard?: import('./linux-wireguard.js').LinuxWireGuardIntegration;
   readonly gatewaySelection?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['gatewaySelection'];
+  readonly uplinkFailover?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['uplinkFailover'];
   readonly observationProviders?: readonly ObservationProvider[];
   readonly enableGatewaySelection?: boolean;
   readonly scheduler?: Partial<Pick<RuntimeSchedulerConfig, 'cycleIntervalMs' | 'cooldownMs' | 'executionBudgetMs'>>;
@@ -321,6 +322,7 @@ export class LinuxProductionRuntime {
       enableGatewaySelection: options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
       ...(options.wireGuard ? { wireGuard: options.wireGuard } : {}),
       ...(options.gatewaySelection ? { gatewaySelection: options.gatewaySelection } : {}),
+      ...(options.uplinkFailover ? { uplinkFailover: options.uplinkFailover } : {}),
     });
     this.observer = new LinuxObservationProvider(this.controlPlane.connectivity);
     this.composition = options.composition ?? createCanonicalRuntime({
@@ -604,7 +606,7 @@ export async function runLinuxClient(
   const stateDirectory = options.stateDirectory ?? resolveStateDirectory(process.env);
   const destination = destinationConfigurationFromEnvironment(process.env);
   const networking = options.canonicalExtensions?.tunnel
-    ? { errors: [] as string[], wireGuard: undefined, gatewaySelection: undefined }
+    ? { errors: [] as string[], wireGuard: undefined, gatewaySelection: undefined, uplinkFailover: undefined }
     : readLinuxNetworkingEnvironment(process.env);
   // This client fails closed on a requested capability it cannot configure.
   if (networking.errors.length > 0) throw new Error(networking.errors.join('; '));
@@ -624,6 +626,7 @@ export async function runLinuxClient(
     hostAuthorization,
     ...(networking.wireGuard ? { wireGuard: networking.wireGuard } : {}),
     ...(networking.gatewaySelection ? { gatewaySelection: networking.gatewaySelection } : {}),
+    ...(networking.uplinkFailover ? { uplinkFailover: networking.uplinkFailover } : {}),
     enableLiveRouteMutation: hostAuthorization.liveActive,
     executionMode,
     ...(stateDirectory ? { stateDirectory } : {}),
@@ -642,6 +645,7 @@ export * from './route-journal.js';
 export * from './linux-network-control-plane.js';
 export * from './linux-route-executor.js';
 export * from './linux-destination-probe.js';
+export * from './linux-uplink-failover.js';
 export * from './linux-gateway-selection.js';
 
 export * from './linux-observation-provider.js';

@@ -136,6 +136,9 @@ export class RuntimeDaemonHost {
           ...(this.networking.gatewaySelection
             ? { gatewaySelection: this.networking.gatewaySelection }
             : {}),
+          ...(this.networking.uplinkFailover
+            ? { uplinkFailover: this.networking.uplinkFailover }
+            : {}),
           canonicalExtensions: this.canonicalExtensions,
         })
       : undefined;

@@ -536,3 +536,85 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     await daemon.stop('SIGTERM');
   }, 600_000);
 });
+
+/**
+ * Local uplink failover: the host's IPv4 default route moves from an uplink that stopped reaching
+ * the probe target to one that still does. No tunnel and no gateway: only two existing uplinks.
+ */
+describe('daemon uplink failover in a disposable network namespace', () => {
+  const guard = async (skip: () => void): Promise<boolean> => {
+    const support = await detectGatewayEgressLabSupport({ tunnel: false });
+    const reasons = [
+      ...(requested ? [] : ['IRP_GATEWAY_E2E=1 was not set']),
+      ...(isolated() ? [] : ['not inside an empty network namespace (run under `unshare -n`)']),
+      ...(existsSync(DAEMON) ? [] : ['the daemon is not built']),
+      ...(requested && isolated() ? support.reasons : []),
+    ];
+    if (reasons.length === 0) return true;
+    if (required) throw new Error(`required uplink failover E2E cannot run: ${reasons.join('; ')}`);
+    console.warn(`[daemon uplink failover e2e] skipped: ${reasons.join('; ')}`);
+    skip();
+    return false;
+  };
+
+  async function setUpUplinks() {
+    const lab = await createGatewayEgressLab({ dualUplink: true, uplinksOnly: true });
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-uplink-'));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    cleanup.push(() => lab.teardown());
+    await lab.startDestinationListener();
+    const [primary, secondary] = lab.uplinks as [Uplink, Uplink];
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? '',
+      HOME: dir,
+      IRP_RUNTIME_MODE: 'live',
+      IRP_ENABLE_LIVE_ROUTE_MUTATION: 'true',
+      IRP_RUNTIME_ENABLED: '1',
+      IRP_STATE_DIR: join(dir, 'state'),
+      IRP_CONTROL_SOCKET: join(dir, 'run', 'irp.sock'),
+      IRP_UPLINK_FAILOVER_ENABLED: '1',
+      IRP_UPLINK_FAILOVER_INTERFACES: `${primary.interfaceName},${secondary.interfaceName}`,
+      IRP_UPLINK_FAILOVER_PROBE_HOST: lab.destination,
+      IRP_UPLINK_FAILOVER_PROBE_PORT: String(lab.destinationPort),
+      IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS: '2000',
+    };
+    const defaultRoutes = () =>
+      JSON.parse(execFileSync('ip', ['-j', '-4', 'route', 'show', 'default'], { encoding: 'utf8' }) || '[]') as {
+        dev: string;
+        gateway?: string;
+        metric: number;
+        protocol?: string;
+      }[];
+    const preferredDev = () => [...defaultRoutes()].sort((a, b) => a.metric - b.metric)[0]?.dev;
+    return { lab, dir, env, primary, secondary, defaultRoutes, preferredDev };
+  }
+
+  it('moves the default route to the working uplink when the preferred one loses upstream', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env, primary, secondary, defaultRoutes, preferredDev } = await setUpUplinks();
+    expect(preferredDev()).toBe(primary.interfaceName);
+    const daemon = await startDaemon(env);
+    expect((await daemon.health()).configurationErrors).toEqual([]);
+    // Healthy: nothing is changed, and IRP owns no route.
+    await delay(CYCLE_WAIT_MS);
+    expect(defaultRoutes().filter((r) => r.protocol === '250')).toEqual([]);
+
+    // The link and carrier stay up; only the upstream beyond the next hop is gone.
+    await lab.failUpstream(primary.interfaceName);
+    await daemon.until(
+      'the default route to move to the secondary uplink',
+      async () => (preferredDev() === secondary.interfaceName ? true : undefined),
+      4 * CYCLE_WAIT_MS,
+    );
+    const owned = defaultRoutes().find((r) => r.protocol === '250');
+    expect(owned).toMatchObject({ dev: secondary.interfaceName, metric: 10 });
+    // Both native routes are untouched.
+    expect(defaultRoutes().filter((r) => r.protocol !== '250').map((r) => [r.dev, r.metric]).sort()).toEqual(
+      [[primary.interfaceName, 100], [secondary.interfaceName, 200]].sort(),
+    );
+    // Proven from outside: the target is reachable through the host's own routing.
+    expect(await lab.routeGet(lab.destination)).toContain(`dev ${secondary.interfaceName}`);
+    await daemon.stop('SIGTERM');
+  }, 600_000);
+});
+

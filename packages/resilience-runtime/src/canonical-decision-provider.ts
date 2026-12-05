@@ -309,15 +309,32 @@ const decisionType = (intent: CandidateAction['intent'] | undefined): DecisionTy
   }
 };
 
-const preferredIntent = (recommendation: AgentRecommendation): CandidateAction['intent'] | null => {
+/**
+ * A source-only failover cannot change which path a destination takes. When path evidence has
+ * already recommended switching the route to the failing destination, that route change is the
+ * answer to an egress failure, so the diagnosis prefers it over a failover of the active source.
+ */
+const hasRouteSwitchEvidence = (candidates: readonly CandidateAction[]): boolean =>
+  candidates.some(
+    (candidate) =>
+      candidate.intent === 'route_change' &&
+      (candidate.metadata as { pathEvidence?: { recommendation?: string } }).pathEvidence
+        ?.recommendation === 'switch',
+  );
+
+const preferredIntent = (
+  recommendation: AgentRecommendation,
+  candidates: readonly CandidateAction[],
+): CandidateAction['intent'] | null => {
   switch (recommendation.diagnosis) {
     case 'dns_failure':
       return 'dns_switch';
     case 'packet_loss':
     case 'latency_degradation':
       return 'route_change';
-    case 'transport_failure':
     case 'upstream_or_egress_issue':
+      return hasRouteSwitchEvidence(candidates) ? 'route_change' : 'connectivity_failover';
+    case 'transport_failure':
     case 'ipv6_failure':
       return 'connectivity_failover';
     case 'tls_failure':
@@ -349,7 +366,7 @@ const applyRecommendation = (
   recommendation: AgentRecommendation | null,
 ): readonly CandidateAction[] => {
   if (!recommendation || recommendation.confidence < 0.65) return candidates;
-  const preferred = preferredIntent(recommendation);
+  const preferred = preferredIntent(recommendation, candidates);
   if (!preferred) return candidates;
 
   return candidates.map((candidate) =>
@@ -378,7 +395,7 @@ const ensureRecommendedCandidate = (
   context: RuntimeContext,
 ): readonly CandidateAction[] => {
   if (!recommendation || recommendation.confidence < 0.65) return candidates;
-  const preferred = preferredIntent(recommendation);
+  const preferred = preferredIntent(recommendation, candidates);
   if (!preferred || candidates.some((candidate) => candidate.intent === preferred))
     return candidates;
 

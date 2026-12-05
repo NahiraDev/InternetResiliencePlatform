@@ -73,9 +73,16 @@ export class LinuxHostConnectivityProvider implements ConnectivityProvider {
     ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   } | undefined;
 
+  private readonly reachability: ((interfaceName: string) => { readonly reachable: boolean | undefined; readonly checkedAt?: string; readonly latencyMs?: number } | undefined) | undefined;
+
   constructor(options: {
     readonly netns?: string;
     readonly timeoutMs?: number;
+    /**
+     * Measured reachability through one interface (an interface-bound probe). `reachable: false`
+     * makes the interface unhealthy even though the link is up; unknown changes nothing.
+     */
+    readonly reachability?: (interfaceName: string) => { readonly reachable: boolean | undefined; readonly checkedAt?: string; readonly latencyMs?: number } | undefined;
     readonly commandRunner?: {
       run(
         binary: string,
@@ -87,6 +94,7 @@ export class LinuxHostConnectivityProvider implements ConnectivityProvider {
     this.netns = options.netns;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.commandRunner = options.commandRunner;
+    this.reachability = options.reachability;
   }
 
   private async run(args: readonly string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
@@ -201,17 +209,30 @@ export class LinuxHostConnectivityProvider implements ConnectivityProvider {
         ...(gateway ? { gateway } : {}),
         dnsServers,
         capabilities: caps,
-        health: {
-          score: state === 'active' ? 80 : state === 'degraded' ? 40 : 0,
-          status: state === 'active' ? 'healthy' : state === 'degraded' ? 'degraded' : 'unhealthy',
-          checkedAt,
-          source: 'provider',
-          factors: {
-            operstate: iface.operstate,
-            hasIpv4,
-            hasIpv6,
-          },
-        },
+        health: ((): ConnectivityHealth => {
+          const measured = this.reachability?.(iface.ifname!);
+          const unreachable = measured?.reachable === false;
+          return {
+            score: unreachable ? 0 : state === 'active' ? 80 : state === 'degraded' ? 40 : 0,
+            status: unreachable
+              ? 'unhealthy'
+              : state === 'active'
+                ? 'healthy'
+                : state === 'degraded'
+                  ? 'degraded'
+                  : 'unhealthy',
+            checkedAt: measured?.checkedAt ?? checkedAt,
+            source: 'provider',
+            ...(measured?.reachable !== undefined ? { internetReachable: measured.reachable } : {}),
+            ...(measured?.latencyMs !== undefined && !unreachable ? { latencyMs: measured.latencyMs } : {}),
+            factors: {
+              operstate: iface.operstate,
+              hasIpv4,
+              hasIpv6,
+              ...(measured?.reachable !== undefined ? { internetReachable: measured.reachable } : {}),
+            },
+          };
+        })(),
         priority: 50,
         metadata: {
           ifindex: iface.ifindex,
