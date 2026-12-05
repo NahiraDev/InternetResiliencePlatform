@@ -701,6 +701,16 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     if (!(await guard(() => ctx.skip()))) return;
     const { lab, env, primary, secondary, defaultRoutes } = await setUpUplinks();
     const before = JSON.stringify(defaultRoutes());
+
+    // Control measurement: prove that the interface-bound probe and peer listener work before
+    // introducing policy rules. The same probe is repeated after the rules are installed below.
+    const baselineSecondaryProbe = await new LinuxTcpDestinationProbe({
+      port: lab.destinationPort,
+      timeoutMs: 2_000,
+      interfaceName: secondary.interfaceName,
+    }).probe(lab.destination);
+    expect(['connected', 'refused']).toContain(baselineSecondaryProbe.outcome);
+
     // A bound probe names its output interface, so it can be steered by an `oif` rule, whereas the
     // verification of the changed default route is not bound. Bound probes through the secondary
     // succeed; unbound traffic to the target is prohibited, so the new default route cannot be proved.
@@ -744,6 +754,17 @@ describe('daemon uplink failover in a disposable network namespace', () => {
         '-n', `net.ipv4.conf.${secondary.interfaceName}.rp_filter`,
       ]),
       neighbors: diagnostic('ip', ['neigh', 'show', 'dev', secondary.interfaceName]),
+      linkCounters: diagnostic('ip', ['-s', 'link', 'show', 'dev', secondary.interfaceName]),
+      observedPeerAddresses: await lab.observedPeerAddresses(),
+      peerAddresses: await lab.peer(['ip', '-4', '-j', 'addr', 'show']),
+      peerRoutes: await lab.peer(['ip', '-4', 'route', 'show', 'table', 'main']),
+      peerRouteToSecondarySource: await lab.peer(['ip', '-4', 'route', 'get', '10.201.0.1']),
+      peerRules: await lab.peer(['ip', '-4', 'rule', 'show']),
+      peerRpFilterAll: await lab.peer(['sysctl', '-n', 'net.ipv4.conf.all.rp_filter']),
+      peerRpFilterSecondary: await lab.peer(['sysctl', '-n', 'net.ipv4.conf.irpu3.rp_filter']),
+      peerFirewall: await lab.peer(['nft', 'list', 'ruleset']),
+      peerListeningSockets: await lab.peer(['ss', '-ltnp']),
+      peerTcpStates: await lab.peer(['ss', '-tn']),
     };
     expect(['connected', 'refused'], JSON.stringify(secondaryProbeDiagnostics))
       .toContain(secondaryProbe.outcome);
