@@ -531,7 +531,8 @@ export class LinuxRouteExecutor {
       const wantedProtocol = plan.selectedPath ? kernelProtocolOf(plan.selectedPath.route) : undefined;
       if (wantedProtocol !== undefined && snapshot.exists) {
         const existing = snapshot.rawRoutes[0] as Record<string, unknown> | undefined;
-        if (existing?.protocol !== wantedProtocol) {
+        const atKey = Number(existing?.metric ?? 0) === (plan.selectedPath?.route.metric ?? 0);
+        if (atKey && existing?.protocol !== wantedProtocol) {
           return {
             ok: false,
             planId: plan.id,

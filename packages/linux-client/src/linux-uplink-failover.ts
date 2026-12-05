@@ -265,12 +265,7 @@ export class LinuxUplinkFailover {
       await this.measureIfStale();
       const defaults = await this.readDefaults();
       this.defaults = defaults;
-      // IRP only manages the default route when it can win and lose it cleanly: a foreign route at
-      // or below the reserved metric would make the owned route either ineffective or a hijack.
-      const foreign = defaults.filter((route) => !this.isOwned(route) && route.metric <= this.reservedMetric);
-      this.blocker = foreign.length
-        ? `a default route that IRP did not install exists at metric ${String(foreign[0]!.metric)} (via ${foreign[0]!.dev ?? 'unknown'}); the reserved metric ${String(this.reservedMetric)} is not free`
-        : undefined;
+      this.assess(defaults);
       if (this.blocker) return [];
       const checkedAt = new Date(this.now()).toISOString();
       const routes: DiscoveredRoute[] = [];
@@ -327,6 +322,18 @@ export class LinuxUplinkFailover {
 
   async refreshRoutes(): Promise<void> {
     this.defaults = await this.readDefaults();
+    this.assess(this.defaults);
+  }
+
+  /**
+   * IRP only manages the default route when it can win and lose it cleanly: a foreign route at or
+   * below the reserved metric would make the owned route either ineffective or a hijack.
+   */
+  private assess(defaults: readonly KernelDefaultRoute[]): void {
+    const foreign = defaults.filter((route) => !this.isOwned(route) && route.metric <= this.reservedMetric);
+    this.blocker = foreign.length
+      ? `a default route that IRP did not install exists at metric ${String(foreign[0]!.metric)} (via ${foreign[0]!.dev ?? 'unknown'}); the reserved metric ${String(this.reservedMetric)} is not free`
+      : undefined;
   }
 
   status(): UplinkFailoverStatus {

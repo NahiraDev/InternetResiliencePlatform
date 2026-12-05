@@ -174,7 +174,8 @@ jobs:
           # Call the hoisted vitest binary directly: pnpm under sudo drops CI/TTY state and tries to purge node_modules.
           cd packages/linux-client
           sudo env "PATH=$PATH" "HOME=$HOME" CI=true IRP_REQUIRE_NETNS_E2E=1 \
-            ../../node_modules/.bin/vitest run src/linux-chain.e2e.test.ts
+            ../../node_modules/.bin/vitest run src/linux-chain.e2e.test.ts \
+            src/linux-destination-probe.bound.integration.test.ts
 
   linux-gateway-e2e:
     name: Linux gateway end-to-end (daemon, namespaces, required)
@@ -184,7 +185,9 @@ jobs:
     # if any required test is skipped, failed, missing or newly added without being listed in
     # infra/ci/gateway-e2e-required.json, so a green job always means these tests ran.
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # The daemon scenarios wait on real 30 s scheduler cycles: the gateway ones and the local uplink
+    # failover ones (default-route failover, rollback, crash recovery) run one after the other.
+    timeout-minutes: 75
     env:
       PNPM_IGNORE_TTY: "1"
 
@@ -195,7 +198,7 @@ jobs:
       - name: Install namespace and WireGuard tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 wireguard-tools
+          sudo apt-get install -y --no-install-recommends iproute2 wireguard-tools nftables perl-base
 
       - name: Select the WireGuard implementation (kernel preferred)
         id: wg

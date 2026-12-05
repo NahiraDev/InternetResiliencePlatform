@@ -26,6 +26,15 @@ const hasNetAdmin = (() => {
 const hasTools =
   ['/usr/bin/ip', '/bin/ip', '/usr/sbin/ip', '/sbin/ip'].some(existsSync) &&
   ['/usr/bin/perl', '/bin/perl'].some(existsSync);
+const required = process.env.IRP_REQUIRE_NETNS_E2E === '1';
+// With the requirement set, an environment that cannot run this is a failure, never a skip.
+if (required && !(hasNetAdmin && hasTools)) {
+  describe('interface-bound TCP probe (real namespaces)', () => {
+    it('has the privileges and tools it requires', () => {
+      throw new Error('IRP_REQUIRE_NETNS_E2E=1 but CAP_NET_ADMIN, ip or perl is missing');
+    });
+  });
+}
 const privileged = hasNetAdmin && hasTools ? describe : describe.skip;
 
 const ip = (args: string[]) => run('ip', args, { timeout: 5_000 });

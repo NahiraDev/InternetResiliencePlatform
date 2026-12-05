@@ -341,6 +341,9 @@ export async function createGatewayEgressLab(
     await quietly('ip', ['link', 'del', 'dev', tunnelInterface]);
     await quietly('ip', ['link', 'del', 'dev', underlayInterface]);
     await quietly('ip', ['link', 'del', 'dev', SECOND_UPLINK.client]);
+    // A daemon that applied its kill switch leaves the table behind by design; the lab owns this
+    // namespace, so it must not outlive the lab and block the next scenario's traffic.
+    await quietly('nft', ['delete', 'table', 'inet', 'irp_killswitch']);
     await removeDirectory(workDirectory, { recursive: true, force: true });
   };
 
