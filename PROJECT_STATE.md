@@ -3,11 +3,11 @@
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
 **Product status:** prerelease / developer-preview; not production-certified.  
-**Reviewed main commit:** `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (merge of PR #576).  
-**Last state reconciliation:** 2026-12-04.  
-**Latest relevant merged work:** PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
+**Reviewed main commit:** `b50ea2d8497d412d137d7a309709355cbe2fb06d` (merge of PR #577, docs/canonical-product-goals-and-agent-handoff).  
+**Last state reconciliation:** 2026-12-05.  
+**Latest relevant merged work:** PR #577 (canonical product goals, source-of-truth hierarchy, agent handoff docs), PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
 **Open execution trackers:** #272, #323, #410, #411, #463.  
-**Current documentation work:** branch `docs/canonical-product-goals-and-agent-handoff` (this PR when opened).
+**Current documentation work:** none active (PR #577 merged).
 
 ## 1. Product goal and delivery priority
 
@@ -68,8 +68,9 @@ The following statements describe source and automated test/CI evidence present 
 
 ### CI and repository checks
 
-- PR #576 was merged to main as commit `01bab7cb7e196cc538ebc1d81c248d65da0dfca4`.
-- The repository owner reports that all required CI checks for the latest PR are green except Vercel checks, which are outside the current Linux delivery scope. Do not spend this workstream changing Vercel unless the owner explicitly reprioritizes it.
+- PR #576 was merged to main as commit `01bab7cb7e196cc538ebc1d81c248d65da0dfca4`.  
+- PR #577 (docs reconciliation) was merged as `b50ea2d8497d412d137d7a309709355cbe2fb06d`.  
+- The repository owner reports that all required CI checks for the latest implementation PR (#576) are green except Vercel checks, which are outside the current Linux delivery scope. Do not spend this workstream changing Vercel unless the owner explicitly reprioritizes it.
 - A green CI result proves only the checks actually executed. It does not prove physical hardware behavior, real provider capacity, kernel WireGuard behavior on every target, production deployment health or release certification.
 - Always re-check exact-SHA checks before a new merge or release; do not copy old green results to a new head SHA.
 

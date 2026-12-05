@@ -4,15 +4,15 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 ## Current baseline
 
-- Repository: `NahiraDev/InternetResiliencePlatform`
-- Default branch: `main`
-- Reviewed main SHA: `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (PR #576 merge)
-- Product status: prerelease / developer-preview; not production-certified.
-- Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
-- Canonical production orchestration authority: `@irp/resilience-runtime`.
-- Latest merged slices: PR #575 (read-only Linux MPTCP readiness/endpoint observation), PR #576 (real shared-capacity evidence admission and fail-closed egress verification).
-- Current documentation reconciliation: branch `docs/canonical-product-goals-and-agent-handoff`.
-- Open master/workstream trackers: #272, #323, #410, #411, #463.
+- Repository: `NahiraDev/InternetResiliencePlatform`  
+- Default branch: `main`  
+- Reviewed main SHA: `b50ea2d8497d412d137d7a309709355cbe2fb06d` (PR #577 docs merge)  
+- Product status: prerelease / developer-preview; not production-certified.  
+- Immediate delivery target: real Linux Full Client, Debian 13 reference platform.  
+- Canonical production orchestration authority: `@irp/resilience-runtime`.  
+- Latest merged slices: PR #577 (canonical product goals and agent handoff docs), PR #575 (read-only Linux MPTCP readiness/endpoint observation), PR #576 (real shared-capacity evidence admission and fail-closed egress verification).  
+- Current documentation reconciliation: none (PR #577 merged).  
+- Open master/workstream trackers: #272, #323, #410, #411, #463.  
 - Vercel checks are not part of the current Linux delivery priority; do not spend implementation time on them unless explicitly reprioritized.
 
 ## Current priority order
@@ -54,6 +54,4 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Documentation normalization: `docs/canonical-product-goals-and-agent-handoff`.
-- Scope: canonical product goals, source-of-truth hierarchy, current project state, agent startup protocol and documentation navigation.
-- This documentation PR must not alter runtime code, tests, release settings or deployment configuration.
+- None. Next work must be selected from live issues (#323 Linux soak, #463 real egress, #410/#411 durable stores) after inspecting current main, open PRs and exact-SHA CI.
