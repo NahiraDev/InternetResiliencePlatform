@@ -23,6 +23,7 @@ import {
   type GatewayEgressLab,
 } from '@irp/linux-client/dist/gateway-egress-lab.js';
 import { controlRequest } from '@irp/resilience-runtime';
+import { LinuxTcpDestinationProbe } from '@irp/linux-client/dist/linux-destination-probe.js';
 
 const DAEMON = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'index.js');
 const requested = process.env.IRP_GATEWAY_E2E === '1';
@@ -141,7 +142,71 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
       }
     };
     await tryJson('GET /v1/gateway', '/v1/gateway');
-    await tryJson('GET /v1/decisions (last 3)', '/v1/decisions');
+    try {
+      const current = await health();
+      const uplink = (current as Health & { uplinkFailover?: Record<string, unknown> }).uplinkFailover;
+      parts.push(`--- runtime scheduler: ${JSON.stringify(current.scheduler)}`);
+      parts.push(`--- runtime authorization: ${JSON.stringify((current as Health & { authorization?: unknown }).authorization)}`);
+      parts.push(`--- uplink failover status: ${JSON.stringify(uplink)}`);
+    } catch (error) {
+      parts.push(`--- runtime health: unavailable (${error instanceof Error ? error.message : String(error)})`);
+    }
+    try {
+      const records = await get<Decision[]>('/v1/decisions');
+      const projected = records.slice(-10).map((record) => {
+        const value = record as Record<string, any>;
+        const observations = value.observations?.observations ?? [];
+        return {
+          id: value.id,
+          correlationId: value.correlationId,
+          outcome: value.outcome,
+          runtimeStateBefore: value.runtimeStateBefore,
+          runtimeStateAfter: value.runtimeStateAfter,
+          egressObservations: observations
+            .filter((entry: Record<string, any>) =>
+              ['destination_egress_reachable', 'quality_score', 'internet_connectivity'].includes(entry.metric),
+            )
+            .map((entry: Record<string, any>) => ({
+              metric: entry.metric,
+              value: entry.value,
+              status: entry.status,
+              source: entry.source,
+              metadata: entry.metadata,
+              freshnessMs: entry.freshnessMs,
+            })),
+          incidents: (value.incidents ?? []).map((incident: Record<string, any>) => ({
+            rootCause: incident.rootCause,
+            classification: incident.classification,
+            confidence: incident.confidence,
+            evidence: incident.evidence,
+          })),
+          candidates: (value.candidates ?? []).map((candidate: Record<string, any>) => ({
+            intent: candidate.intent,
+            source: candidate.source,
+            confidence: candidate.confidence,
+            expectedBenefit: candidate.expectedBenefit,
+            risk: candidate.risk,
+            metadata: candidate.metadata,
+            rejectionReasons: candidate.rejectionReasons,
+          })),
+          selectedPlan: value.selectedPlan
+            ? {
+                intent: value.selectedPlan.selectedAction?.intent,
+                metadata: value.selectedPlan.selectedAction?.metadata,
+                rejectionReasons: value.selectedPlan.rejectionReasons,
+                policyResult: value.selectedPlan.policyResult,
+              }
+            : null,
+          validation: value.validation,
+          execution: value.executionResult,
+          verification: value.verificationResult,
+          recovery: value.recoveryResult,
+        };
+      });
+      parts.push(`--- recent runtime decisions: ${JSON.stringify(projected)}`);
+    } catch (error) {
+      parts.push(`--- runtime decisions: unavailable (${error instanceof Error ? error.message : String(error)})`);
+    }
     for (const [file, args] of [
       ['ip', ['-br', 'addr']],
       ['ip', ['route']],
@@ -646,8 +711,38 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       for (const args of [['rule', 'del', 'priority', '10'], ['rule', 'del', 'priority', '50']])
         spawnSync('ip', args);
     });
+
+    // Prove the fault-injection rules before involving IRP. The interface-bound secondary probe
+    // must reach the listener, while ordinary destination traffic must be rejected by the
+    // explicit prohibit rule. This prevents a broken test topology from masquerading as a
+    // successful fail-closed rollback.
+    const secondaryProbe = await new LinuxTcpDestinationProbe({
+      port: lab.destinationPort,
+      timeoutMs: 2_000,
+      interfaceName: secondary.interfaceName,
+    }).probe(lab.destination);
+    expect(['connected', 'refused']).toContain(secondaryProbe.outcome);
+    const unboundProbe = await new LinuxTcpDestinationProbe({
+      port: lab.destinationPort,
+      timeoutMs: 2_000,
+    }).probe(lab.destination);
+    expect(unboundProbe).toMatchObject({ outcome: 'error', code: 'EACCES' });
+
     const daemon = await startDaemon(env);
     await lab.failUpstream(primary.interfaceName);
+    // Confirm only the preferred underlay is broken; the secondary is still independently usable.
+    const primaryAfterFailure = await new LinuxTcpDestinationProbe({
+      port: lab.destinationPort,
+      timeoutMs: 2_000,
+      interfaceName: primary.interfaceName,
+    }).probe(lab.destination);
+    expect(['timeout', 'unreachable', 'error']).toContain(primaryAfterFailure.outcome);
+    const secondaryAfterFailure = await new LinuxTcpDestinationProbe({
+      port: lab.destinationPort,
+      timeoutMs: 2_000,
+      interfaceName: secondary.interfaceName,
+    }).probe(lab.destination);
+    expect(['connected', 'refused']).toContain(secondaryAfterFailure.outcome);
     await daemon.until(
       'a route change that failed verification',
       async () =>
