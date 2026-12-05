@@ -174,7 +174,14 @@ export class LinuxUplinkFailover {
       const previous = this.states.get(name)!;
       // A probe that could not run says nothing about the uplink; keep what is known.
       if (result.outcome === 'unavailable') {
-        this.states.set(name, { ...previous, outcome: 'unavailable', checkedAt, ...(result.code ? { code: result.code } : {}) });
+        // An unavailable probe invalidates stale reachability; it is not evidence that the path is healthy.
+        this.states.set(name, {
+          ...previous,
+          reachable: undefined,
+          outcome: 'unavailable',
+          checkedAt,
+          ...(result.code ? { code: result.code } : {}),
+        });
         continue;
       }
       const connected = result.outcome === 'connected';
@@ -271,8 +278,10 @@ export class LinuxUplinkFailover {
       const routes: DiscoveredRoute[] = [];
       for (const uplink of this.options.uplinks) {
         const gateway = this.gatewayOf(defaults, uplink);
-        if (!gateway) continue;
-        const down = this.states.get(uplink)?.reachable === false;
+        const measurement = this.states.get(uplink);
+        // Unknown reachability is not a healthy candidate; wait for a conclusive bound probe.
+        if (!gateway || measurement?.reachable === undefined) continue;
+        const down = measurement.reachable === false;
         routes.push({
           id: this.routeIdFor(uplink),
           destination: 'default',
@@ -390,7 +399,7 @@ export class LinuxUplinkFailover {
             metadata: {
               uplink: active,
               egressTarget: `${this.options.probeHost}:${String(this.options.probePort)}`,
-              ...(reachable ? {} : { destination: 'default' }),
+              ...(reachable ? {} : { destination: '0.0.0.0/0' }),
             },
             category: 'connectivity',
             metric: 'destination_egress_reachable',

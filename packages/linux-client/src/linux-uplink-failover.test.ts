@@ -66,6 +66,22 @@ describe('LinuxUplinkFailover', () => {
     expect(failover.measurementFor('eth0')?.reachable).toBeUndefined();
   });
 
+  it('does not offer an uplink whose probe becomes unavailable after a prior success', async () => {
+    let eth0: TcpProbeResult['outcome'] = 'connected';
+    const { failover, tick } = build({ results: { eth0: () => eth0 } });
+    await failover.measure();
+    expect(failover.measurementFor('eth0')?.reachable).toBe(true);
+
+    eth0 = 'unavailable';
+    tick(5_001);
+    await failover.measure();
+
+    expect(failover.measurementFor('eth0')?.reachable).toBeUndefined();
+    const routes = await failover.routeProvider.discoverRoutes({} as never);
+    expect(routes.some((route) => route.interfaceName === 'eth0')).toBe(false);
+    expect(routes.some((route) => route.interfaceName === 'eth1')).toBe(true);
+  });
+
   it('offers one tagged candidate per uplink at the reserved metric, with the configured order as tie-break', async () => {
     const { failover } = build({});
     const routes = await failover.routeProvider.discoverRoutes({} as never);
@@ -113,7 +129,7 @@ describe('LinuxUplinkFailover', () => {
     eth0 = 'timeout';
     await failover.observationProvider.collect(ctx);
     const down = await failover.observationProvider.collect(ctx);
-    expect(down.observations[0]).toMatchObject({ value: false, metadata: { destination: 'default', uplink: 'eth0' } });
+    expect(down.observations[0]).toMatchObject({ value: false, metadata: { destination: '0.0.0.0/0', uplink: 'eth0' } });
   });
 });
 
