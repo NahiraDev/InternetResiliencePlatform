@@ -195,6 +195,10 @@ const sampler = setInterval(async () => {
 // preferred uplink AND 120 s on the current IRP-owned route (a restart opens a fresh dwell window).
 const FAILBACK_THRESHOLD = 3;
 const FAILBACK_DWELL_MS = 120_000;
+// A route that has just appeared in the kernel may still be an applied-but-uncommitted transaction;
+// killing the daemon then is the documented interrupted-transaction case (rolled back at startup), not
+// a crash of a committed route. Let the verification and commit finish before every deliberate kill.
+const COMMIT_SETTLE_MS = 20_000;
 const FAILBACK_RETURN_BUDGET_MS = 4 * CYCLE_MS + 30_000;
 const failbackReport = {
   evidenceLevel:
@@ -302,6 +306,7 @@ async function failbackScenario() {
     () => (ownedOn(backup) ? true : undefined),
     FAILOVER_BUDGET_MS,
   );
+  await delay(COMMIT_SETTLE_MS);
   await killDaemon();
   const routeBefore = JSON.stringify(owned());
   startDaemon();
@@ -351,6 +356,7 @@ async function failbackScenario() {
   );
 
   // C. The returned route survives a crash, and nothing foreign was touched.
+  await delay(COMMIT_SETTLE_MS);
   await killDaemon();
   const returned = JSON.stringify(owned());
   startDaemon();
