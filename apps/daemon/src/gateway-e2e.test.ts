@@ -892,7 +892,28 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       metric: 10,
     });
     expect(await lab.routeGet(lab.destination)).toContain(`dev ${primary.interfaceName}`);
-    expect((await routeChangesApplied(daemon)).length).toBeGreaterThanOrEqual(2);
+    const decisions = await daemon.decisions();
+    const appliedRouteChanges = decisions.filter((decision) => intentOf(decision) === 'route_change' && decision.outcome === 'success');
+    const decisionAudit = decisions.map((decision) => {
+      const record = decision as Decision & {
+        executionResult?: { status?: string };
+        verificationResult?: { status?: string };
+        recoveryResult?: { status?: string };
+        selectedPlan?: { selectedAction?: { source?: string } };
+      };
+      return {
+        outcome: record.outcome,
+        intent: intentOf(record),
+        actionSource: record.selectedPlan?.selectedAction?.source,
+        execution: record.executionResult?.status,
+        verification: record.verificationResult?.status,
+        recovery: record.recoveryResult?.status,
+      };
+    });
+    expect(
+      appliedRouteChanges.length,
+      `expected two verified route-change decisions; audit=${JSON.stringify(decisionAudit)}`,
+    ).toBeGreaterThanOrEqual(2);
     const health = (await daemon.health()) as UplinkHealth;
     expect(health.uplinkFailover).toMatchObject({
       configured: true,
