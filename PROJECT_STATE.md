@@ -3,11 +3,11 @@
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
 **Product status:** prerelease / developer-preview; not production-certified.  
-**Reviewed main commit:** `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (merge of PR #576).  
-**Last state reconciliation:** 2026-12-04.  
-**Latest relevant merged work:** PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
+**Reviewed main commit:** `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (squash merge of PR #578).  
+**Last state reconciliation:** 2026-12-06.  
+**Latest relevant merged work:** PR #578 (Linux host IPv4 default-route uplink failover, namespace-verified; no failback/IPv6/hardware evidence), PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
 **Open execution trackers:** #272, #323, #410, #411, #463.  
-**Current documentation work:** branch `docs/canonical-product-goals-and-agent-handoff` (this PR when opened).
+**Current documentation work:** none active (previous docs PR merged).
 
 ## 1. Product goal and delivery priority
 
@@ -52,6 +52,13 @@ The following statements describe source and automated test/CI evidence present 
 - Live mode remains opt-in and authorization-gated. Status must distinguish requested/configured/selected/connected/committed/operational state and report blockers.
 - Gateway/tunnel behavior is not a claim that full-tunnel routing, arbitrary remote relay discovery, or every host mutation is available.
 
+### Linux uplink failover (PR #578)
+
+- Host IPv4 default-route failover between two existing uplinks is implemented and verified in disposable network namespaces (`docs/operations/linux-uplink-failover.md`).
+- Uses interface-bound TCP probes, reserved-metric routes tagged proto 250, transactional apply/verify/rollback, and daemon E2E scenarios covering failover, rollback on failed verification, crash recovery, foreign-route refusal and link-down no-op.
+- Explicit non-goals: no failback, no IPv6, no NetworkManager interaction, no physical-uplink or hardware evidence, no tunnels/gateways/MPTCP/external egress.
+- Still PARTIAL until real multi-interface hardware evidence and additional policy (failback, IPv6) exist.
+
 ### Gateway capacity and egress evidence (PR #576)
 
 - Gateway metadata can carry a validated service-capacity profile with freshness, throughput class, quota, terms, trust, failure domain and evidence provenance.
@@ -68,8 +75,8 @@ The following statements describe source and automated test/CI evidence present 
 
 ### CI and repository checks
 
-- PR #576 was merged to main as commit `01bab7cb7e196cc538ebc1d81c248d65da0dfca4`.
-- The repository owner reports that all required CI checks for the latest PR are green except Vercel checks, which are outside the current Linux delivery scope. Do not spend this workstream changing Vercel unless the owner explicitly reprioritizes it.
+- PR #578 was merged to main as commit `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676`.
+- Required Linux CI checks (gateway E2E, network-namespace, Debian package/install, architecture, dependency review, etc.) were green on the exact head SHA before merge. Vercel checks failed due to free-tier rate limits and remain outside the current Linux delivery scope.
 - A green CI result proves only the checks actually executed. It does not prove physical hardware behavior, real provider capacity, kernel WireGuard behavior on every target, production deployment health or release certification.
 - Always re-check exact-SHA checks before a new merge or release; do not copy old green results to a new head SHA.
 
