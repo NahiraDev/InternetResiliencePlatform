@@ -162,3 +162,119 @@ jobs:
       - name: Remove the test machine
         if: always()
         run: docker rm -f irp
+
+  soak:
+    name: Packaged daemon runtime soak (namespace)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The daemon under test is the unpacked .deb from the build job. The checkout provides only the
+    # namespace lab and the control-socket client the harness uses; evidence level is a disposable
+    # namespace, not physical hardware (see docs/release/linux-release-candidate.md).
+    env:
+      PNPM_IGNORE_TTY: '1'
+      IRP_SOAK_MINUTES: '15'
+      IRP_SOAK_ROUNDS_MIN: '3'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install namespace tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 perl-base nftables
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the namespace lab and control client
+        run: pnpm turbo run build --filter=@irp/linux-client... --filter=@irp/resilience-runtime...
+
+      - name: Download and unpack the package
+        uses: actions/download-artifact@v8
+        with:
+          name: irp-daemon-deb-${{ github.sha }}
+          path: artifact
+
+      - name: Verify checksum and unpack
+        run: |
+          set -euo pipefail
+          (cd artifact && sha256sum -c irp-daemon_*.deb.sha256)
+          mkdir unpacked
+          dpkg-deb -x artifact/irp-daemon_*.deb unpacked
+          test -f unpacked/usr/lib/irp/daemon/dist/index.js
+
+      - name: Run the soak in an isolated network namespace
+        run: |
+          sudo env "PATH=$PATH" \
+            IRP_SOAK_MINUTES="$IRP_SOAK_MINUTES" IRP_SOAK_ROUNDS_MIN="$IRP_SOAK_ROUNDS_MIN" \
+            IRP_SOAK_DAEMON="$PWD/unpacked/usr/lib/irp/daemon/dist/index.js" \
+            IRP_SOAK_REPORT="$RUNNER_TEMP/soak-report.json" \
+            unshare -n "$(command -v node)" scripts/soak-linux-daemon.mjs
+
+      - name: Upload the soak report
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: irp-daemon-soak-report-${{ github.sha }}
+          path: ${{ runner.temp }}/soak-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Owner action only: run this workflow manually from an existing version tag. It never runs for pull
+  # requests or pushes. Every gate above must pass; the result is a DRAFT prerelease that stays invisible
+  # until the owner publishes it. The multi-platform `IRP Release` workflow is independent.
+  draft-release:
+    name: Attach the verified package to a draft prerelease
+    needs: [build, accept, soak]
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Require a version tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+      - name: Download the verified package
+        uses: actions/download-artifact@v8
+        with:
+          name: irp-daemon-deb-${{ github.sha }}
+          path: assets
+
+      - name: Verify and write the release checksums
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          sha256sum -c irp-daemon_*.deb.sha256
+          rm -f accept-linux-daemon-deb.sh accept-gateway-lab.mjs
+          sha256sum irp-daemon_*.deb > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -l
+
+      - name: Create the draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "IRP Linux $RELEASE_TAG (Debian 13 release candidate)" \
+            --draft --prerelease --verify-tag \
+            --notes "Debian 13 amd64 release candidate. Verify with sha256sum -c SHA256SUMS.txt. See docs/release/linux-release-candidate.md for evidence, limits and open blockers. Not production-certified."
