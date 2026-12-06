@@ -47,6 +47,10 @@ Evidence level is stated for each row. CI rows are exact-SHA GitHub Actions resu
 | Operator recovery (status, revert, resume)                                                                               | gateway operator tests and the acceptance job                                                                                         | CI                                                                                                                 |
 | **Sustained runtime soak of the packaged daemon**                                                                        | `scripts/soak-linux-daemon.mjs`, CI job _Packaged daemon runtime soak (namespace)_ (15 min, ≥3 rounds, uploads `soak-report.json`)    | CI, namespace                                                                                                      |
 
+### Controlled failback scenario (opt-in, namespace)
+
+After the default rounds, the same soak restarts the packaged daemon with `IRP_UPLINK_FAILBACK_ENABLED=1` (3 consecutive probes, 120 s dwell) and checks, in one bounded scenario of about 11 minutes: failure of the preferred uplink moves the IRP-owned default route to the secondary; the route does **not** return while the dwell gate is open even though the preferred uplink is healthy; it returns only after the dwell gate; after a `SIGKILL` and restart while on the secondary the committed route is unchanged and does not move to a failed preferred uplink; after recovery it does not return before the probe gate is satisfied; the returned route survives another `SIGKILL`; there is never more than one IRP-owned default route and no foreign default route changes. The results are in the `failback` block of `soak-report.json`, labelled network-namespace evidence, not physical hardware acceptance.
+
 ### Local soak run (packaged daemon, this change)
 
 The daemon unpacked from a locally built `.deb` ran under `unshare -n` against the dual-uplink lab for **30 minutes**: 13 rounds of _uplink loses upstream → default route moved and verified → upstream restored → `SIGKILL` → restart_, with health, RSS and file descriptors sampled every 10 s.

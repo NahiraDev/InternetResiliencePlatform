@@ -167,10 +167,11 @@ jobs:
     name: Packaged daemon runtime soak (namespace)
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     # The daemon under test is the unpacked .deb from the build job. The checkout provides only the
     # namespace lab and the control-socket client the harness uses; evidence level is a disposable
-    # namespace, not physical hardware (see docs/release/linux-release-candidate.md).
+    # namespace, not physical hardware (see docs/release/linux-release-candidate.md). After the default
+    # rounds the harness runs one bounded opt-in controlled-failback scenario (about 11 minutes).
     env:
       PNPM_IGNORE_TTY: '1'
       IRP_SOAK_MINUTES: '15'
