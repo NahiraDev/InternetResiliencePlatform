@@ -160,7 +160,6 @@ describe('controlled uplink failback', () => {
     });
 
     tick(30_000);
-    await failover.measure();
     await failover.routeProvider.discoverRoutes({} as never);
     expect(failover.status().failback).toMatchObject({
       eligible: false,
@@ -237,7 +236,6 @@ describe('controlled uplink failback', () => {
       failback: { successThreshold: 2, minDwellMs: 0 },
     });
     await foreign.failover.routeProvider.discoverRoutes({} as never);
-    await foreign.failover.measure();
     expect(foreign.failover.status().failback).toMatchObject({
       enabled: true,
       eligible: false,
