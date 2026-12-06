@@ -1,0 +1,86 @@
+# Linux Release Candidate — Debian 13 (amd64)
+
+**Status:** release candidate path for the first real Linux release. **Prerelease / developer preview; not production-certified.** Nothing here is tagged or published. Tagging, publishing and any production claim need the repository owner's explicit approval.
+
+Base: `main` at `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (PR #578) plus the change that adds the runtime soak and the draft-release job (this document's PR). Re-check exact-SHA CI for any later head before relying on this page.
+
+## The artifact
+
+| Item            | Value                                                                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Package         | `irp-daemon_<version>_amd64.deb` (version defaults to `0.3.0~prerelease`; set `IRP_DAEMON_VERSION` at build time)                           |
+| Built by        | `scripts/build-linux-daemon-deb.sh`, in a `debian:13` container (`.github/workflows/linux-daemon-package.yml`, job _Build irp-daemon .deb_) |
+| Reproducibility | CI rebuilds from a second checkout path and requires a byte-identical `.deb` (`cmp`)                                                        |
+| Checksums       | `<package>.deb.sha256` from the build; the release path additionally writes `SHA256SUMS.txt` and re-verifies it                             |
+| Contents        | Self-contained daemon and CLI trees (no source checkout, no workspace symlinks), `irp-daemon.service`, `/etc/irp/irp.env`, `/usr/bin/irp`   |
+
+The installed daemon runs as the dedicated non-root `irp` account with only `CAP_NET_ADMIN`. It starts in observe/safe mode; live route mutation and gateway mode are never enabled by the package.
+
+## Install, upgrade, remove
+
+```bash
+sha256sum -c SHA256SUMS.txt
+sudo apt install ./irp-daemon_*_amd64.deb      # resolves iproute2, wireguard-tools, ... from Debian
+sudo systemctl status irp-daemon
+irp status                                      # control socket; no network port by default
+sudo apt install ./irp-daemon_<newer>_amd64.deb # upgrade: keeps /etc/irp/irp.env and credentials
+sudo apt remove irp-daemon                      # stops the service; configuration kept
+sudo apt purge irp-daemon                       # purge; check /etc/irp and /var/lib/irp afterwards
+```
+
+Operation, configuration and uninstall details: [Linux end-user guide](../operations/linux-enduser-guide.md). Recovery: [Recovery and rollback](../operations/recovery.md) and [Uplink failover](../operations/linux-uplink-failover.md) (operator recovery of IRP's own route).
+
+## Verified evidence
+
+Evidence level is stated for each row. CI rows are exact-SHA GitHub Actions results and only prove the checks that ran.
+
+| Release requirement                                                                                                      | Evidence                                                                                                                              | Level                                                                                                              |
+| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Package builds, is inspectable and reproducible                                                                          | _Build irp-daemon .deb_                                                                                                               | CI, Debian 13 container                                                                                            |
+| Clean install with no source checkout, dedicated account, enabled unit, healthy daemon, status via CLI                   | _Clean Debian 13 install under systemd_ (`scripts/accept-linux-daemon-deb.sh`, `IRP_ACCEPT_REQUIRE_SYSTEMD=1`)                        | CI, real systemd in a privileged container                                                                         |
+| systemd lifecycle: start, stop, restart, enable; no active service left after removal                                    | same job                                                                                                                              | CI, container                                                                                                      |
+| Crash recovery: `SIGKILL` under systemd, same gateway and kernel state recovered                                         | same job (gateway section)                                                                                                            | CI, namespace lab                                                                                                  |
+| Upgrade keeps `irp.env` and credential, restarts the daemon, gateway recovers; upgrade over the earlier symlinked layout | same job                                                                                                                              | CI, namespace lab                                                                                                  |
+| Removal and reinstall leave no broken paths and keep `irp.env`; purge completes                                          | same job (purge's effect on `/etc/irp` and state is not asserted by the job)                                                          | CI, container                                                                                                      |
+| Kernel/network behavior: route, tunnel, destination verification, rollback, interrupted-transaction recovery             | _Linux network-namespace end-to-end chain_, _Linux gateway end-to-end (daemon, namespaces, required)_ with the required-test manifest | CI, disposable namespaces; WireGuard is kernel when the runner has the module, otherwise a labelled userspace shim |
+| Local uplink failover between two existing uplinks (default route), verified rollback, restart recovery                  | six daemon scenarios in `apps/daemon/src/gateway-e2e.test.ts`, listed in `infra/ci/gateway-e2e-required.json`                         | CI, namespaces only; IPv4; no failback                                                                             |
+| Operator recovery (status, revert, resume)                                                                               | gateway operator tests and the acceptance job                                                                                         | CI                                                                                                                 |
+| **Sustained runtime soak of the packaged daemon**                                                                        | `scripts/soak-linux-daemon.mjs`, CI job _Packaged daemon runtime soak (namespace)_ (15 min, ≥3 rounds, uploads `soak-report.json`)    | CI, namespace                                                                                                      |
+
+### Local soak run (packaged daemon, this change)
+
+The daemon unpacked from a locally built `.deb` ran under `unshare -n` against the dual-uplink lab for **30 minutes**: 13 rounds of _uplink loses upstream → default route moved and verified → upstream restored → `SIGKILL` → restart_, with health, RSS and file descriptors sampled every 10 s.
+
+- 13 of 13 failovers completed (worst 53.3 s, bounded by the fixed 30 s scheduler cycle and debounce).
+- After every restart the committed route was unchanged; the route never moved back without a cause; never more than one IRP-owned default route.
+- 0 scheduler failures; 0 violations. RSS 118 MB → at most 133 MB; open file descriptors 96 → at most 97 (no growth trend over the run).
+- Kernel 6.18 sandbox, Node 24; plain veth uplinks.
+
+This is **namespace evidence, not hardware**. The harness refuses to run outside an isolated namespace so it cannot disturb a real network.
+
+## Not verified: genuine remaining blockers
+
+### Release blockers (cannot be closed from CI or a sandbox)
+
+1. **Physical Debian 13 amd64 acceptance** (#323): clean install, reboot persistence, restart after failure, real interface/route/DNS discovery, upgrade and removal on a real device, as required by [Debian device acceptance](debian-device-acceptance.md). Needs hardware and a person.
+2. **Real uplink failure behavior** (#323): cable/link loss, Wi-Fi/Ethernet/tethered uplinks and NetworkManager/systemd-networkd interaction on the same device.
+3. **Hardware soak**: a long run on the target device. The namespace soak above is not a substitute.
+4. **Kernel WireGuard on the target kernel** if the gateway path is part of the release. CI uses the kernel module only when the runner provides it; check the _Select the WireGuard implementation_ step of the exact-SHA run.
+5. **Owner decisions**: version number, tag, and publishing the draft release. The draft path below never publishes.
+
+### Post-release capabilities (do not block a Linux prerelease)
+
+- Real authorized egress source and one-click provisioning (#463): no real provider, entitlement or byte metering exists; not claimed.
+- Durable PostgreSQL for the hosted API (#410) and its production infrastructure (#411): hosted API only, not the Linux daemon; needs owner-approved infrastructure.
+- DNS mutation under `User=irp` (requires root or an explicit polkit design); remains fail-closed.
+- IPv6 and failback for local uplink failover; active MPTCP; `arm64`.
+- Production certification.
+
+## Producing the release candidate (owner action)
+
+1. Merge the change (owner approval).
+2. Create the version tag (owner). The existing `v0.3.0` tag was never released; choose deliberately.
+3. Run the **Linux Daemon Package** workflow manually (`.github/workflows/linux-daemon-package.yml`, _Run workflow_) _with the tag selected as the ref_. It runs build, clean-install acceptance and the soak, and only if all pass its `draft-release` job attaches the `.deb`, its checksum and `SHA256SUMS.txt` to a **draft** prerelease.
+4. Review the draft, complete the hardware checks above, then publish (owner). Do not describe the result as production-certified.
+
+The multi-platform `IRP Release` workflow is unchanged; it does not build the Debian package and is not part of this path.

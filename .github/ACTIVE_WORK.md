@@ -6,7 +6,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (PR #576 merge)
+- Reviewed main SHA: `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (PR #578 merge)
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
@@ -54,6 +54,6 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Branch `feat/linux-uplink-route-failover` (Linux implementation owner, slot A): host IPv4 default-route failover between existing uplinks.
-- Scope: interface-bound reachability probe, route candidates and observation in `packages/linux-client`, one routing-engine hook, one decision-provider preference rule, tunnel-free dual-uplink lab mode, daemon namespace scenarios, `docs/operations/linux-uplink-failover.md`.
-- Non-goals: DNS, tunnels, gateways, MPTCP, external egress, IPv6, failback.
+- Branch `release/debian13-rc` (Linux implementation owner, slot A): Debian 13 release-candidate path.
+- Scope: `scripts/soak-linux-daemon.mjs` and the CI job *Packaged daemon runtime soak (namespace)*; a `draft-release` job in `.github/workflows/linux-daemon-package.yml` (owner-dispatched from a tag, never publishes); `docs/release/linux-release-candidate.md`; a lab option for the peer namespace lifetime.
+- Non-goals: new runtime behavior, egress provisioning, PostgreSQL, DNS, IPv6, tags or publishing.

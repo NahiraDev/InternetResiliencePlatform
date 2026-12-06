@@ -89,6 +89,11 @@ export interface GatewayEgressLabOptions {
    */
   readonly uplinksOnly?: boolean;
   /**
+   * How long the peer namespace is kept alive, in seconds (default 600, enough for any test). A soak
+   * that outlasts the default must set this above its own duration.
+   */
+  readonly peerLifetimeSeconds?: number;
+  /**
    * Use an already provisioned client key instead of generating one: the peer trusts this PUBLIC key,
    * and the lab neither creates a credential nor sets CREDENTIALS_DIRECTORY (the caller delivers the
    * private key, e.g. through systemd). Used by the Debian package acceptance.
@@ -360,7 +365,9 @@ export async function createGatewayEgressLab(
       'name',
       peerUnderlayInterface,
     ]);
-    peerProcess = spawn('unshare', ['-n', 'sleep', '600'], { stdio: 'ignore' });
+    peerProcess = spawn('unshare', ['-n', 'sleep', String(options.peerLifetimeSeconds ?? 600)], {
+      stdio: 'ignore',
+    });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('the peer namespace did not start')), 5_000);
       peerProcess!.once('spawn', () => {

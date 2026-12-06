@@ -3,11 +3,11 @@
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
 **Product status:** prerelease / developer-preview; not production-certified.  
-**Reviewed main commit:** `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (merge of PR #576).  
-**Last state reconciliation:** 2026-12-04.  
-**Latest relevant merged work:** PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
+**Reviewed main commit:** `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (merge of PR #578).  
+**Last state reconciliation:** 2026-12-06.  
+**Latest relevant merged work:** PR #578 (host IPv4 default-route uplink failover, namespace-verified), PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
 **Open execution trackers:** #272, #323, #410, #411, #463.  
-**Current documentation work:** branch `docs/canonical-product-goals-and-agent-handoff` (this PR when opened).
+**Linux release candidate:** [`docs/release/linux-release-candidate.md`](docs/release/linux-release-candidate.md) lists the artifact, the verified evidence and the genuine remaining blockers.
 
 ## 1. Product goal and delivery priority
 
@@ -77,7 +77,7 @@ The following statements describe source and automated test/CI evidence present 
 
 | Area | Current status | What is still required |
 |---|---|---|
-| Linux real-hardware acceptance | PARTIAL / external evidence pending | Kernel WireGuard, real Wi-Fi/Ethernet or tethered uplinks, cable/link loss, reboot, process interruption, long-running soak and recovery on Debian 13 hardware/representative host |
+| Linux real-hardware acceptance | PARTIAL / external evidence pending (a namespace soak of the packaged daemon exists: `scripts/soak-linux-daemon.mjs`; it is not hardware evidence) | Kernel WireGuard, real Wi-Fi/Ethernet or tethered uplinks, cable/link loss, reboot, process interruption, long-running soak and recovery on Debian 13 hardware/representative host |
 | Linux DNS mutation | Intentionally restricted | A safe, explicit privileged authorization path (e.g. root/polkit) plus tests and operator controls; do not weaken the current fail-closed behavior |
 | External egress source | NOT ESTABLISHED | A real authorized provider/partner/community gateway or independent uplink with actual credentials, reachable endpoint, entitlement and terms |
 | Egress provisioning runtime | PARTIAL | Connect real inventory/acquisition/reservation/tunnel lifecycle/usage accounting/release to the canonical `ResilienceRuntime` transaction and verification flow |
