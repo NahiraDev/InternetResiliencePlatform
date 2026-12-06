@@ -570,7 +570,12 @@ export function normalizeRoute(input: DiscoveredRoute): Route {
   };
 }
 export function routeMatchesDestination(route: Route, dest: RoutingDestination): boolean {
-  if (dest.kind === 'default') return route.prefix === 0;
+  if (dest.kind === 'default') {
+    // A bare `default` is dual-stack; an explicit 0.0.0.0/0 or ::/0 is scoped to its own family.
+    if ((dest.family === 'ipv4' || dest.family === 'ipv6') && route.family !== dest.family)
+      return false;
+    return route.prefix === 0;
+  }
   if ((dest.family === 'ipv4' || dest.family === 'ipv6') && route.family !== dest.family)
     return false;
   if (dest.kind !== 'ip' && dest.kind !== 'cidr')
