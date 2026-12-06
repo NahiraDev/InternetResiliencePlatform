@@ -183,7 +183,7 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 | Kill switch, DNS through the tunnel | Not applied by this path (reported as not active) |
 | Failover of one tunnel endpoint between two uplinks (upstream loss, link down) | Operational in network namespaces, IPv4 |
 | IPv6 uplink pinning | Implemented, not tested |
-| Local failover of the host IPv4 default route between existing uplinks (no tunnel; `IRP_UPLINK_FAILOVER_*`) | Operational in network namespaces; see `docs/operations/linux-uplink-failover.md` |
+| Local failover of the host IPv4 default route between existing uplinks (no tunnel; `IRP_UPLINK_FAILOVER_*`) | Operational in network namespaces; optional controlled failback via `IRP_UPLINK_FAILBACK_*` is also covered by daemon E2E; see `docs/operations/linux-uplink-failover.md` |
 | Operator inspect / revert / resume of a committed gateway (`irp gateway status|revert|resume`, daemon control API) | Operational in network namespaces |
 | Full-tunnel routing, more than one tunnel endpoint | Not implemented |
 

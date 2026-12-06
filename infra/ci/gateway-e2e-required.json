@@ -15,6 +15,7 @@
         "daemon uplink failover in a disposable network namespace moves the default route to the working uplink when the preferred one loses upstream",
         "daemon uplink failover in a disposable network namespace rolls the default route back when the new path cannot be verified, and keeps cycling",
         "daemon uplink failover in a disposable network namespace keeps the failed-over default route across a crash and does not fail back by itself",
+        "daemon uplink failover in a disposable network namespace returns to the preferred uplink only after opt-in failback stability gates pass",
         "daemon uplink failover in a disposable network namespace rolls back a default-route change that was applied but never verified when the process died",
         "daemon uplink failover in a disposable network namespace does not touch a default route it did not install, and says why",
         "daemon uplink failover in a disposable network namespace adds no route when an uplink loses its link, because the kernel already moved the traffic"

@@ -18,7 +18,11 @@
  * discovered.
  */
 
-import { LinuxUplinkFailover } from './linux-uplink-failover.js';
+import {
+  DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS,
+  DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+  LinuxUplinkFailover,
+} from './linux-uplink-failover.js';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import type { ConnectivityManager } from '@irp/connectivity';
@@ -235,6 +239,10 @@ export interface LinuxUplinkFailoverEnvironment {
   readonly probeTimeoutMs?: number;
   readonly reservedMetric?: number;
   readonly failureThreshold?: number;
+  readonly failback?: {
+    readonly successThreshold: number;
+    readonly minDwellMs: number;
+  };
 }
 
 const positiveInteger = (name: string, raw: string | undefined, max: number): number | undefined => {
@@ -242,6 +250,15 @@ const positiveInteger = (name: string, raw: string | undefined, max: number): nu
   const value = Number(raw.trim());
   if (!Number.isInteger(value) || value < 1 || value > max) {
     throw new Error(`${name} must be an integer between 1 and ${String(max)}`);
+  }
+  return value;
+};
+
+const nonNegativeInteger = (name: string, raw: string | undefined, max: number): number | undefined => {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    throw new Error(`${name} must be an integer between 0 and ${String(max)}`);
   }
   return value;
 };
@@ -270,8 +287,30 @@ export function readLinuxUplinkFailoverEnvironment(
   const timeout = positiveInteger('IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS', env.IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS, 30_000);
   const metric = positiveInteger('IRP_UPLINK_FAILOVER_RESERVED_METRIC', env.IRP_UPLINK_FAILOVER_RESERVED_METRIC, 1_000_000);
   const threshold = positiveInteger('IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD', env.IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD, 10);
-  // Validate the whole set (interface names, IPv4 literal, uniqueness) with the module's own rules.
-  new LinuxUplinkFailover({ uplinks, probeHost, probePort: probePort! });
+  const failbackEnabled = TRUE_VALUES.has((env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase());
+  const failback = failbackEnabled
+    ? {
+        successThreshold:
+          positiveInteger(
+            'IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD',
+            env.IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+            10,
+          ) ?? DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+        minDwellMs:
+          nonNegativeInteger(
+            'IRP_UPLINK_FAILBACK_MIN_DWELL_MS',
+            env.IRP_UPLINK_FAILBACK_MIN_DWELL_MS,
+            86_400_000,
+          ) ?? DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS,
+      }
+    : undefined;
+  // Validate the complete operator configuration with the implementation's own bounds.
+  new LinuxUplinkFailover({
+    uplinks,
+    probeHost,
+    probePort: probePort!,
+    ...(failback ? { failback } : {}),
+  });
   return {
     uplinks,
     probeHost,
@@ -279,6 +318,7 @@ export function readLinuxUplinkFailoverEnvironment(
     ...(timeout !== undefined ? { probeTimeoutMs: timeout } : {}),
     ...(metric !== undefined ? { reservedMetric: metric } : {}),
     ...(threshold !== undefined ? { failureThreshold: threshold } : {}),
+    ...(failback ? { failback } : {}),
   };
 }
 
@@ -346,6 +386,11 @@ export function readLinuxNetworkingEnvironment(
     }
   } catch (error) {
     errors.push(message(error));
+  }
+  const failbackRequested = TRUE_VALUES.has((env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase());
+  const uplinkFailoverRequested = TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase());
+  if (failbackRequested && !uplinkFailoverRequested) {
+    errors.push('uplink failback: requires IRP_UPLINK_FAILOVER_ENABLED=1');
   }
   return {
     ...(wireGuard ? { wireGuard } : {}),

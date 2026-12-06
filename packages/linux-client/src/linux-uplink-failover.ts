@@ -15,8 +15,9 @@
  * Everything that changes the host goes through ResilienceRuntime, PrivilegedMutationBoundary, the
  * routing engine and LinuxRouteExecutor (journal, rollback, verification, restart recovery).
  *
- * Scope is deliberately narrow: IPv4, the main table, one IRP-owned default route, no automatic
- * failback, no DNS, no tunnel, no gateway.
+ * Scope is deliberately narrow: IPv4, the main table and one IRP-owned default route. Optional
+ * failback is explicitly configured, requires repeated healthy probes and a minimum dwell time,
+ * and is still executed only by ResilienceRuntime.
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -26,7 +27,12 @@ import type {
   ObservationProviderResult,
   RuntimeContext,
 } from '@irp/resilience-runtime';
-import type { DiscoveredRoute, RouteDiscoveryProvider, RoutingDestination } from '@irp/routing';
+import type {
+  DiscoveredRoute,
+  RouteDiscoveryProvider,
+  RoutingDestination,
+  RoutingPolicyProvider,
+} from '@irp/routing';
 import { LinuxTcpDestinationProbe, type TcpProbeResult } from './linux-destination-probe.js';
 
 const execFileAsync = promisify(execFile);
@@ -37,6 +43,9 @@ export const DEFAULT_UPLINK_RESERVED_METRIC = 10;
 export const DEFAULT_UPLINK_KERNEL_PROTOCOL = 250;
 /** Consecutive failed probes before an uplink is treated as down. */
 export const DEFAULT_UPLINK_FAILURE_THRESHOLD = 2;
+export const DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD = 3;
+export const DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS = 120_000;
+const MAX_UPLINK_FAILBACK_DWELL_MS = 86_400_000;
 /** A measurement newer than this is reused instead of probing again. */
 const MEASUREMENT_TTL_MS = 5_000;
 
@@ -45,10 +54,28 @@ export interface UplinkMeasurement {
   /** `undefined` until the first conclusive probe; unknown is never treated as down. */
   readonly reachable: boolean | undefined;
   readonly consecutiveFailures: number;
+  readonly consecutiveSuccesses: number;
   readonly checkedAt?: string;
   readonly latencyMs?: number;
   readonly outcome?: TcpProbeResult['outcome'];
   readonly code?: string;
+}
+
+export interface LinuxUplinkFailbackOptions {
+  readonly successThreshold?: number;
+  readonly minDwellMs?: number;
+}
+
+export interface UplinkFailbackStatus {
+  readonly enabled: true;
+  readonly preferredUplink: string;
+  readonly activeUplink?: string;
+  readonly eligible: boolean;
+  readonly consecutiveSuccesses: number;
+  readonly successThreshold: number;
+  readonly minDwellMs: number;
+  readonly remainingDwellMs: number;
+  readonly reason: string;
 }
 
 export interface UplinkFailoverStatus {
@@ -62,6 +89,7 @@ export interface UplinkFailoverStatus {
   readonly blocker?: string;
   readonly reservedMetric: number;
   readonly kernelProtocol: number;
+  readonly failback?: UplinkFailbackStatus;
 }
 
 export interface LinuxUplinkFailoverOptions {
@@ -74,6 +102,8 @@ export interface LinuxUplinkFailoverOptions {
   readonly reservedMetric?: number;
   readonly kernelProtocol?: number;
   readonly failureThreshold?: number;
+  /** Omit to keep the current no-automatic-failback behaviour. */
+  readonly failback?: LinuxUplinkFailbackOptions;
   readonly netns?: string;
   /** Injected for tests; defaults to the real interface-bound probe. */
   readonly probe?: (interfaceName: string, host: string, port: number) => Promise<TcpProbeResult>;
@@ -96,6 +126,10 @@ export class LinuxUplinkFailover {
   readonly reservedMetric: number;
   readonly kernelProtocol: number;
   private readonly failureThreshold: number;
+  private readonly failbackSuccessThreshold: number;
+  private readonly failbackMinDwellMs: number;
+  private observedActiveUplink: string | undefined;
+  private activeSinceMs: number | undefined;
   private readonly states = new Map<string, UplinkMeasurement>();
   private measuredAt = 0;
   private inFlight: Promise<void> | undefined;
@@ -128,9 +162,33 @@ export class LinuxUplinkFailover {
       throw new RangeError('uplink failover kernel protocol must be between 1 and 255');
     }
     this.failureThreshold = options.failureThreshold ?? DEFAULT_UPLINK_FAILURE_THRESHOLD;
+    this.failbackSuccessThreshold =
+      options.failback?.successThreshold ?? DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD;
+    this.failbackMinDwellMs = options.failback?.minDwellMs ?? DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS;
+    if (
+      options.failback &&
+      (!Number.isInteger(this.failbackSuccessThreshold) ||
+        this.failbackSuccessThreshold < 2 ||
+        this.failbackSuccessThreshold > 10)
+    ) {
+      throw new RangeError('failback successThreshold must be an integer between 2 and 10');
+    }
+    if (
+      options.failback &&
+      (!Number.isInteger(this.failbackMinDwellMs) ||
+        this.failbackMinDwellMs < 0 ||
+        this.failbackMinDwellMs > MAX_UPLINK_FAILBACK_DWELL_MS)
+    ) {
+      throw new RangeError('failback minDwellMs must be an integer between 0 and 86400000');
+    }
     this.now = options.now ?? Date.now;
     for (const name of options.uplinks) {
-      this.states.set(name, { interfaceName: name, reachable: undefined, consecutiveFailures: 0 });
+      this.states.set(name, {
+        interfaceName: name,
+        reachable: undefined,
+        consecutiveFailures: 0,
+        consecutiveSuccesses: 0,
+      });
     }
   }
 
@@ -178,6 +236,7 @@ export class LinuxUplinkFailover {
         this.states.set(name, {
           ...previous,
           reachable: undefined,
+          consecutiveSuccesses: 0,
           outcome: 'unavailable',
           checkedAt,
           ...(result.code ? { code: result.code } : {}),
@@ -188,11 +247,13 @@ export class LinuxUplinkFailover {
       // A refused connection proves the path works: something answered from the far end.
       const pathWorks = connected || result.outcome === 'refused';
       const failures = pathWorks ? 0 : previous.consecutiveFailures + 1;
+      const successes = pathWorks ? previous.consecutiveSuccesses + 1 : 0;
       const reachable = pathWorks ? true : failures >= this.failureThreshold ? false : previous.reachable;
       this.states.set(name, {
         interfaceName: name,
         reachable,
         consecutiveFailures: failures,
+        consecutiveSuccesses: successes,
         checkedAt,
         latencyMs: result.latencyMs,
         outcome: result.outcome,
@@ -249,6 +310,61 @@ export class LinuxUplinkFailover {
       .sort((a, b) => Number(this.isOwned(a)) - Number(this.isOwned(b)) || a.metric - b.metric)[0]?.gateway;
   }
 
+  /** Track when the kernel's active default route changes; restarts start a fresh dwell window. */
+  private updateActiveRoute(defaults: readonly KernelDefaultRoute[]): void {
+    const active = this.preferred(defaults)?.dev;
+    if (active === this.observedActiveUplink) return;
+    this.observedActiveUplink = active;
+    this.activeSinceMs = active ? this.now() : undefined;
+  }
+
+  private failbackReadiness(): UplinkFailbackStatus | undefined {
+    if (!this.options.failback) return undefined;
+    const preferredUplink = this.options.uplinks[0]!;
+    const activeUplink = this.activeUplink();
+    const measurement = this.states.get(preferredUplink);
+    const owned = this.defaults.find((route) => this.isOwned(route));
+    const elapsed = this.activeSinceMs === undefined ? 0 : Math.max(0, this.now() - this.activeSinceMs);
+    const remainingDwellMs = Math.max(0, this.failbackMinDwellMs - elapsed);
+    let reason = 'ready to return to the preferred uplink';
+    let eligible = true;
+    if (this.blocker) {
+      eligible = false;
+      reason = this.blocker;
+    } else if (!owned || !activeUplink || owned.dev !== activeUplink) {
+      eligible = false;
+      reason = 'the active default route is not an IRP-owned route';
+    } else if (activeUplink === preferredUplink) {
+      eligible = false;
+      reason = 'the preferred uplink is already active';
+    } else if (measurement?.reachable !== true) {
+      eligible = false;
+      reason = 'the preferred uplink has not passed a fresh reachability probe';
+    } else if ((measurement.consecutiveSuccesses ?? 0) < this.failbackSuccessThreshold) {
+      eligible = false;
+      reason = `waiting for ${this.failbackSuccessThreshold} consecutive successful probes`;
+    } else if (remainingDwellMs > 0) {
+      eligible = false;
+      reason = `waiting for the ${this.failbackMinDwellMs} ms active-route dwell period`;
+    }
+    return {
+      enabled: true,
+      preferredUplink,
+      ...(activeUplink ? { activeUplink } : {}),
+      eligible,
+      consecutiveSuccesses: measurement?.consecutiveSuccesses ?? 0,
+      successThreshold: this.failbackSuccessThreshold,
+      minDwellMs: this.failbackMinDwellMs,
+      remainingDwellMs,
+      reason,
+    };
+  }
+
+  private failbackTarget(): string | undefined {
+    const state = this.failbackReadiness();
+    return state?.eligible ? state.preferredUplink : undefined;
+  }
+
   /** Candidate id for an uplink; the zero-padded rank makes the configured order the tie-break. */
   routeIdFor(uplink: string): string {
     return `uplink-default:${String(this.options.uplinks.indexOf(uplink)).padStart(2, '0')}:${uplink}`;
@@ -272,6 +388,7 @@ export class LinuxUplinkFailover {
       await this.measureIfStale();
       const defaults = await this.readDefaults();
       this.defaults = defaults;
+      this.updateActiveRoute(defaults);
       this.assess(defaults);
       if (this.blocker) return [];
       const checkedAt = new Date(this.now()).toISOString();
@@ -316,6 +433,31 @@ export class LinuxUplinkFailover {
     },
   };
 
+  /**
+   * Once the preferred uplink is stably healthy, reject only the other IRP-owned uplink
+   * candidates. The existing RoutingEngine then chooses the preferred path; ResilienceRuntime
+   * remains the only route mutation authority.
+   */
+  readonly failbackPolicyProvider: RoutingPolicyProvider = {
+    evaluate: ({ destination, route }) => {
+      const preferred = this.failbackTarget();
+      if (
+        !preferred ||
+        !this.isDefaultDestination(destination) ||
+        route.metadata.uplinkFailover !== true
+      ) {
+        return { allowed: true };
+      }
+      if (route.interfaceName === preferred) {
+        return { allowed: true, reason: 'preferred uplink recovered and passed failback stability gates' };
+      }
+      return {
+        allowed: false,
+        reason: `controlled failback: ${preferred} passed ${this.failbackSuccessThreshold} consecutive probes`,
+      };
+    },
+  };
+
   private isDefaultDestination(destination: RoutingDestination): boolean {
     return (
       destination.kind === 'default' ||
@@ -331,6 +473,7 @@ export class LinuxUplinkFailover {
 
   async refreshRoutes(): Promise<void> {
     this.defaults = await this.readDefaults();
+    this.updateActiveRoute(this.defaults);
     this.assess(this.defaults);
   }
 
@@ -348,6 +491,7 @@ export class LinuxUplinkFailover {
   status(): UplinkFailoverStatus {
     const owned = this.defaults.find((route) => this.isOwned(route));
     const active = this.activeUplink();
+    const failback = this.failbackReadiness();
     return {
       configured: true,
       uplinks: this.options.uplinks.map((name) => {
@@ -367,6 +511,7 @@ export class LinuxUplinkFailover {
       ...(this.blocker ? { blocker: this.blocker } : {}),
       reservedMetric: this.reservedMetric,
       kernelProtocol: this.kernelProtocol,
+      ...(failback ? { failback } : {}),
     };
   }
 
@@ -379,39 +524,71 @@ export class LinuxUplinkFailover {
       const collectedAt = new Date().toISOString();
       const active = this.activeUplink();
       const state = active ? this.states.get(active) : undefined;
-      if (!active || state?.reachable === undefined) {
-        return { providerId: 'linux-uplink-egress', collectedAt, errors: [], observations: [] };
-      }
-      const reachable = state.reachable;
-      return {
-        providerId: 'linux-uplink-egress',
-        collectedAt,
-        errors: [],
-        observations: [
-          {
-            id: `linux-uplink-egress-${context.correlationId}`,
-            schemaVersion: 1,
-            createdAt: collectedAt,
-            correlationId: context.correlationId,
-            source: 'linux-uplink-egress',
-            // The destination key is what asks the route planner for a route change, so it is only
-            // present while the uplink in use is down; a healthy cycle plans nothing.
-            metadata: {
-              uplink: active,
-              egressTarget: `${this.options.probeHost}:${String(this.options.probePort)}`,
-              ...(reachable ? {} : { destination: '0.0.0.0/0' }),
-            },
-            category: 'connectivity',
-            metric: 'destination_egress_reachable',
-            value: reachable,
-            timestamp: collectedAt,
-            freshnessMs: 0,
-            confidence: 0.95,
-            severity: reachable ? 'info' : 'critical',
-            status: reachable ? 'healthy' : 'failed',
+      const observations: {
+        id: string;
+        schemaVersion: number;
+        createdAt: string;
+        correlationId: string;
+        source: string;
+        metadata: Record<string, unknown>;
+        category: 'connectivity';
+        metric: string;
+        value: boolean;
+        timestamp: string;
+        freshnessMs: number;
+        confidence: number;
+        severity: 'info' | 'warning' | 'critical';
+        status: 'healthy' | 'degraded' | 'failed';
+      }[] = [];
+      if (active && state?.reachable !== undefined) {
+        const reachable = state.reachable;
+        observations.push({
+          id: `linux-uplink-egress-${context.correlationId}`,
+          schemaVersion: 1,
+          createdAt: collectedAt,
+          correlationId: context.correlationId,
+          source: 'linux-uplink-egress',
+          // This destination requests a route change only when the active uplink is down.
+          metadata: {
+            uplink: active,
+            egressTarget: `${this.options.probeHost}:${String(this.options.probePort)}`,
+            ...(reachable ? {} : { destination: '0.0.0.0/0' }),
           },
-        ],
-      };
+          category: 'connectivity',
+          metric: 'destination_egress_reachable',
+          value: reachable,
+          timestamp: collectedAt,
+          freshnessMs: 0,
+          confidence: 0.95,
+          severity: reachable ? 'info' : 'critical',
+          status: reachable ? 'healthy' : 'failed',
+        });
+      }
+      // A positive signal asks the canonical decision provider to evaluate the preferred path.
+      // It is emitted only after the consecutive-probe and active-route dwell gates pass.
+      if (this.failbackTarget() !== undefined) {
+        observations.push({
+          id: `linux-uplink-failback-${context.correlationId}`,
+          schemaVersion: 1,
+          createdAt: collectedAt,
+          correlationId: context.correlationId,
+          source: 'linux-uplink-failback',
+          metadata: {
+            destination: '0.0.0.0/0',
+            ...(active ? { activeUplink: active } : {}),
+            preferredUplink: this.options.uplinks[0]!,
+          },
+          category: 'connectivity',
+          metric: 'uplink_failback_available',
+          value: true,
+          timestamp: collectedAt,
+          freshnessMs: 0,
+          confidence: 0.95,
+          severity: 'info',
+          status: 'healthy',
+        });
+      }
+      return { providerId: 'linux-uplink-egress', collectedAt, errors: [], observations };
     },
   };
 

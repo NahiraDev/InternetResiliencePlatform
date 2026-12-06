@@ -697,7 +697,8 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       activeUplink?: string;
       owned?: { interfaceName: string; metric: number };
       blocker?: string;
-      uplinks?: { interfaceName: string; reachable?: boolean }[];
+      uplinks?: { interfaceName: string; reachable?: boolean; consecutiveSuccesses?: number }[];
+      failback?: { enabled: boolean; preferredUplink: string; eligible: boolean };
     };
   };
   const ownedRoutes = (routes: { protocol?: string }[]) => routes.filter((r) => r.protocol === '250');
@@ -856,6 +857,54 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     });
     expect(health.uplinkFailover.uplinks?.every((u) => u.reachable === true)).toBe(true);
     await second.stop('SIGTERM');
+  }, 900_000);
+
+
+  it('returns to the preferred uplink only after opt-in failback stability gates pass', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env, primary, secondary, defaultRoutes, preferredDev } = await setUpUplinks();
+    env.IRP_UPLINK_FAILBACK_ENABLED = '1';
+    env.IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD = '2';
+    env.IRP_UPLINK_FAILBACK_MIN_DWELL_MS = '0';
+
+    const daemon = await startDaemon(env);
+    expect((await daemon.health()).configurationErrors).toEqual([]);
+    await lab.failUpstream(primary.interfaceName);
+    await daemon.until(
+      'the default route to fail over to the secondary uplink',
+      async () => (preferredDev() === secondary.interfaceName ? true : undefined),
+      4 * CYCLE_WAIT_MS,
+    );
+    expect(defaultRoutes().find((route) => route.protocol === '250')).toMatchObject({
+      dev: secondary.interfaceName,
+      metric: 10,
+    });
+
+    await lab.restoreUpstream();
+    await daemon.until(
+      'the default route to fail back to the recovered preferred uplink',
+      async () => (preferredDev() === primary.interfaceName ? true : undefined),
+      6 * CYCLE_WAIT_MS,
+    );
+
+    expect(defaultRoutes().find((route) => route.protocol === '250')).toMatchObject({
+      dev: primary.interfaceName,
+      metric: 10,
+    });
+    expect(await lab.routeGet(lab.destination)).toContain(`dev ${primary.interfaceName}`);
+    expect((await routeChangesApplied(daemon)).length).toBeGreaterThanOrEqual(2);
+    const health = (await daemon.health()) as UplinkHealth;
+    expect(health.uplinkFailover).toMatchObject({
+      configured: true,
+      activeUplink: primary.interfaceName,
+      owned: { interfaceName: primary.interfaceName, metric: 10 },
+      failback: {
+        enabled: true,
+        preferredUplink: primary.interfaceName,
+        eligible: false,
+      },
+    });
+    await daemon.stop('SIGTERM');
   }, 900_000);
 
   it('rolls back a default-route change that was applied but never verified when the process died', async (ctx) => {
