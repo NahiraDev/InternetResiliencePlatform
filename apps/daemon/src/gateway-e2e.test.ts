@@ -701,6 +701,7 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     if (!(await guard(() => ctx.skip()))) return;
     const { lab, env, primary, secondary, defaultRoutes } = await setUpUplinks();
     const before = JSON.stringify(defaultRoutes());
+    const secondaryAddress = '10.201.0.1';
 
     // Control measurement: prove that the interface-bound probe and peer listener work before
     // introducing policy rules. The same probe is repeated after the rules are installed below.
@@ -716,9 +717,14 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     // succeed; unbound traffic to the target is prohibited, so the new default route cannot be proved.
     execFileSync('ip', ['route', 'add', 'default', 'via', secondary.nextHop, 'dev', secondary.interfaceName, 'table', '102']);
     execFileSync('ip', ['rule', 'add', 'priority', '10', 'oif', secondary.interfaceName, 'lookup', '102']);
+    // Replies arrive on the secondary. A strict reverse-path filter (rp_filter=2, the default on
+    // GitHub runners) looks the reply's source up with the local address as the lookup source and
+    // would hit the prohibit rule below, silently dropping the reply. Lookups made from the
+    // secondary's own address use the same table; the unbound verification has no source yet.
+    execFileSync('ip', ['rule', 'add', 'priority', '9', 'from', secondaryAddress, 'to', `${lab.destination}/32`, 'lookup', '102']);
     execFileSync('ip', ['rule', 'add', 'priority', '50', 'to', `${lab.destination}/32`, 'prohibit']);
     cleanup.push(() => {
-      for (const args of [['rule', 'del', 'priority', '10'], ['rule', 'del', 'priority', '50']])
+      for (const args of [['rule', 'del', 'priority', '9'], ['rule', 'del', 'priority', '10'], ['rule', 'del', 'priority', '50']])
         spawnSync('ip', args);
     });
 
