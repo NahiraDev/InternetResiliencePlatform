@@ -19,7 +19,7 @@ This runbook concerns the packaged daemon (`irp-daemon`). The separate *Linux Pr
 Keep these evidence classes separate:
 
 1. **Linux Primary Device CI:** Debian 13 build-container checks for the Linux client, its package contract, typecheck/lint/tests/build and smoke test.
-2. **Linux Daemon Package CI:** builds the self-contained daemon `.deb`; a clean Debian 13 systemd environment installs, starts, queries, restarts, upgrades/reinstalls, removes and purges the package.
+2. **Linux Daemon Package CI:** builds the self-contained daemon `.deb`; a disposable Debian 13 systemd container runs the package acceptance helper (install, service lifecycle, same-artifact package replacement/reinstall including a simulated earlier symlinked layout, removal and purge). This does not establish a version-to-version production upgrade or hardware acceptance.
 3. **Network-namespace E2E/soak:** tests route and tunnel behavior in disposable namespaces. The packaged daemon soak deliberately refuses to run outside an isolated network namespace.
 4. **Physical device:** still pending. Only this runbook's real-device evidence can close the device-level release gate.
 
@@ -112,6 +112,7 @@ The current implementation is limited to the IPv4 default route in the main tabl
 - `IRP_UPLINK_FAILOVER_PROBE_PORT=<TCP-port>`
 - optional `IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD` (default 2)
 - `IRP_RUNTIME_MODE=live` and `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, plus effective `CAP_NET_ADMIN`
+- `IRP_GATEWAY_SELECTION_ENABLED` must remain disabled; uplink failover and gateway selection both manage routes and cannot be enabled together
 
 Only after reviewing the original routes and the recovery plan:
 1. Enable the above settings in the approved test configuration and restart the service.
