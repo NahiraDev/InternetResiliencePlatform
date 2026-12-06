@@ -6,12 +6,12 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (PR #578 merge)
+- Reviewed main SHA: `40df8ccdd2f8545007a1049d3412df703cbeed70` (PR #581 merge; documentation reconciliation based on this exact tree)
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
-- Latest merged slices: PR #575 (read-only Linux MPTCP readiness/endpoint observation), PR #576 (real shared-capacity evidence admission and fail-closed egress verification).
-- Current documentation reconciliation: branch `docs/canonical-product-goals-and-agent-handoff`.
+- Latest merged slices: PR #578 (IPv4 default-route uplink failover), PR #580 (opt-in controlled failback), PR #581 (packaged-daemon soak coverage for opt-in failback); PR #575/#576 remain the MPTCP-observation and strict-capacity-admission slices.
+- Current documentation reconciliation: branch `docs/reconcile-main-40df8cc` (this PR; documentation and acceptance evidence only).
 - Open master/workstream trackers: #272, #323, #410, #411, #463.
 - Vercel checks are not part of the current Linux delivery priority; do not spend implementation time on them unless explicitly reprioritized.
 
@@ -54,6 +54,8 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Branch `release/debian13-rc` (Linux implementation owner, slot A): Debian 13 release-candidate path.
-- Scope: `scripts/soak-linux-daemon.mjs` and the CI job *Packaged daemon runtime soak (namespace)*; a `draft-release` job in `.github/workflows/linux-daemon-package.yml` (owner-dispatched from a tag, never publishes); `docs/release/linux-release-candidate.md`; a lab option for the peer namespace lifetime.
-- Non-goals: new runtime behavior, egress provisioning, PostgreSQL, DNS, IPv6, tags or publishing.
+- The previous `release/debian13-rc` release-candidate work is merged through PR #581; do not treat that branch as an active implementation task.
+- Current branch `docs/reconcile-main-40df8cc` is documentation-only: exact-SHA CI evidence, current implementation status, release-candidate evidence levels and the physical Debian 13 acceptance runbook.
+- No Linux runtime or package source behavior is changed by this documentation slice.
+- At the last exact-SHA check, CI run [47702978528](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978528) still had the required gateway namespace E2E in progress; package run [47702978386](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978386) had build and clean systemd install successful but packaged soak in progress. Re-check these run conclusions before release.
+- Physical-device acceptance remains an external task requiring a dedicated Debian 13 amd64 device and operator-controlled real uplinks. Do not represent namespace evidence as hardware evidence.
