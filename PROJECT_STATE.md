@@ -3,9 +3,9 @@
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
 **Product status:** prerelease / developer-preview; not production-certified.  
-**Reviewed main commit:** `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (merge of PR #578).  
-**Last state reconciliation:** 2026-12-06.  
-**Latest relevant merged work:** PR #578 (host IPv4 default-route uplink failover, namespace-verified), PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
+**Reviewed main commit:** `40df8ccdd2f8545007a1049d3412df703cbeed70` (merge of PR #581).  
+**Last state reconciliation:** 2026-12-07.  
+**Latest relevant merged work:** PR #581 (packaged-daemon runtime soak with opt-in controlled failback in an isolated network namespace), PR #580 (opt-in controlled failback), PR #578 (IPv4 default-route uplink failover), PR #576 (strict shared-capacity admission and fail-closed egress verification), and PR #575 (read-only Linux MPTCP readiness observation).  
 **Open execution trackers:** #272, #323, #410, #411, #463.  
 **Linux release candidate:** [`docs/release/linux-release-candidate.md`](docs/release/linux-release-candidate.md) lists the artifact, the verified evidence and the genuine remaining blockers.
 
@@ -69,7 +69,11 @@ The following statements describe source and automated test/CI evidence present 
 ### CI and repository checks
 
 - PR #576 was merged to main as commit `01bab7cb7e196cc538ebc1d81c248d65da0dfca4`.
-- The repository owner reports that all required CI checks for the latest PR are green except Vercel checks, which are outside the current Linux delivery scope. Do not spend this workstream changing Vercel unless the owner explicitly reprioritizes it.
+- Exact-SHA CI for reviewed main `40df8ccdd2f8545007a1049d3412df703cbeed70` was re-checked on 2026-12-07. Architecture contract, Linux primary device (Debian 13), Linux network-namespace E2E chain, System Assurance and Runtime Lab completed successfully.
+- On the same SHA, Linux gateway end-to-end remained `in_progress` at its required privileged daemon namespace test; the required PostgreSQL/repository validation job had not started because it depends on that gateway job. The GitHub job-log download returned `BlobNotFound`, so no conclusion or failure cause is inferred from the stale in-progress state.
+- The Linux Daemon Package workflow on that SHA completed the `.deb` build and clean Debian 13 systemd install/upgrade/removal acceptance successfully. Its packaged runtime soak (including the opt-in failback scenario added by PR #581) remained `in_progress` at the soak step when checked. Do not count this as a completed soak until the workflow publishes a final conclusion and report artifact.
+- GitHub reported two Vercel status contexts as failed with a build-rate-limit URL. They are outside the current Linux product gate; keep them visible as separate deployment checks rather than describing the entire commit as all-green.
+- Do not spend this workstream changing Vercel unless the owner explicitly reprioritizes it.
 - A green CI result proves only the checks actually executed. It does not prove physical hardware behavior, real provider capacity, kernel WireGuard behavior on every target, production deployment health or release certification.
 - Always re-check exact-SHA checks before a new merge or release; do not copy old green results to a new head SHA.
 
@@ -83,8 +87,8 @@ The following statements describe source and automated test/CI evidence present 
 | Egress provisioning runtime | PARTIAL | Connect real inventory/acquisition/reservation/tunnel lifecycle/usage accounting/release to the canonical `ResilienceRuntime` transaction and verification flow |
 | Usage metering | NOT VERIFIED as production byte accounting | Replace any synthetic/orphaned metering with actual measured bytes and allocation lifecycle |
 | Destination-aware routing policy | PARTIAL | Prove local/direct and international/alternate path behavior against real destination classes without unnecessary full-tunnel routing |
-| Multi-uplink and multipath | PARTIAL | Host IPv4 default-route failover and opt-in controlled failback between two existing uplinks are namespace-tested only (`docs/operations/linux-uplink-failover.md`; no IPv6 or physical-uplink evidence). Still required: real multi-interface hardware, NetworkManager interaction, IPv6 and real failover/failback acceptance; active MPTCP only with a compatible application and peer; do not equate observation with execution |
-| Production API persistence | OPEN (#410) | Verify all required API domain stores and sessions use durable PostgreSQL repositories across restart and multiple instances |
+| Multi-uplink and multipath | PARTIAL | Host IPv4 default-route failover and opt-in controlled failback between existing uplinks are implemented and covered by required daemon namespace scenarios. PR #581 adds the opt-in failback path to the packaged-daemon soak; the exact-SHA soak was still running when last checked. Physical uplinks, NetworkManager/systemd-networkd interaction, IPv6 and hardware soak remain unverified; active MPTCP still requires a compatible application and peer. |
+| Production API persistence | IMPLEMENTED IN SOURCE; #410 tracker still open | `docs/architecture/api-state-durability.md` inventories the PostgreSQL-backed stores and integration suites (`identity-postgres`, `tenancy-postgres`, `durable-state-postgres`). The exact-SHA `Validate repository` job includes a real PostgreSQL service, migration/drift checks and repository validation, but had not started on `40df8cc` because it depends on the still-running Linux gateway E2E job. Reconcile/close #410 only after the current exact-SHA evidence is final; do not rebuild the repositories. |
 | Production PostgreSQL infrastructure | OPEN (#411) | Provision/configure paid or external infrastructure only with owner approval; migrations, pooling, backup/restore and real readiness evidence |
 | Full external validation and certification | OPEN (#323) | Clean-state complete suite, exact-SHA remote evidence, Linux runtime soak, package/runtime evidence and release inventory |
 | Production certification | NOT CERTIFIED | All applicable product, hardware, security, reliability, operational and release gates with evidence |
