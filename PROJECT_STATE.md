@@ -1,61 +1,134 @@
-# InternetResiliencePlatform — Canonical Project State
+# PROJECT_STATE — InternetResiliencePlatform
 
-> Authoritative handoff point for continuing development from any account, agent, or future session.
+> **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
-## Current implementation gate
+**Product status:** prerelease / developer-preview; not production-certified.  
+**Reviewed main commit:** `b50ea2d8497d412d137d7a309709355cbe2fb06d`.  
+**Last state reconciliation:** 2026-12-06.  
+**Latest relevant merged work:** PR #577 (canonical product goals and agent handoff reconciliation), PR #576 (real shared-capacity admission and fail-closed egress verification), PR #575 (Linux MPTCP readiness observation), plus earlier Linux gateway/runtime and package work.  
+**Open execution trackers:** #272, #323, #410, #411, #463.  
+**Current open PR:** #578 (uplink failover scenarios, status, docs and required-test manifest) — checks mostly green on head `f33d41406133a736f3f3f82a1f6a4bbee0c190bd`; Vercel API preview failed (not a Linux gate).
 
-- **Current implementation baseline:** Phases 94–150 modules and phase documents exist on main under `packages/resilience-runtime/src/{traffic,telemetry-plane,control-security,fleet,intelligence,dataplane,control-api,governance,scale}` with tests. Each is PARTIAL pending exact-SHA CI evidence and external runtime evidence. Phase 93 and earlier baselines are unchanged. ResilienceRuntime remains the sole production mutation authority.
-- **Current main HEAD inspected (2026-11-02):** `765569723d68d7ad3e3535680d13d3797718d698` (merge of PR #454: Linux network-namespace end-to-end chain verification). Previous documented SHAs were stale.
-- **Issue #12 progress:** The Phase 1–38 evidence register is incomplete: Phases 1–15 are mapped; Phases 16–38 still need evidence reconstruction. Historical paths and test-count records for Phases 39–78 do not establish phase acceptance on the current SHA. Those phases remain PARTIAL unless a separately documented external blocker applies, pending phase-specific acceptance verification and fresh exact-SHA CI evidence.
-- **Current open issues (authoritative tracker):** #254 (Linux Client runtime wiring), #272 (EPIC: Autonomous Network Superplatform — Full-System Reconstruction & Completion), #284 (Workstream: Full Verification, CI/CD, Deployment & Final Evidence), #323 (Final External Validation Gate — Remote CI, Linux Runtime Soak & Release Evidence), #410/#412 (durable stores / auth / PostgreSQL — P0), #413 (reconcile project state), #420 (CodeQL workflow). Open draft PR #455 advances Linux measurements and recoverable autonomous runtime integration.
-- **Phase 77 status:** implementation is complete and merged on `main`; the safety/rollback/recovery kernel is available from `@irp/resilience-runtime`.
-- **Phase 78 status:** the bounded closed-loop controller is implemented and present on `main`.
-- **Phase 79 status:** NetworkIntent model, lifecycle transitions, effective-window evaluation, autonomy levels and dedicated tests are implemented and present on `main` in `packages/core/src/intent.ts` and `intent.test.ts`. Exported from the core barrel.
-- **Phase 80 status:** Intent API & Ingestion is implemented on `main` in `apps/api/src/intent-api.ts` (authenticated routes for create/list/get/commands, Idempotency-Key, in-memory and database stores, ownership isolation). Tests in `intent-api.test.ts`. No network mutation from the API boundary.
-- **Phase 81 status:** Intent Translation / Compilation is implemented on `main` in `packages/resilience-runtime/src/intent/compiler.ts` (`compileNetworkIntent`, `isCompiledIntentEffective`). Pure, deterministic, side-effect free. Tests present.
-- **Phase 82 status:** Intent-scoped Policy Decision & Enforcement is implemented on `main` via `packages/resilience-runtime/src/intent/governance.ts` and autonomy gates in arbitration. Admission decisions, stale rejection, mode-gated mutationAllowed. Tests present. Broader declarative policy language remains later roadmap work.
-- **Phase 83 status:** Policy Conflict Resolution implementation present in `arbitration.ts` (arbitrateIntents, InMemoryIntentStore, PostgresIntentStore). Dedicated unit tests added covering no-conflict, priority supersession, version supersession, stale exclusion and store recording. Scopes overlap now requires matching key+value. Disposition PARTIAL pending CI evidence on current SHA.
-- **Phase 92 status:** regression evidence for fabric health/freshness signals, observe-only intent drift detection, and re-selection through existing fabric.select boundary merged via PR #415. Disposition PARTIAL pending exact-SHA CI on owning package tests and full continuous assurance.
-- **Release state:** GitHub Releases `v0.2.0` and `v0.2.1` are developer-preview/prerelease evidence, not production certification. Production certification remains open. Current main SHA is `765569723d68d7ad3e3535680d13d3797718d698`; exact-SHA Release Gate evidence must be verified before any stronger release claim.
-- **Phase 71 is a separate release-evidence gate:** it does not block architecture implementation in Phases 72–92, but it must not be represented as certified until its evidence exists.
-- **Phase 93 status:** advanced route ranking, bounded compiled-intent routing preferences, fail-closed validation, and selection audit evidence are implemented in `packages/resilience-runtime/src/fabric.ts`, with regression coverage in `phase-93-advanced-routing.test.ts`. Disposition PARTIAL pending exact-SHA CI and external runtime evidence. No new runtime authority was introduced.
-- **Phases 94–150:** phase documents and corresponding modules exist on main. All modules are additive, pure or injected-clock, advisory, and reach the network only through `PrivilegedMutationBoundary`; data-plane enforcement requires a governed transaction id. Disposition PARTIAL pending exact-SHA CI, review and external runtime evidence; no new runtime authority was introduced and `ResilienceRuntime` remains the sole production mutation authority.
-- **Linux primary device:** PR #454 merged real-kernel netns end-to-end chain test (observation through commit/rollback). Draft PR #455 wires measurements, destination verification, route recovery and scheduler into the Linux Full Client.
+## 1. Product goal and delivery priority
 
-## Phase 79–83 summary
+IRP's product mission is defined in [`docs/PRODUCT_GOALS.md`](docs/PRODUCT_GOALS.md). In brief, IRP is a local-first autonomous network operating system, with a real Linux Full Client as the immediate delivery target. It observes and diagnoses host connectivity, selects an authorized path for the relevant destination/workload, applies bounded and reversible changes through the canonical runtime, verifies actual outcomes, and recovers safely.
 
-Phases 79–83 establish the intent model, API ingestion boundary, pure compilation to CompiledIntent, intent-scoped admission/enforcement, and deterministic multi-intent conflict resolution (priority/version supersession, overlapping scope detection) without introducing a second control plane. Downstream phases must consume these contracts.
+The long-term goal includes destination-aware domestic/direct versus international/authorized-egress routing, multiple uplinks, and alternate egress without requiring the user to own a VPS. These are product goals, not blanket claims of current capability. A remote egress path requires a real reachable authorized provider, partner/community gateway, independent uplink or configured satellite path. IRP cannot manufacture connectivity when no such path is reachable.
 
-## Phase 71 certification prerequisites
+**Immediate delivery order:**
+1. Make the Linux host client reliably installable, observable, recoverable and safe on Debian 13.
+2. Complete real authorized egress provisioning through the canonical runtime, with genuine inventory, entitlement, metering and destination verification.
+3. Prove destination-aware routing and multiple-uplink failover on real Linux environments.
+4. Complete soak, hardware, lifecycle, performance, security and release evidence before production certification.
 
-The Phase 71 gate is limited to the release/distribution contract defined by `docs/phases/phase-71.md`. Remaining production certification (device smoke, regional validation, signing, security sign-off) is tracked in open issues and `docs/release/RELEASE_GATE_ROADMAP.md`.
+Do not start arbitrary numbered phases or cosmetic work when a concrete end-to-end blocker exists.
 
-## Canonical evidence locations
+## 2. Canonical architecture rules
 
-- Current state: this file.
-- Release path and blockers: `docs/release/RELEASE_GATE_ROADMAP.md`.
-- Current post-70 roadmap: `docs/roadmap/MASTER_ROADMAP_V2.md`.
-- Historical 0–70 roadmap: `ROADMAP.md`.
-- Current phase records: `docs/phases/`.
-- Engineering governance: `docs/architecture/engineering-governance.md`.
+- `@irp/resilience-runtime` is the only production orchestration/mutation authority.
+- Linux/other hosts provide adapters to the canonical runtime composition.
+- Connectivity, routing, DNS, gateway registry, tunnels, failover, intelligence, security, telemetry and federation remain domain owners behind that boundary.
+- API, CLI, web, desktop, mobile, plugins and AI are interfaces/advisors; none may bypass policy, authorization, safety or the canonical executor.
+- AI is advisory only.
+- Important mutations require transaction/snapshot, precondition validation, apply, actual outcome verification, and rollback plus rollback verification on failure.
+- No parallel decision engine, control plane, policy engine, safety kernel, global state registry, provider registry, planner, event bus or transaction executor.
+- No synthetic provider inventory, fake credentials, fabricated throughput/latency, random usage records or false success.
+- Local safe operation must degrade gracefully when optional cloud, AI, telemetry, database or federation dependencies are unavailable where the architecture requires it.
 
-## Product objective
+Canonical architecture: [Superplatform Reference Architecture](docs/architecture/IRP-SUPERPLATFORM-REFERENCE-ARCHITECTURE.md).  
+Linux gateway/tunnel behavior: [Gateway and tunnel architecture](docs/architecture/gateway-and-tunnel-architecture.md).
 
-IRP's long-term objective is a safe, observable and policy-governed Internet control plane that can continuously measure network conditions, diagnose failures, select and apply bounded changes, verify the result, recover from failure and explain decisions across supported clients and network providers.
+## 3. Verified implementation on current main
 
-## Architecture invariants (unchanged)
+The following statements describe source and automated test/CI evidence present on or merged into the reviewed main baseline. They do **not** imply general production certification.
 
-- ResilienceRuntime remains the canonical runtime authority.
-- Never restore NetworkAutopilot as a parallel production control plane.
-- No competing authorities for runtime state, policy, decisions, safety, mutation, execution, verification, recovery, intent, or orchestration.
+### Linux runtime and gateway
 
-## Autonomous engineer checkpoint (2026-11-02)
+- The Linux gateway lifecycle is connected through the canonical runtime composition rather than an independent host control plane.
+- Gateway setup is transactional: apply, verify, rollback on failure and verify rollback.
+- Gateway restart recovery and operator status/revert/resume flows are present.
+- Linux network-namespace tests exercise gateway daemon behavior, route/tunnel lifecycle, destination verification and failover paths.
+- Debian 13 package build and clean-install/systemd acceptance checks are included in CI.
+- Live mode remains opt-in and authorization-gated. Status must distinguish requested/configured/selected/connected/committed/operational state and report blockers.
+- Gateway/tunnel behavior is not a claim that full-tunnel routing, arbitrary remote relay discovery, or every host mutation is available.
 
-- Starting base SHA: 765569723d68d7ad3e3535680d13d3797718d698 (upstream/main, post-#454)
-- Ending base SHA: (pending this PR)
-- Completed this run: reconciled PROJECT_STATE.md and ACTIVE_WORK.md with live main SHA 765569723d68d7ad3e3535680d13d3797718d698. Noted merged Linux netns e2e (PR #454) and open draft PR #455 for further Linux runtime wiring. No runtime authority changes.
-- Branches/PRs: chore/update-project-state-current-sha (this PR)
-- Actual CI: pending
-- Verified merges: PR #454 previously merged
-- Blockers: exact-SHA CI evidence; durable stores (#410); auth lifecycle (#412); CodeQL config (#420); Linux runtime soak (#254/#323); full phase 94-150 exact-SHA evidence.
-- Next prioritized tasks: address #413 with this reconciliation; monitor/advance #455; durable persistence and auth; verify phase tests on current SHA; continue remaining evidence for 94-150.
+### Gateway capacity and egress evidence (PR #576)
+
+- Gateway metadata can carry a validated service-capacity profile with freshness, throughput class, quota, terms, trust, failure domain and evidence provenance.
+- Shared capacity discovery is restricted to explicitly authorized, active/trusted, pre-enrolled gateways with fresh evidence, actual tunnel endpoint/credential references and fleet capacity.
+- Acquisition revalidates the offer and entitlement and reserves capacity through the existing fleet manager.
+- Egress verification is injected and must provide fresh real evidence; no default fake endpoint, credentials, throughput, latency or success is manufactured.
+- A capacity profile and test fixture do not establish that a real provider or deployed external egress exists.
+
+### Linux MPTCP (PR #575)
+
+- Linux MPTCP kernel readiness, configured endpoints and limits can be observed and exposed as read-only topology evidence.
+- This is **observation only**, not active MPTCP socket adoption, system-wide traffic conversion, packet bonding or bandwidth aggregation.
+- MPTCP execution requires compatible application sockets and a cooperating peer; ordinary TCP and WireGuard UDP are not automatically converted.
+
+### CI and repository checks
+
+- Current main HEAD: `b50ea2d8497d412d137d7a309709355cbe2fb06d`.
+- PR #576 was merged earlier as `01bab7cb7e196cc538ebc1d81c248d65da0dfca4`.
+- Required CI checks for recent Linux-focused PRs have been green except where Vercel preview deployments fail; Vercel is outside the current Linux delivery scope.
+- A green CI result proves only the checks actually executed. It does not prove physical hardware behavior, real provider capacity, kernel WireGuard behavior on every target, production deployment health or release certification.
+- Always re-check exact-SHA checks before a new merge or release; do not copy old green results to a new head SHA.
+
+## 4. Explicit gaps and blockers
+
+| Area | Current status | What is still required |
+|---|---|---|
+| Linux real-hardware acceptance | PARTIAL / external evidence pending | Kernel WireGuard, real Wi-Fi/Ethernet or tethered uplinks, cable/link loss, reboot, process interruption, long-running soak and recovery on Debian 13 hardware/representative host |
+| Linux DNS mutation | Intentionally restricted | A safe, explicit privileged authorization path (e.g. root/polkit) plus tests and operator controls; do not weaken the current fail-closed behavior |
+| External egress source | NOT ESTABLISHED | A real authorized provider/partner/community gateway or independent uplink with actual credentials, reachable endpoint, entitlement and terms |
+| Egress provisioning runtime | PARTIAL | Connect real inventory/acquisition/reservation/tunnel lifecycle/usage accounting/release to the canonical `ResilienceRuntime` transaction and verification flow |
+| Usage metering | NOT VERIFIED as production byte accounting | Replace any synthetic/orphaned metering with actual measured bytes and allocation lifecycle |
+| Destination-aware routing policy | PARTIAL | Prove local/direct and international/alternate path behavior against real destination classes without unnecessary full-tunnel routing |
+| Multi-uplink and multipath | PARTIAL | Real multi-interface failover; active MPTCP only with compatible application and peer; do not equate observation with execution. PR #578 adds scenarios/status/docs for uplink failover. |
+| Production API persistence | OPEN (#410) | Verify all required API domain stores and sessions use durable PostgreSQL repositories across restart and multiple instances |
+| Production PostgreSQL infrastructure | OPEN (#411) | Provision/configure paid or external infrastructure only with owner approval; migrations, pooling, backup/restore and real readiness evidence |
+| Full external validation and certification | OPEN (#323) | Clean-state complete suite, exact-SHA remote evidence, Linux runtime soak, package/runtime evidence and release inventory |
+| Production certification | NOT CERTIFIED | All applicable product, hardware, security, reliability, operational and release gates with evidence |
+
+Issue #463 remains OPEN. PR #576 removed synthetic shared-capacity behavior and established strict admission/verification boundaries; it did **not** deliver a real provider integration or a complete user-facing one-click provisioning flow. Its acceptance gates must remain open until actual source, runtime consumer and external outcome evidence exist.
+
+The historical roadmap's phase status labels must not override this table. Re-audit current code before changing any status.
+
+## 5. Safe operating assumptions
+
+- Linux Debian 13 is the immediate reference target.
+- Observe/safe mode is the default unless explicitly configured otherwise.
+- Live host mutation requires explicit opt-in and authorization.
+- Do not assume root, CAP_NET_ADMIN, kernel WireGuard, systemd, multiple uplinks, Starlink, provider credentials or a reachable relay are present on every host.
+- Do not take ownership of NetworkManager or host networking beyond the explicit adapter contract.
+- Never put secrets, private keys, provider credentials or personal tokens in docs, logs, PRs or agent context.
+- No paid service, managed database, VPS, provider plan, cloud resource or production deployment may be activated without owner approval.
+- Vercel is not a Linux product gate for the current phase.
+
+## 6. Current work selection
+
+The master execution tracker is #272. Current open workstreams relevant to delivery:
+
+1. **#323 — External validation gate:** real Linux runtime soak, exact-SHA validation and release evidence.
+2. **#463 — Autonomous egress provisioning:** real authorized capacity source and canonical runtime integration.
+3. **#410 — Durable PostgreSQL repositories:** production API persistence.
+4. **#411 — Production PostgreSQL infrastructure:** external database provisioning and operational evidence.
+
+The next implementation task must be selected by inspecting the live issue state, current main source, existing branches/PRs and dependencies. Prefer the smallest complete vertical slice that closes a user-visible gap. Do not duplicate work already merged or currently owned by another PR/agent. Open PR #578 advances multi-uplink failover evidence.
+
+## 7. Exact evidence and update protocol
+
+For every change, record:
+
+- base `main` SHA and branch name;
+- objective and explicit non-goals;
+- files/packages changed;
+- canonical owner and production consumer;
+- tests actually run and their results;
+- exact PR head SHA and CI status;
+- runtime/hardware/provider evidence, if required;
+- known limitations and remaining blockers.
+
+A feature is not VERIFIED merely because a type, class, interface, test fixture, documentation page or phase file exists. Distinguish VERIFIED, IMPLEMENTED / NOT VERIFIED, PARTIAL, PLANNED, BLOCKED and NOT SUPPORTED.
+
+Update this file and `.github/ACTIVE_WORK.md` only when the facts change. Never leave stale SHA/PR claims in either file.
