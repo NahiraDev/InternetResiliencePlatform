@@ -271,7 +271,12 @@ export function createLinuxNetworkControlPlane(
       ...(uplinkFailover ? { excludeRoute: uplinkFailover.excludesFromGeneralDiscovery } : {}),
     });
   routing.registerProvider(discoveryProvider);
-  if (uplinkFailover) routing.registerProvider(uplinkFailover.routeProvider);
+  if (uplinkFailover) {
+    routing.registerProvider(uplinkFailover.routeProvider);
+    if (options.uplinkFailover?.failback) {
+      routing.registerPolicy(uplinkFailover.failbackPolicyProvider);
+    }
+  }
   for (const provider of [
     ...(options.routeDiscoveryProviders ?? []),
     ...(wireGuard ? [wireGuard.routeDiscoveryProvider] : []),

@@ -73,7 +73,7 @@ This is **namespace evidence, not hardware**. The harness refuses to run outside
 - Real authorized egress source and one-click provisioning (#463): no real provider, entitlement or byte metering exists; not claimed.
 - Durable PostgreSQL for the hosted API (#410) and its production infrastructure (#411): hosted API only, not the Linux daemon; needs owner-approved infrastructure.
 - DNS mutation under `User=irp` (requires root or an explicit polkit design); remains fail-closed.
-- IPv6 and failback for local uplink failover; active MPTCP; `arm64`.
+- IPv6 for local uplink failover; active MPTCP; `arm64`.
 - Production certification.
 
 ## Producing the release candidate (owner action)

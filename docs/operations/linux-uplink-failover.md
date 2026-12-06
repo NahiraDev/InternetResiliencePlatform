@@ -27,6 +27,9 @@ feature stays off.
 | `IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS` | Optional, default 2000 |
 | `IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD` | Optional, consecutive failed probes before an uplink counts as down, default 2 |
 | `IRP_UPLINK_FAILOVER_RESERVED_METRIC` | Optional, default 10 |
+| `IRP_UPLINK_FAILBACK_ENABLED` | Optional; must be `1` to enable controlled failback (off by default) |
+| `IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD` | Optional; consecutive successful probes on the preferred uplink, default 3 (range 2–10) |
+| `IRP_UPLINK_FAILBACK_MIN_DWELL_MS` | Optional; minimum time on the current IRP-owned route before failback, default 120000 ms (range 0–86400000) |
 
 Mutations also need the usual live-mutation settings (`IRP_RUNTIME_MODE=live`,
 `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, `CAP_NET_ADMIN`). Without them the cycle is simulated and the
@@ -48,8 +51,13 @@ both manage routes, and enabling both is a configuration error.
   returned to its previous state.
 - **Restart.** The route stays; a restart adopts it. A change that was applied but not verified when
   the process died is rolled back at startup from the journal.
-- **No automatic failback.** A recovered preferred uplink is not switched back to; the owned route
-  moves again only when the uplink in use fails. Remove it with `ip route del default metric 10 proto 250`.
+- **Controlled failback (opt-in).** By default a recovered preferred uplink does not take the route
+  back. When explicitly enabled, IRP waits for the configured number of consecutive successful
+  interface-bound probes and the minimum dwell period on the current IRP-owned route. The existing
+  RoutingEngine then rejects only the other IRP-owned uplink candidates for that default-route
+  decision; ResilienceRuntime applies, verifies and journals the return transition. A foreign route
+  is never taken over, and failback is inactive unless the current default route is IRP-owned.
+  Remove the owned route with `ip route del default metric 10 proto 250`.
 - **Foreign routes.** If someone else's default route already sits at or below the reserved metric, IRP
   changes nothing and reports why in `GET /v1/health` (`uplinkFailover.blocker`). A route IRP did not
   install is never overwritten, even at the exact key.
@@ -62,15 +70,16 @@ both manage routes, and enabling both is a configuration error.
 
 Daemon scenarios in `apps/daemon/src/gateway-e2e.test.ts` (block "daemon uplink failover"), run in an
 empty network namespace and listed in `infra/ci/gateway-e2e-required.json`: failover on upstream loss
-with the link up, rollback when the new path cannot be verified, crash recovery with no failback, a
-change applied but not verified when the process died, a foreign route at the reserved metric, and a
-link-down no-op. The interface-bound probe is checked against real namespaces by
+with the link up, optional controlled failback after recovery, rollback when the new path cannot be
+verified, default no-failback crash recovery, a change applied but not verified when the process died,
+a foreign route at the reserved metric, and a link-down no-op. The interface-bound probe is checked against real namespaces by
 `packages/linux-client/src/linux-destination-probe.bound.integration.test.ts`.
 
 ## Limits
 
-IPv4 only; one `main`-table default route; no failback; no policy routing, per-destination routing,
-DNS, tunnel, gateway or MPTCP; the probe target is one TCP service chosen by the operator, and a
+IPv4 only; one `main`-table default route; failback is opt-in and IPv4-only; no policy routing,
+per-destination routing, DNS, tunnel, gateway or MPTCP; the probe target is one TCP service chosen by
+the operator, and a
 target that is down for every uplink causes no change. No evidence yet from physical uplinks, a
 tethered phone, a hot-plugged interface, a network manager that rewrites routes, or a soak.
 Per-uplink DNS and captive portals are not considered.

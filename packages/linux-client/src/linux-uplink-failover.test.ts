@@ -13,6 +13,7 @@ function build(opts: {
   routes?: () => Route[];
   results?: Record<string, () => TcpProbeResult['outcome']>;
   threshold?: number;
+  failback?: { successThreshold: number; minDwellMs: number };
 }) {
   const results = opts.results ?? {};
   let clock = 1_000_000;
@@ -21,6 +22,7 @@ function build(opts: {
     probeHost: '203.0.113.10',
     probePort: 443,
     ...(opts.threshold ? { failureThreshold: opts.threshold } : {}),
+    ...(opts.failback ? { failback: opts.failback } : {}),
     now: () => clock,
     probe: async (name) => ({
       outcome: results[name]?.() ?? 'connected',
@@ -133,6 +135,115 @@ describe('LinuxUplinkFailover', () => {
   });
 });
 
+
+describe('controlled uplink failback', () => {
+  const ownedSecondary: Route[] = [
+    ...native,
+    { dev: 'eth1', gateway: '10.1.0.1', metric: 10, protocol: '250' },
+  ];
+
+  it('waits for repeated preferred-uplink success and active-route dwell, then emits a canonical routing signal', async () => {
+    const { failover, tick } = build({
+      routes: () => ownedSecondary,
+      failback: { successThreshold: 3, minDwellMs: 60_000 },
+    });
+    const runtimeContext = { correlationId: 'controlled-failback' } as never;
+
+    await failover.routeProvider.discoverRoutes({} as never);
+    expect(failover.status().failback).toMatchObject({
+      enabled: true,
+      preferredUplink: 'eth0',
+      activeUplink: 'eth1',
+      eligible: false,
+      consecutiveSuccesses: 1,
+      reason: 'waiting for 3 consecutive successful probes',
+    });
+
+    tick(30_000);
+    await failover.routeProvider.discoverRoutes({} as never);
+    expect(failover.status().failback).toMatchObject({
+      eligible: false,
+      consecutiveSuccesses: 2,
+      remainingDwellMs: 30_000,
+    });
+
+    tick(30_000);
+    await failover.measure();
+    await failover.routeProvider.discoverRoutes({} as never);
+    expect(failover.status().failback).toMatchObject({
+      eligible: true,
+      consecutiveSuccesses: 3,
+      remainingDwellMs: 0,
+    });
+
+    const collected = await failover.observationProvider.collect(runtimeContext);
+    expect(collected.observations).toContainEqual(
+      expect.objectContaining({
+        metric: 'uplink_failback_available',
+        value: true,
+        metadata: {
+          destination: '0.0.0.0/0',
+          activeUplink: 'eth1',
+          preferredUplink: 'eth0',
+        },
+      }),
+    );
+
+    const destination = { kind: 'default', value: 'default', family: 'dual' };
+    const preferred = await failover.failbackPolicyProvider.evaluate({
+      destination,
+      route: { interfaceName: 'eth0', metadata: { uplinkFailover: true } },
+    } as never);
+    const current = await failover.failbackPolicyProvider.evaluate({
+      destination,
+      route: { interfaceName: 'eth1', metadata: { uplinkFailover: true } },
+    } as never);
+    const unrelated = await failover.failbackPolicyProvider.evaluate({
+      destination,
+      route: { interfaceName: 'irpwg0', metadata: { pathType: 'vpn' } },
+    } as never);
+    expect(preferred.allowed).toBe(true);
+    expect(current).toMatchObject({ allowed: false });
+    expect(unrelated.allowed).toBe(true);
+
+    const operatorOverride = await failover.failbackPolicyProvider.evaluate({
+      destination,
+      route: { interfaceName: 'eth1', metadata: { uplinkFailover: true } },
+      manualOverride: {
+        mode: 'require-path',
+        target: 'path:uplink-default:01:eth1',
+        reason: 'operator-selected path',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    } as never);
+    expect(operatorOverride.allowed).toBe(true);
+  });
+
+  it('does not request failback for an unavailable preferred uplink or a route IRP does not own', async () => {
+    const unavailable = build({
+      routes: () => ownedSecondary,
+      results: { eth0: () => 'unavailable' },
+      failback: { successThreshold: 2, minDwellMs: 0 },
+    });
+    await unavailable.failover.routeProvider.discoverRoutes({} as never);
+    await unavailable.failover.measure();
+    expect(unavailable.failover.status().failback).toMatchObject({ eligible: false });
+    expect((await unavailable.failover.observationProvider.collect({ correlationId: 'no-probe' } as never)).observations)
+      .not.toContainEqual(expect.objectContaining({ metric: 'uplink_failback_available' }));
+
+    const foreign = build({
+      routes: () => native,
+      failback: { successThreshold: 2, minDwellMs: 0 },
+    });
+    await foreign.failover.routeProvider.discoverRoutes({} as never);
+    expect(foreign.failover.status().failback).toMatchObject({
+      enabled: true,
+      eligible: false,
+      reason: 'the active default route is not an IRP-owned route',
+    });
+  });
+});
+
 describe('uplink failover configuration', () => {
   const base = {
     IRP_UPLINK_FAILOVER_ENABLED: '1',
@@ -163,5 +274,40 @@ describe('uplink failover configuration', () => {
     const env = readLinuxNetworkingEnvironment({ ...base, IRP_GATEWAY_SELECTION_ENABLED: '1' });
     expect(env.errors.join(' ')).toContain('cannot be enabled together with gateway selection');
     expect(env.uplinkFailover).toBeUndefined();
+  });
+});
+
+
+describe('uplink failback environment configuration', () => {
+  const base = {
+    IRP_UPLINK_FAILOVER_ENABLED: '1',
+    IRP_UPLINK_FAILOVER_INTERFACES: 'eth0,eth1',
+    IRP_UPLINK_FAILOVER_PROBE_HOST: '203.0.113.10',
+    IRP_UPLINK_FAILOVER_PROBE_PORT: '443',
+  };
+
+  it('is disabled by default and reads bounded opt-in settings', () => {
+    expect(readLinuxNetworkingEnvironment(base).uplinkFailover?.failback).toBeUndefined();
+    const enabled = readLinuxNetworkingEnvironment({
+      ...base,
+      IRP_UPLINK_FAILBACK_ENABLED: '1',
+      IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD: '4',
+      IRP_UPLINK_FAILBACK_MIN_DWELL_MS: '0',
+    });
+    expect(enabled.errors).toEqual([]);
+    expect(enabled.uplinkFailover?.failback).toEqual({ successThreshold: 4, minDwellMs: 0 });
+  });
+
+  it('rejects invalid stability thresholds and an orphan failback flag', () => {
+    const invalid = readLinuxNetworkingEnvironment({
+      ...base,
+      IRP_UPLINK_FAILBACK_ENABLED: '1',
+      IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD: '1',
+    });
+    expect(invalid.uplinkFailover).toBeUndefined();
+    expect(invalid.errors.join('; ')).toContain('failback successThreshold');
+
+    const orphan = readLinuxNetworkingEnvironment({ IRP_UPLINK_FAILBACK_ENABLED: '1' });
+    expect(orphan.errors.join('; ')).toContain('requires IRP_UPLINK_FAILOVER_ENABLED=1');
   });
 });

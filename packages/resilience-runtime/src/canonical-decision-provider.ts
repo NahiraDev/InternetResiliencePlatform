@@ -61,16 +61,19 @@ export class CanonicalDecisionProvider implements DecisionProvider {
       await this.subsystem.decide(incidents, context),
       context.compiledIntent,
     );
-    const hasObservedEgressFailure =
-      context.observationSnapshot?.observations.some(
-        (observation) =>
-          observation.metric === 'destination_egress_reachable' &&
-          observation.value === false &&
+    const hasObservedRouteChangeSignal =
+      context.observationSnapshot?.observations.some((observation) => {
+        const hasDestination =
           typeof observation.metadata.destination === 'string' &&
-          observation.metadata.destination.length > 0,
-      ) ?? false;
+          observation.metadata.destination.length > 0;
+        return (
+          hasDestination &&
+          ((observation.metric === 'destination_egress_reachable' && observation.value === false) ||
+            (observation.metric === 'uplink_failback_available' && observation.value === true))
+        );
+      }) ?? false;
     if (
-      (!incidents.length && !context.compiledIntent && !hasObservedEgressFailure) ||
+      (!incidents.length && !context.compiledIntent && !hasObservedRouteChangeSignal) ||
       !context.observationSnapshot
     )
       return candidates;

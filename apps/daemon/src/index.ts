@@ -465,8 +465,15 @@ export class RuntimeDaemonHost {
       };
     }
     const improvement = currentScore === undefined ? selectedScore : selectedScore - currentScore;
+    const currentCandidate = current
+      ? decision.candidates.find((candidate) => candidate.path.id === current.id)
+      : undefined;
+    const currentRejected = currentCandidate?.eligibility === 'rejected';
+    // A policy-rejected current path must be left even when its old score was numerically
+    // competitive; hysteresis applies only between candidates that remain eligible.
     const switching =
-      selected.path.id !== current?.id && improvement >= this.routing.config.hysteresis;
+      selected.path.id !== current?.id &&
+      (currentRejected || improvement >= this.routing.config.hysteresis);
     const selectedDomains = new Set(failureDomains(selected.path));
     const diverseAlternativeCount = decision.candidates.filter(
       (candidate) =>
@@ -488,6 +495,7 @@ export class RuntimeDaemonHost {
       risk: switching && diverseAlternativeCount === 0 ? 0.45 : 0.2,
       explanation: [
         decision.plan.reason,
+        ...(currentRejected ? ['current path is rejected by an active routing policy'] : []),
         `routing candidates: ${candidates.length}`,
         `failure-domain-diverse alternatives: ${diverseAlternativeCount}`,
         ...(currentFailureDomains.length
