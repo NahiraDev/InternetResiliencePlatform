@@ -35,6 +35,8 @@ const daemonEntry = resolve(process.env.IRP_SOAK_DAEMON ?? join(ROOT, 'apps/daem
 const CYCLE_MS = 30_000; // the daemon's fixed scheduler interval
 const FAILOVER_BUDGET_MS = 4 * CYCLE_MS + 30_000;
 const SAMPLE_MS = 10_000;
+// The lab's peer namespace must outlive the soak, including the failback scenario and teardown.
+const PEER_LIFETIME_BUFFER_SECONDS = 1800;
 const MIN_POSITIVE = Number.isFinite(minutes) && minutes > 0;
 if (!MIN_POSITIVE) throw new Error('IRP_SOAK_MINUTES must be a positive number');
 
@@ -92,7 +94,7 @@ const carrying = () => {
 const lab = await createGatewayEgressLab({
   dualUplink: true,
   uplinksOnly: true,
-  peerLifetimeSeconds: Math.ceil(minutes * 60 + 1800),
+  peerLifetimeSeconds: Math.ceil(minutes * 60 + PEER_LIFETIME_BUFFER_SECONDS),
 });
 const dir = mkdtempSync(join(tmpdir(), 'irp-soak-'));
 await lab.startDestinationListener();
@@ -218,6 +220,7 @@ const check = (name, ok, detail = {}) => {
 // Fails the moment the committed route leaves `dev` before `untilMs`, or the kernel shows a duplicate
 // IRP-owned default route or a changed foreign route.
 const holdRoute = async (name, dev, untilMs, foreignBefore) => {
+  const heldFrom = Date.now();
   while (Date.now() < untilMs) {
     if (!ownedOn(dev)) return check(name, false, { expected: dev, owned: owned() });
     if (owned().length > 1) return check(name, false, { duplicateOwned: owned() });
@@ -225,7 +228,7 @@ const holdRoute = async (name, dev, untilMs, foreignBefore) => {
       return check(name, false, { foreignChanged: foreignRoutes() });
     await delay(1000);
   }
-  check(name, true, { route: dev, heldForMs: Math.round(untilMs - Date.now()) });
+  check(name, true, { route: dev, heldForMs: Date.now() - heldFrom });
 };
 const foreignRoutes = () => defaultRoutes().filter((r) => String(r.protocol) !== '250');
 async function failbackScenario() {
@@ -392,7 +395,6 @@ try {
   if (owned().length !== 0) violate('IRP installed a route while both uplinks were healthy');
 
   let round = 0;
-  const byIface = new Map(lab.uplinks.map((u) => [u.interfaceName, u]));
   while (Date.now() < endsAt || round < minRounds) {
     round += 1;
     const from = carrying();
@@ -454,7 +456,7 @@ try {
   stopping = true;
   await killDaemon().catch(() => undefined);
   const final = report.samples.filter((s) => Number.isFinite(s.rssKb));
-  const pick = (list) => list.length > 0;
+  const hasSamples = final.length > 0;
   report.finishedAt = new Date().toISOString();
   report.violations = violations;
   report.summary = {
@@ -463,10 +465,10 @@ try {
     maxFailoverMs: Math.max(0, ...report.rounds.map((r) => r.failoverMs ?? 0)),
     samples: report.samples.length,
     maxSchedulerFailures: Math.max(0, ...report.samples.map((s) => s.failedTotal ?? 0)),
-    rssKbFirst: pick(final) ? final[0].rssKb : null,
-    rssKbMax: pick(final) ? Math.max(...final.map((s) => s.rssKb)) : null,
-    fdsFirst: pick(final) ? final[0].fds : null,
-    fdsMax: pick(final) ? Math.max(...final.map((s) => s.fds)) : null,
+    rssKbFirst: hasSamples ? final[0].rssKb : null,
+    rssKbMax: hasSamples ? Math.max(...final.map((s) => s.rssKb)) : null,
+    fdsFirst: hasSamples ? final[0].fds : null,
+    fdsMax: hasSamples ? Math.max(...final.map((s) => s.fds)) : null,
   };
   if (failbackReport.passed === null) violate('the failback scenario did not complete');
   failbackReport.passed =
