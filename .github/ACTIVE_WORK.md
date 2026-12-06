@@ -6,12 +6,12 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (PR #576 merge)
+- Reviewed main SHA: `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (squash of PR #578)
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
-- Latest merged slices: PR #575 (read-only Linux MPTCP readiness/endpoint observation), PR #576 (real shared-capacity evidence admission and fail-closed egress verification).
-- Current documentation reconciliation: branch `docs/canonical-product-goals-and-agent-handoff`.
+- Latest merged slices: PR #578 (Linux host IPv4 default-route uplink failover, namespace-verified), PR #575 (read-only Linux MPTCP readiness/endpoint observation), PR #576 (real shared-capacity evidence admission and fail-closed egress verification).
+- Current documentation reconciliation: none (docs PR #577 merged earlier).
 - Open master/workstream trackers: #272, #323, #410, #411, #463.
 - Vercel checks are not part of the current Linux delivery priority; do not spend implementation time on them unless explicitly reprioritized.
 
@@ -54,6 +54,4 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Branch `feat/linux-uplink-route-failover` (Linux implementation owner, slot A): host IPv4 default-route failover between existing uplinks.
-- Scope: interface-bound reachability probe, route candidates and observation in `packages/linux-client`, one routing-engine hook, one decision-provider preference rule, tunnel-free dual-uplink lab mode, daemon namespace scenarios, `docs/operations/linux-uplink-failover.md`.
-- Non-goals: DNS, tunnels, gateways, MPTCP, external egress, IPv6, failback.
+- None. PR #578 (Linux uplink failover) has been merged to main. Next work must be selected from live issues, current main, and open PRs after inspecting for remaining concrete gaps.
