@@ -206,6 +206,18 @@ describe('controlled uplink failback', () => {
     expect(preferred.allowed).toBe(true);
     expect(current).toMatchObject({ allowed: false });
     expect(unrelated.allowed).toBe(true);
+
+    const operatorOverride = await failover.failbackPolicyProvider.evaluate({
+      destination,
+      route: { interfaceName: 'eth1', metadata: { uplinkFailover: true } },
+      manualOverride: {
+        mode: 'require-path',
+        target: 'path:uplink-default:01:eth1',
+        reason: 'operator-selected path',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    } as never);
+    expect(operatorOverride.allowed).toBe(true);
   });
 
   it('does not request failback for an unavailable preferred uplink or a route IRP does not own', async () => {

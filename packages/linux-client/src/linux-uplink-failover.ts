@@ -439,7 +439,13 @@ export class LinuxUplinkFailover {
    * remains the only route mutation authority.
    */
   readonly failbackPolicyProvider: RoutingPolicyProvider = {
-    evaluate: ({ destination, route }) => {
+    evaluate: ({ destination, route, manualOverride }) => {
+      const overrideIsActive =
+        manualOverride !== undefined &&
+        manualOverride.mode !== 'clear' &&
+        (manualOverride.expiresAt === undefined || Date.parse(manualOverride.expiresAt) > this.now());
+      // An active operator override wins; failback must never silently countermand it.
+      if (overrideIsActive) return { allowed: true };
       const preferred = this.failbackTarget();
       if (
         !preferred ||
