@@ -63,6 +63,16 @@ describe('route normalization and destination matching', () => {
       ),
     ).toBe(true);
   });
+
+  it('keeps an explicit IPv4 default destination from matching an IPv6 default route', () => {
+    const destination = parseDestination('0.0.0.0/0');
+    const ipv4Default = normalizeRoute(route('v4-default', '0.0.0.0/0'));
+    const ipv6Default = normalizeRoute(route('v6-default', '::/0'));
+
+    expect(destination.family).toBe('ipv4');
+    expect(routeMatchesDestination(ipv4Default, destination)).toBe(true);
+    expect(routeMatchesDestination(ipv6Default, destination)).toBe(false);
+  });
 });
 
 describe('routing engine decisions', () => {

@@ -54,6 +54,6 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Documentation normalization: `docs/canonical-product-goals-and-agent-handoff`.
-- Scope: canonical product goals, source-of-truth hierarchy, current project state, agent startup protocol and documentation navigation.
-- This documentation PR must not alter runtime code, tests, release settings or deployment configuration.
+- Branch `feat/linux-uplink-route-failover` (Linux implementation owner, slot A): host IPv4 default-route failover between existing uplinks.
+- Scope: interface-bound reachability probe, route candidates and observation in `packages/linux-client`, one routing-engine hook, one decision-provider preference rule, tunnel-free dual-uplink lab mode, daemon namespace scenarios, `docs/operations/linux-uplink-failover.md`.
+- Non-goals: DNS, tunnels, gateways, MPTCP, external egress, IPv6, failback.

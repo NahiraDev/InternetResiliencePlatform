@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "89aeea12533e8660a8dcf3851ea06d82712f53ed454cb020cc58f71e4c792adc",
+  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
   "source": "canonical adapter registry (executed)",
   "registryAdapters": [
     {
@@ -191,6 +191,7 @@
         "packages/resilience-runtime/src/adapter-registry.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
@@ -205,6 +206,7 @@
         "packages/resilience-runtime/src/adapter-registry.ts#connectivity",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
@@ -477,6 +479,7 @@
         "packages/resilience-runtime/src/adapter-registry.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
@@ -494,6 +497,7 @@
         "packages/resilience-runtime/src/adapter-registry.ts#routing",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"

@@ -61,7 +61,18 @@ export class CanonicalDecisionProvider implements DecisionProvider {
       await this.subsystem.decide(incidents, context),
       context.compiledIntent,
     );
-    if ((!incidents.length && !context.compiledIntent) || !context.observationSnapshot)
+    const hasObservedEgressFailure =
+      context.observationSnapshot?.observations.some(
+        (observation) =>
+          observation.metric === 'destination_egress_reachable' &&
+          observation.value === false &&
+          typeof observation.metadata.destination === 'string' &&
+          observation.metadata.destination.length > 0,
+      ) ?? false;
+    if (
+      (!incidents.length && !context.compiledIntent && !hasObservedEgressFailure) ||
+      !context.observationSnapshot
+    )
       return candidates;
 
     const pathEvidence = await this.pathFor(context);
@@ -174,13 +185,14 @@ const applyPathEvidence = (
   context: RuntimeContext,
 ): readonly CandidateAction[] => {
   if (!evidence) return candidates;
-  const routeCandidate = candidates.find((candidate) => candidate.intent === 'route_change');
   const metadata = {
     pathEvidence: evidence,
     destination: evidence.destination,
     ...(evidence.selectedPathId ? { pathId: evidence.selectedPathId } : {}),
   };
+
   if (evidence.recommendation !== 'switch') {
+    const routeCandidate = candidates.find((candidate) => candidate.intent === 'route_change');
     return routeCandidate
       ? candidates.map((candidate) =>
           candidate === routeCandidate
@@ -189,43 +201,45 @@ const applyPathEvidence = (
         )
       : candidates;
   }
+
+  // A confirmed switch makes the fallback noop contradictory. Remove only that noop;
+  // preserve the ordering of every other actionable candidate (including security responses).
+  const actionableCandidates = candidates.filter((candidate) => candidate.intent !== 'noop');
+  const routeCandidate = actionableCandidates.find((candidate) => candidate.intent === 'route_change');
   if (routeCandidate) {
-    return candidates.map((candidate) =>
-      candidate === routeCandidate
-        ? {
-            ...candidate,
-            expectedBenefit: Math.max(candidate.expectedBenefit, evidence.expectedBenefit),
-            risk: Math.min(candidate.risk, evidence.risk),
-            confidence: Math.max(candidate.confidence, evidence.confidence),
-            metadata: { ...candidate.metadata, ...metadata },
-          }
-        : candidate,
+    const updatedRouteCandidate = {
+      ...routeCandidate,
+      expectedBenefit: Math.max(routeCandidate.expectedBenefit, evidence.expectedBenefit),
+      risk: Math.min(routeCandidate.risk, evidence.risk),
+      confidence: Math.max(routeCandidate.confidence, evidence.confidence),
+      metadata: { ...routeCandidate.metadata, ...metadata },
+    };
+    return actionableCandidates.map((candidate) =>
+      candidate === routeCandidate ? updatedRouteCandidate : candidate,
     );
   }
-  const confidence = Math.max(0.01, Math.min(1, evidence.confidence));
-  return [
-    ...candidates,
-    {
-      id: nextId('candidate'),
-      schemaVersion: 1,
-      createdAt: nowIso(),
-      correlationId: context.correlationId,
-      source: 'routing-path-evidence',
-      metadata,
-      intent: 'route_change',
-      expectedBenefit: evidence.expectedBenefit,
-      risk: evidence.risk,
-      confidence,
-      requiredCapabilities: ['route.write'],
-      dependencies: ['route_change', evidence.selectedPathId ?? 'routing'],
-      postconditions: ['route_change verified', 'destination reachable'],
-      verificationRequirements: ['route_change postcondition', 'destination outcome'],
-      rollbackStrategy: 'restore-previous-route',
-      rejectionReasons: [],
-    },
-  ];
-};
 
+  const confidence = Math.max(0.01, Math.min(1, evidence.confidence));
+  const candidate: CandidateAction = {
+    id: nextId('candidate'),
+    schemaVersion: 1,
+    createdAt: nowIso(),
+    correlationId: context.correlationId,
+    source: 'routing-path-evidence',
+    metadata,
+    intent: 'route_change',
+    expectedBenefit: evidence.expectedBenefit,
+    risk: evidence.risk,
+    confidence,
+    requiredCapabilities: ['route.write'],
+    dependencies: ['route_change', evidence.selectedPathId ?? 'routing'],
+    postconditions: ['route_change verified', 'destination reachable'],
+    verificationRequirements: ['route_change postcondition', 'destination outcome'],
+    rollbackStrategy: 'restore-previous-route',
+    rejectionReasons: [],
+  };
+  return [...actionableCandidates, candidate];
+};
 const withIntentMetadata = (
   candidates: readonly CandidateAction[],
   intent: CompiledIntent | undefined,
@@ -309,15 +323,32 @@ const decisionType = (intent: CandidateAction['intent'] | undefined): DecisionTy
   }
 };
 
-const preferredIntent = (recommendation: AgentRecommendation): CandidateAction['intent'] | null => {
+/**
+ * A source-only failover cannot change which path a destination takes. When path evidence has
+ * already recommended switching the route to the failing destination, that route change is the
+ * answer to an egress failure, so the diagnosis prefers it over a failover of the active source.
+ */
+const hasRouteSwitchEvidence = (candidates: readonly CandidateAction[]): boolean =>
+  candidates.some(
+    (candidate) =>
+      candidate.intent === 'route_change' &&
+      (candidate.metadata as { pathEvidence?: { recommendation?: string } }).pathEvidence
+        ?.recommendation === 'switch',
+  );
+
+const preferredIntent = (
+  recommendation: AgentRecommendation,
+  candidates: readonly CandidateAction[],
+): CandidateAction['intent'] | null => {
   switch (recommendation.diagnosis) {
     case 'dns_failure':
       return 'dns_switch';
     case 'packet_loss':
     case 'latency_degradation':
       return 'route_change';
-    case 'transport_failure':
     case 'upstream_or_egress_issue':
+      return hasRouteSwitchEvidence(candidates) ? 'route_change' : 'connectivity_failover';
+    case 'transport_failure':
     case 'ipv6_failure':
       return 'connectivity_failover';
     case 'tls_failure':
@@ -349,7 +380,7 @@ const applyRecommendation = (
   recommendation: AgentRecommendation | null,
 ): readonly CandidateAction[] => {
   if (!recommendation || recommendation.confidence < 0.65) return candidates;
-  const preferred = preferredIntent(recommendation);
+  const preferred = preferredIntent(recommendation, candidates);
   if (!preferred) return candidates;
 
   return candidates.map((candidate) =>
@@ -378,7 +409,7 @@ const ensureRecommendedCandidate = (
   context: RuntimeContext,
 ): readonly CandidateAction[] => {
   if (!recommendation || recommendation.confidence < 0.65) return candidates;
-  const preferred = preferredIntent(recommendation);
+  const preferred = preferredIntent(recommendation, candidates);
   if (!preferred || candidates.some((candidate) => candidate.intent === preferred))
     return candidates;
 

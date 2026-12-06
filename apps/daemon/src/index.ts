@@ -136,6 +136,9 @@ export class RuntimeDaemonHost {
           ...(this.networking.gatewaySelection
             ? { gatewaySelection: this.networking.gatewaySelection }
             : {}),
+          ...(this.networking.uplinkFailover
+            ? { uplinkFailover: this.networking.uplinkFailover }
+            : {}),
           canonicalExtensions: this.canonicalExtensions,
         })
       : undefined;
@@ -1045,6 +1048,8 @@ export class RuntimeDaemonHost {
       (await this.tunnelPlane?.verify(activeTunnel).catch(() => false)) === true;
     return {
       configurationErrors: [...this.networking.errors],
+      /** Local uplink failover: what was measured and which default route IRP owns, if any. */
+      uplinkFailover: this.linuxPlane?.uplinkFailover?.status() ?? { configured: false as const },
       gatewaySelection: {
         requested: this.networking.gatewaySelectionRequested ?? false,
         configured: plane?.configured ?? false,

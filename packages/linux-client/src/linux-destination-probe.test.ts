@@ -4,6 +4,7 @@ import type { RuntimeContext } from '@irp/resilience-runtime';
 import { parseDestination } from '@irp/routing';
 import {
   LinuxTcpDestinationProbe,
+  BOUND_TCP_PROBE_SCRIPT,
   TCP_PROBE_SCRIPT,
   type ProbeCommandResult,
   type ProbeCommandRunner,
@@ -214,5 +215,37 @@ describe('LinuxTcpDestinationProbe against a real loopback socket', () => {
     const probe = new LinuxTcpDestinationProbe({ port });
     const outcome = await probe.verifyDestination(parseDestination('127.0.0.1'), context);
     expect(outcome.status).toBe('degraded');
+  });
+});
+
+describe('interface-bound probe', () => {
+  it('runs the fixed perl program with host, port, timeout and device as argv only', async () => {
+    const runner = new ScriptedRunner({ stdout: line('connected') });
+    const probe = new LinuxTcpDestinationProbe({ port: 8080, timeoutMs: 1500, interfaceName: 'eth1', runner });
+    const result = await probe.probe('203.0.113.10');
+    expect(result.outcome).toBe('connected');
+    expect(runner.calls[0]?.file).toBe('perl');
+    expect(runner.calls[0]?.args).toEqual(['-e', BOUND_TCP_PROBE_SCRIPT, '203.0.113.10', '8080', '1500', 'eth1']);
+  });
+
+  it('wraps the bound probe in ip netns exec when a namespace is set', async () => {
+    const runner = new ScriptedRunner({ stdout: line('connected') });
+    await new LinuxTcpDestinationProbe({ port: 80, netns: 'lab', interfaceName: 'a0', runner }).probe('203.0.113.10');
+    expect(runner.calls[0]?.file).toBe('ip');
+    expect(runner.calls[0]?.args.slice(0, 4)).toEqual(['netns', 'exec', 'lab', 'perl']);
+  });
+
+  it('refuses IPv6 and hostnames instead of silently probing another path', async () => {
+    const runner = new ScriptedRunner({ stdout: line('connected') });
+    const probe = new LinuxTcpDestinationProbe({ port: 80, interfaceName: 'eth1', runner });
+    expect((await probe.probe('2001:db8::1')).code).toBe('INVALID_HOST');
+    expect((await probe.probe('example.com')).code).toBe('INVALID_HOST');
+    expect(runner.calls).toHaveLength(0);
+  });
+
+  it('rejects interface names that could be read as options or paths', () => {
+    for (const bad of ['', '-x', 'a/b', 'a b', 'averyveryverylongname', 'a;b']) {
+      expect(() => new LinuxTcpDestinationProbe({ port: 80, interfaceName: bad })).toThrow(RangeError);
+    }
   });
 });

@@ -183,10 +183,11 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 | Kill switch, DNS through the tunnel | Not applied by this path (reported as not active) |
 | Failover of one tunnel endpoint between two uplinks (upstream loss, link down) | Operational in network namespaces, IPv4 |
 | IPv6 uplink pinning | Implemented, not tested |
+| Local failover of the host IPv4 default route between existing uplinks (no tunnel; `IRP_UPLINK_FAILOVER_*`) | Operational in network namespaces; see `docs/operations/linux-uplink-failover.md` |
 | Operator inspect / revert / resume of a committed gateway (`irp gateway status|revert|resume`, daemon control API) | Operational in network namespaces |
 | Full-tunnel routing, more than one tunnel endpoint | Not implemented |
 
-Only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel.
+In gateway mode only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel. Uplink failover is a separate, mutually exclusive mode that does change the default route.
 
 Other limits: the pre-selection probe is transport evidence only; a destination that stays unreachable is retried every cycle; a short destination outage after commit causes teardown and re-establishment; a gateway mutation that cannot be proven undone is reported as failed and the runtime stays failed until restart; if the runtime's own check fails just after commit, the cycle is `degraded`, the committed gateway stays, and a later cycle replaces it if the destination is still unreachable.
 

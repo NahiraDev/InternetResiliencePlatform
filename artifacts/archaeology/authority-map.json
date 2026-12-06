@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "89aeea12533e8660a8dcf3851ea06d82712f53ed454cb020cc58f71e4c792adc",
+  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
   "contractAuthorities": {
     "runtime": "@irp/resilience-runtime",
     "decision": "@irp/resilience-runtime",
@@ -69,6 +69,12 @@
       "role": "privileged-mutation-boundary"
     },
     {
+      "path": "packages/linux-client/src/linux-uplink-failover.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
       "path": "packages/resilience-runtime/src/canonical-runtime-composition.ts",
       "owner": "@irp/resilience-runtime",
       "composesCanonicalRuntime": true,
@@ -114,12 +120,12 @@
   ],
   "violations": [],
   "summary": {
-    "hosts": 15,
+    "hosts": 16,
     "violations": 0,
     "singleProductionAuthority": true,
     "authoritiesByRole": {
       "host-composition": 7,
-      "privileged-mutation-boundary": 5,
+      "privileged-mutation-boundary": 6,
       "safety-kernel-host": 3
     },
     "authorityOwners": [

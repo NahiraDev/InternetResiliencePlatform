@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "89aeea12533e8660a8dcf3851ea06d82712f53ed454cb020cc58f71e4c792adc",
+  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
@@ -25,6 +25,10 @@
     {
       "marker": "direct-route-mutation",
       "path": "apps/daemon/src/dns-restore.ts"
+    },
+    {
+      "marker": "direct-route-mutation",
+      "path": "apps/daemon/src/gateway-e2e.test.ts"
     },
     {
       "marker": "direct-route-mutation",
@@ -78,6 +82,10 @@
     },
     {
       "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts"
+    },
+    {
+      "marker": "postcondition-check",
       "path": "packages/resilience-runtime/src/planning/planner.ts"
     },
     {
@@ -119,8 +127,8 @@
   ],
   "summary": {
     "entrypoints": 2,
-    "mutationSites": 5,
-    "verificationSites": 19,
+    "mutationSites": 6,
+    "verificationSites": 20,
     "everyEntrypointComposesCanonically": true,
     "noDirectRuntimeConstruction": true
   }
