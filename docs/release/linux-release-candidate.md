@@ -2,7 +2,7 @@
 
 **Status:** release candidate path for the first real Linux release. **Prerelease / developer preview; not production-certified.** Nothing here is tagged or published. Tagging, publishing and any production claim need the repository owner's explicit approval.
 
-Base: `main` at `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (PR #578) plus the change that adds the runtime soak and the draft-release job (this document's PR). Re-check exact-SHA CI for any later head before relying on this page.
+Base: `main` at `40df8ccdd2f8545007a1049d3412df703cbeed70` (PR #581 merge). This baseline includes the packaged-daemon soak and opt-in controlled-failback scenario. Re-check exact-SHA CI for any later head before relying on this page.
 
 ## The artifact
 
@@ -34,6 +34,8 @@ Operation, configuration and uninstall details: [Linux end-user guide](../operat
 
 Evidence level is stated for each row. CI rows are exact-SHA GitHub Actions results and only prove the checks that ran.
 
+**Latest exact-SHA check (main `40df8ccdd2f8545007a1049d3412df703cbeed70`, checked 2026-12-07):** Architecture contract, Linux primary device, Linux network-namespace chain, System Assurance and Runtime Lab passed. The required Linux gateway daemon namespace E2E was still `in_progress`, so the dependent repository validation job (including real-PostgreSQL validation) had not started. In the Linux Daemon Package run, the `.deb` build and clean Debian 13 systemd install job passed; packaged runtime soak remained `in_progress`. The two run pages are [CI #47702978528](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978528) and [Linux Daemon Package #47702978386](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978386). These are pending results, not green gates.
+
 | Release requirement                                                                                                      | Evidence                                                                                                                              | Level                                                                                                              |
 | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | Package builds, is inspectable and reproducible                                                                          | _Build irp-daemon .deb_                                                                                                               | CI, Debian 13 container                                                                                            |
@@ -43,9 +45,9 @@ Evidence level is stated for each row. CI rows are exact-SHA GitHub Actions resu
 | Upgrade keeps `irp.env` and credential, restarts the daemon, gateway recovers; upgrade over the earlier symlinked layout | same job                                                                                                                              | CI, namespace lab                                                                                                  |
 | Removal and reinstall leave no broken paths and keep `irp.env`; purge completes                                          | same job (purge's effect on `/etc/irp` and state is not asserted by the job)                                                          | CI, container                                                                                                      |
 | Kernel/network behavior: route, tunnel, destination verification, rollback, interrupted-transaction recovery             | _Linux network-namespace end-to-end chain_, _Linux gateway end-to-end (daemon, namespaces, required)_ with the required-test manifest | CI, disposable namespaces; WireGuard is kernel when the runner has the module, otherwise a labelled userspace shim |
-| Local uplink failover between two existing uplinks (default route), verified rollback, restart recovery                  | six daemon scenarios in `apps/daemon/src/gateway-e2e.test.ts`, listed in `infra/ci/gateway-e2e-required.json`                         | CI, namespaces only; IPv4; no failback                                                                             |
+| Local uplink failover between two existing uplinks (default route), verified rollback, restart recovery and opt-in controlled failback | required daemon scenarios in `apps/daemon/src/gateway-e2e.test.ts`, listed in `infra/ci/gateway-e2e-required.json`; opt-in failback added to the packaged soak by PR #581 | CI, isolated namespaces only; IPv4; no physical-uplink evidence |
 | Operator recovery (status, revert, resume)                                                                               | gateway operator tests and the acceptance job                                                                                         | CI                                                                                                                 |
-| **Sustained runtime soak of the packaged daemon**                                                                        | `scripts/soak-linux-daemon.mjs`, CI job _Packaged daemon runtime soak (namespace)_ (15 min, ≥3 rounds, uploads `soak-report.json`)    | CI, namespace                                                                                                      |
+| **Sustained runtime soak of the packaged daemon**                                                                        | `scripts/soak-linux-daemon.mjs`, CI job _Packaged daemon runtime soak (namespace)_ (15-minute base soak plus the opt-in controlled-failback scenario of about 11 minutes; uploads `soak-report.json`) | CI, isolated namespace only; on SHA `40df8cc` the soak step was still in progress at last check |
 
 ### Controlled failback scenario (opt-in, namespace)
 
@@ -75,7 +77,7 @@ This is **namespace evidence, not hardware**. The harness refuses to run outside
 ### Post-release capabilities (do not block a Linux prerelease)
 
 - Real authorized egress source and one-click provisioning (#463): no real provider, entitlement or byte metering exists; not claimed.
-- Durable PostgreSQL for the hosted API (#410) and its production infrastructure (#411): hosted API only, not the Linux daemon; needs owner-approved infrastructure.
+- API durability #410: PostgreSQL-backed repositories and integration-test coverage exist in source; the exact-SHA `Validate repository` job was still waiting on the gateway E2E dependency when this page was checked. Do not duplicate that implementation. Production hosted-API database provisioning and operational evidence remain separate under #411, require owner approval, and do not block the Linux daemon package itself.
 - DNS mutation under `User=irp` (requires root or an explicit polkit design); remains fail-closed.
 - IPv6 for local uplink failover; active MPTCP; `arm64`.
 - Production certification.
