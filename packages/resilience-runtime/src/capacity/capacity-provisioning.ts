@@ -16,10 +16,60 @@ import {
   UsageLedgerEntry,
   canEntitlementSatisfy,
   assertAllocation,
+  assertEntitlement,
   assertUsageLedgerEntry,
   TunnelConfig,
 } from '@irp/gateway-registry';
 import { randomUUID } from 'node:crypto';
+
+/**
+ * Validates an actual cumulative counter snapshot. Values are bytes, not Mbps estimates.
+ */
+export function assertUsageCounterSnapshot(snapshot: UsageCounterSnapshot): UsageCounterSnapshot {
+  if (!Number.isSafeInteger(snapshot.bytesIn) || snapshot.bytesIn < 0)
+    throw new Error('usage counter bytesIn must be a non-negative safe integer');
+  if (!Number.isSafeInteger(snapshot.bytesOut) || snapshot.bytesOut < 0)
+    throw new Error('usage counter bytesOut must be a non-negative safe integer');
+  if (!Number.isFinite(Date.parse(snapshot.measuredAt)))
+    throw new Error('usage counter measuredAt must be a valid timestamp');
+  if (!['tunnel-counter', 'flow-accounting', 'provider-report'].includes(snapshot.source))
+    throw new Error('usage counter source is invalid');
+  return snapshot;
+}
+
+/**
+ * Converts two cumulative measurements into one real usage-ledger window.
+ * Counter resets, source changes, stale ordering and invalid windows fail closed.
+ * Zero-byte windows produce no ledger entry.
+ */
+export function usageLedgerEntryFromCounterSnapshots(
+  allocationId: string,
+  previousInput: UsageCounterSnapshot,
+  currentInput: UsageCounterSnapshot,
+): UsageLedgerEntry | undefined {
+  const previous = assertUsageCounterSnapshot(previousInput);
+  const current = assertUsageCounterSnapshot(currentInput);
+  const previousAt = Date.parse(previous.measuredAt);
+  const currentAt = Date.parse(current.measuredAt);
+  if (currentAt <= previousAt) throw new Error('usage counter measurement time did not advance');
+  if (current.source !== previous.source) throw new Error('usage counter source changed during an allocation');
+  if (current.bytesIn < previous.bytesIn || current.bytesOut < previous.bytesOut)
+    throw new Error('usage counter reset or regressed; byte usage cannot be inferred safely');
+  const bytesIn = current.bytesIn - previous.bytesIn;
+  const bytesOut = current.bytesOut - previous.bytesOut;
+  if (bytesIn === 0 && bytesOut === 0) return undefined;
+  const entry: UsageLedgerEntry = {
+    entryId: `usage-${randomUUID()}`,
+    allocationId,
+    timestamp: current.measuredAt,
+    bytesIn,
+    bytesOut,
+    windowMs: currentAt - previousAt,
+    source: current.source,
+  };
+  assertUsageLedgerEntry(entry);
+  return entry;
+}
 
 export type ProvisioningState =
   | 'REQUESTED'
@@ -36,6 +86,22 @@ export type ProvisioningState =
   | 'REVOKED'
   | 'FAILED';
 
+export interface UsageCounterSnapshot {
+  /** Cumulative bytes received by the provisioned tunnel interface/provider. */
+  readonly bytesIn: number;
+  /** Cumulative bytes sent by the provisioned tunnel interface/provider. */
+  readonly bytesOut: number;
+  /** Time at which the counter values were actually sampled. */
+  readonly measuredAt: string;
+  /** Provenance of the real counter source, never inferred from the tunnel type. */
+  readonly source: UsageLedgerEntry['source'];
+}
+
+export interface UsageCounterReader {
+  /** Returns cumulative counters for this real, established tunnel. */
+  read(tunnelId: string): Promise<UsageCounterSnapshot>;
+}
+
 export interface ProvisioningSession {
   sessionId: string;
   tenantId: string;
@@ -48,6 +114,7 @@ export interface ProvisioningSession {
   tunnelConfig?: TunnelConfig;
   verificationResult?: VerificationResult;
   adapterId?: string;
+  tunnelId?: string;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -101,6 +168,9 @@ export interface CapacityProvisioningDependencies {
   installRoute: (tunnelId: string, destinationPrefix: string) => Promise<boolean>;
   // External destination verification (provided by connectivity subsystem)
   verifyEgress: (tunnelId: string, destination: string) => Promise<VerificationResult>;
+  // Must read cumulative byte counters from the actual provisioned tunnel/provider.
+  // Provisioning fails closed if no real meter is available.
+  usageCounterReader: UsageCounterReader;
   // Decision epoch provider
   getDecisionEpoch: () => number;
   // Fencing token generator
@@ -110,6 +180,9 @@ export interface CapacityProvisioningDependencies {
 export class CapacityProvisioningService {
   private readonly deps: CapacityProvisioningDependencies;
   private readonly activeSessions = new Map<string, ProvisioningSession>();
+  private readonly usageBaselines = new Map<string, UsageCounterSnapshot>();
+  private readonly usageTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly usageInFlight = new Set<string>();
 
   constructor(deps: CapacityProvisioningDependencies) {
     this.deps = deps;
@@ -193,6 +266,13 @@ export class CapacityProvisioningService {
       if (!tunnelResult.success) {
         throw new Error('tunnel establishment failed');
       }
+      session.tunnelId = tunnelResult.tunnelId;
+      // Take a real counter baseline before activating the allocation. Missing or invalid
+      // counters must fail provisioning; there is deliberately no synthetic usage fallback.
+      const usageBaseline = assertUsageCounterSnapshot(
+        await this.deps.usageCounterReader.read(tunnelResult.tunnelId),
+      );
+      this.usageBaselines.set(session.sessionId, usageBaseline);
 
       // Step 7: Verification
       await this.transition(session, 'VERIFIED');
@@ -213,7 +293,7 @@ export class CapacityProvisioningService {
       await this.transition(session, 'ACTIVE');
       session.completedAt = new Date().toISOString();
 
-      // Start usage metering
+      // Start metering only from the actual cumulative tunnel/provider counters.
       this.startUsageMetering(session);
     } catch (error) {
       await this.rollback(session, error instanceof Error ? error : new Error(String(error)));
@@ -222,7 +302,8 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Authorize request and get/create entitlement
+   * Authorize a request against an existing, plan-issued entitlement.
+   * This service never mints quota from the requested throughput.
    */
   private async authorizeAndGetEntitlement(
     session: ProvisioningSession,
@@ -230,31 +311,20 @@ export class CapacityProvisioningService {
   ): Promise<Entitlement> {
     const scope = `bandwidth.mbps.${request.targetThroughputMbps}.region.${request.region ?? 'any'}`;
 
-    // Look for existing entitlement
-    let entitlement = await this.deps.entitlementStore.getByTenantAndScope(
+    const entitlement = await this.deps.entitlementStore.getByTenantAndScope(
       session.tenantId,
       scope,
     );
-
     if (!entitlement) {
-      // Create new entitlement based on plan
-      entitlement = {
-        entitlementId: `ent-${randomUUID()}`,
-        tenantId: session.tenantId,
-        planId: session.planId,
-        scope,
-        quotaBytes: request.durationDays * 24 * 60 * 60 * (request.targetThroughputMbps * 125_000), // bytes per day at target throughput
-        usedBytes: 0,
-        expiresAt: new Date(Date.now() + request.durationDays * 24 * 60 * 60 * 1000).toISOString(),
-        renewal: {
-          autoRenew: false,
-        },
-        status: 'active',
-      };
-      await this.deps.entitlementStore.put(entitlement);
+      throw new Error('no plan-issued entitlement exists for this tenant and scope; provisioning will not create quota');
+    }
+    assertEntitlement(entitlement);
+    if (entitlement.planId !== session.planId) {
+      throw new Error('entitlement plan does not match the provisioning request');
     }
 
-    // Check if entitlement can satisfy request
+    // This is a conservative reservation estimate, not recorded usage. Actual usage is
+    // recorded separately from cumulative counters supplied by UsageCounterReader.
     const estimatedBytes = request.durationDays * 24 * 60 * 60 * (request.targetThroughputMbps * 125_000);
     const check = canEntitlementSatisfy(entitlement, scope, estimatedBytes);
     if (!check.allowed) {
@@ -368,45 +438,55 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Start usage metering for active session
+   * Start metering from real cumulative counters. A reader failure never creates a ledger entry;
+   * it stops the meter and moves the session to DEGRADED with the reason preserved.
    */
   private startUsageMetering(session: ProvisioningSession): void {
-    if (!session.allocation || !session.acquisitionResult) return;
+    if (!session.allocation || !session.entitlement || !session.tunnelId || !this.usageBaselines.has(session.sessionId)) {
+      throw new Error('cannot start metering without an allocation, entitlement, tunnel and real counter baseline');
+    }
 
-    // In a real implementation, this would poll tunnel counters or flow accounting
-    // and append to the usage ledger periodically
-    const interval = setInterval(async () => {
-      const currentSession = this.activeSessions.get(session.sessionId);
-      if (!currentSession || currentSession.state !== 'ACTIVE') {
-        clearInterval(interval);
-        return;
-      }
+    const timer = setInterval(() => {
+      if (this.usageInFlight.has(session.sessionId)) return;
+      this.usageInFlight.add(session.sessionId);
+      void this.recordUsageSample(session)
+        .catch(async (error: unknown) => {
+          this.stopUsageMetering(session.sessionId);
+          const reason = error instanceof Error ? error.message : String(error);
+          if (session.state === 'ACTIVE') {
+            await this.transition(session, 'DEGRADED', `real usage metering failed: ${reason}`);
+          }
+        })
+        .finally(() => this.usageInFlight.delete(session.sessionId));
+    }, 60_000);
+    timer.unref?.();
+    this.usageTimers.set(session.sessionId, timer);
+  }
 
-      // Simulate usage measurement from tunnel counters
-      const bytesIn = Math.floor(Math.random() * 1024 * 1024); // 1MB random
-      const bytesOut = Math.floor(Math.random() * 1024 * 1024);
+  private stopUsageMetering(sessionId: string): void {
+    const timer = this.usageTimers.get(sessionId);
+    if (timer) clearInterval(timer);
+    this.usageTimers.delete(sessionId);
+    this.usageBaselines.delete(sessionId);
+  }
 
-      const entry: UsageLedgerEntry = {
-        entryId: `usage-${randomUUID()}`,
-        allocationId: session.allocation!.allocationId,
-        timestamp: new Date().toISOString(),
-        bytesOut,
-        bytesIn,
-        windowMs: 60_000, // 1 minute window
-        source: 'tunnel-counter',
-      };
-
-      assertUsageLedgerEntry(entry);
+  private async recordUsageSample(session: ProvisioningSession): Promise<void> {
+    if (session.state !== 'ACTIVE' || !session.allocation || !session.entitlement || !session.tunnelId) return;
+    const previous = this.usageBaselines.get(session.sessionId);
+    if (!previous) throw new Error('real usage counter baseline is unavailable');
+    const current = assertUsageCounterSnapshot(
+      await this.deps.usageCounterReader.read(session.tunnelId),
+    );
+    const entry = usageLedgerEntryFromCounterSnapshots(session.allocation.allocationId, previous, current);
+    if (entry) {
       await this.deps.usageLedgerStore.append(entry);
-
-      // Update entitlement usage
-      if (currentSession.entitlement) {
-        await this.deps.entitlementStore.updateUsage(
-          currentSession.entitlement.entitlementId,
-          bytesIn + bytesOut,
-        );
-      }
-    }, 60_000); // Every minute
+      await this.deps.entitlementStore.updateUsage(
+        session.entitlement.entitlementId,
+        entry.bytesIn + entry.bytesOut,
+      );
+    }
+    // Advance the baseline only after the ledger and entitlement stores acknowledge the sample.
+    this.usageBaselines.set(session.sessionId, current);
   }
 
   /**
@@ -438,6 +518,7 @@ export class CapacityProvisioningService {
   async release(sessionId: string): Promise<void> {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) throw new Error(`session ${sessionId} not found`);
+    this.stopUsageMetering(sessionId);
 
     if (session.acquisitionResult && session.adapterId) {
       const adapter = this.deps.adapters.get(session.adapterId);
@@ -455,6 +536,7 @@ export class CapacityProvisioningService {
     session.updatedAt = new Date().toISOString();
     await this.deps.sessionStore.put(session);
     this.activeSessions.delete(sessionId);
+    this.stopUsageMetering(sessionId);
   }
 }
 
