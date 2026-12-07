@@ -12,7 +12,7 @@
  * Anything missing fails closed: the runtime is granted observe-only trust and the missing
  * requirement is reported as a blocker, so an operator can see exactly why live mode is not active.
  */
-import { accessSync, constants, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ActionIntent, HostTrust } from '@irp/resilience-runtime';
 import type { DaemonModeResolution } from './daemon-config.js';
@@ -75,6 +75,21 @@ const IRP_PASSWD = '/etc/passwd';
 const IRP_POLKIT_RULE = '/usr/share/polkit-1/rules.d/49-irp-dns.rules';
 const POLKITD_BINARIES = ['/usr/lib/polkit-1/polkitd', '/usr/libexec/polkitd'] as const;
 
+const EXPECTED_IRP_DNS_POLKIT_RULE = `// IRP daemon: permit only per-link DNS server updates for the dedicated service account.
+// This does not grant route, firewall, DNS-domain, DNSSEC, DNS-over-TLS, or service-management rights.
+polkit.addRule(function (action, subject) {
+  if (
+    subject.user === "irp" &&
+    action.id === "org.freedesktop.resolve1.set-dns-servers"
+  ) {
+    return polkit.Result.YES;
+  }
+});
+`;
+
+export const hasExactIrpDnsPolkitRule = (rule: string): boolean =>
+  rule.trim() === EXPECTED_IRP_DNS_POLKIT_RULE.trim();
+
 /** Match the service account by its local passwd entry; never assume a fixed numeric UID. */
 export const isAccountUid = (passwdText: string, account: string, uid: number | undefined): boolean => {
   if (uid === undefined) return false;
@@ -92,13 +107,10 @@ export const isAccountUid = (passwdText: string, account: string, uid: number | 
 export const probePolkitDnsAuthorization = (): boolean => {
   if (process.platform !== 'linux') return false;
   try {
-    const ruleStat = statSync(IRP_POLKIT_RULE);
-    if (ruleStat.uid !== 0 || (ruleStat.mode & 0o022) !== 0) return false;
+    const ruleStat = lstatSync(IRP_POLKIT_RULE);
+    if (!ruleStat.isFile() || ruleStat.uid !== 0 || (ruleStat.mode & 0o022) !== 0) return false;
     const rule = readFileSync(IRP_POLKIT_RULE, 'utf8');
-    const exactAccount = /subject\.user\s*===\s*['"]irp['"]/.test(rule);
-    const exactAction = /action\.id\s*===\s*['"]org\.freedesktop\.resolve1\.set-dns-servers['"]/.test(rule);
-    const grants = /return\s+polkit\.Result\.YES/.test(rule);
-    if (!exactAccount || !exactAction || !grants) return false;
+    if (!hasExactIrpDnsPolkitRule(rule)) return false;
     return POLKITD_BINARIES.some((binary) => {
       try {
         accessSync(binary, constants.X_OK);
