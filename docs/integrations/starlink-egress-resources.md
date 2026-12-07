@@ -19,21 +19,21 @@ IRP can model Starlink-backed remote egress as external connectivity resources w
 
 These repositories are **resource definitions and integration sources**, not embedded credentials or guaranteed public exits. IRP must never ship guessed endpoints, private keys, passwords, or fabricated public VPN configurations.
 
-An operator can supply a real gateway through the `ExternalStarlinkGatewayProvider` using configuration/secret management. The provider probes the gateway and exposes it to the normal ConnectivityManager scoring, policy, failover, and verification pipeline.
+An operator may supply an externally managed endpoint to `ExternalStarlinkGatewayProvider` through configuration/secret management. The current adapter is probe-only: it reports endpoint health but does not advertise activation, establish a tunnel, apply routes, or prove that host traffic egresses through the endpoint.
 
 ```text
-External Starlink Gateway
+Configured external endpoint
         |
         v
-ExternalStarlinkGatewayProvider
+ExternalStarlinkGatewayProvider (probe-only)
+        |
+        +--> endpoint health evidence
+        +--> available / degraded / unavailable
+        |
+        +--> no activation, tunnel or route mutation
         |
         v
-ConnectivityManager
-        |
-        +--> Network Intelligence
-        +--> Decision / Policy
-        +--> Activation / Verification
-        +--> Failover / Recovery
+Separate authorized tunnel/runtime integration (not yet configured)
 ```
 
 ## No local Dish requirement
@@ -42,6 +42,6 @@ The external-gateway adapter does not call the local Starlink Dish API. The exis
 
 ## Verification policy
 
-A gateway is eligible only after a live health probe succeeds. The system should measure latency, loss, jitter, reachability and tunnel health before allowing it to become an active source.
+A successful endpoint probe alone does not make a gateway eligible as an active source. Eligibility requires a separate tunnel lifecycle, verified route, destination/egress outcome, trusted credential reference and current operator/provider authorization.
 
 Do not treat a repository URL, documentation example, or an example IP address as a live gateway.

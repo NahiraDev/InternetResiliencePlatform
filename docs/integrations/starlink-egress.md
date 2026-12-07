@@ -2,7 +2,13 @@
 
 IRP supports Starlink as an optional external egress source without requiring a local Starlink Dish on the client.
 
-The repository catalog in `@irp/gateway-registry` records the upstream projects and services supplied for Starlink connectivity. The runtime adapter in `@irp/connectivity/starlink-gateway` turns a configured, reachable gateway into a normal `ConnectivityProvider` resource so the existing selection, failover, health verification, and policy pipeline can evaluate it.
+The repository catalog in `@irp/gateway-registry` records upstream Starlink gateway projects and services. The adapter in `@irp/connectivity/starlink-gateway` currently exposes only probe evidence; it does not register a usable route, establish a tunnel or participate in source selection/failover.
+
+## Runtime capability boundary
+
+`ExternalStarlinkGatewayProvider` is a probe-only observer. A healthy TCP/provider probe means only that the configured endpoint answered; it does not establish a tunnel or prove that host traffic can egress through it. The adapter therefore advertises only `monitor` and `health-check`, reports healthy profiles as `available` (not `active`), and rejects `connect`/`activate` until a separate tunnel runtime owns and verifies the lifecycle.
+
+This adapter is not a real provider integration by itself. A real gateway endpoint, credential reference, authorization/terms evidence, tunnel establishment, route application and destination verification are still required before it can become a usable egress path.
 
 ## Important operational rule
 
@@ -31,23 +37,19 @@ This distinction is intentional:
 ## Runtime flow
 
 ```text
-Configured external gateway
+Configured external endpoint
         |
         v
 ExternalStarlinkGatewayProvider
         |
-        v
-ConnectivityManager
+        +--> endpoint health probe
+        +--> available / degraded / unavailable evidence
         |
-        +--> health measurement
-        +--> source scoring
-        +--> policy evaluation
-        +--> selection / failover
-        +--> activation verification
-        +--> rollback / recovery
+        +--> NO activation capability
+        +--> NO tunnel / route / egress ownership
 ```
 
-The adapter intentionally treats tunnel lifecycle as externally managed. `connect`/`activate` verify the configured gateway rather than attempting to manipulate a provider account or a remote Starlink node without an explicit runtime integration.
+The adapter intentionally remains probe-only. It advertises only `monitor` and `health-check`, reports healthy probes as `available` (not `active`), and rejects `connect`/`activate`. A separate authorized tunnel/runtime integration must establish the tunnel, apply and verify a route, and prove an external destination before the gateway can be considered a usable egress path.
 
 ## Example profile
 
