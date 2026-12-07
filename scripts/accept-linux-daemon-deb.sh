@@ -396,7 +396,7 @@ DROPIN
     cat "$WORK/gateway-lab.log" >&2
     fail 'gateway lab did not become ready within 60s'
   }
-  pass "gateway lab running (helper pid $labpid; peer namespace pid $(json lab.peerNamespacePid <"$lab"))"
+  pass "gateway lab running (helper pid $labpid; peer namespace pid $(json peerNamespacePid <"$lab"))"
 
   # Persist the exact environment emitted by the lab helper. These are the current
   # IRP_WIREGUARD_* integration keys; do not reconstruct an obsolete IRP_GATEWAY_* schema.
@@ -406,7 +406,7 @@ DROPIN
 const { readFileSync } = require('node:fs');
 const lab = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 for (const [key, value] of Object.entries(lab.environment ?? {})) {
-  if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\\r\\n]/.test(value) || value.includes('=')) {
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\\r\\n]/.test(value)) {
     throw new Error(`unsafe gateway lab environment entry: ${key}`);
   }
   console.log(`${key}=${value}`);
@@ -420,7 +420,7 @@ NODE
 
   # Verify destination reachability through the tunnel.
   # The lab provides a destination that is only reachable via the WireGuard path.
-  dest=$(json lab.destination <"$lab")
+  dest=$(json destination <"$lab")
   wait_for 20 "ping $dest" ping -c 1 -W 2 "$dest"
   pass "destination $dest reachable through provisioned gateway"
 
