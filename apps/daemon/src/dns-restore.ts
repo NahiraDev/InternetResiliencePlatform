@@ -69,12 +69,12 @@ export class DnsRestoreJournal {
     return this.read() !== undefined;
   }
 
-  /** Puts the original resolvers back; an empty original means "revert to link defaults". */
+  /** Puts the original resolvers back; an empty original clears only the per-link DNS server list. */
   async restore(): Promise<{ restored: boolean; link?: string }> {
     const record = this.read();
     if (!record) return { restored: false };
     if (record.servers.length > 0) await this.exec('resolvectl', ['dns', record.link, ...record.servers]);
-    else await this.exec('resolvectl', ['revert', record.link]);
+    else await this.exec('resolvectl', ['dns', record.link, '']);
     if (this.path) rmSync(this.path, { force: true });
     return { restored: true, link: record.link };
   }
