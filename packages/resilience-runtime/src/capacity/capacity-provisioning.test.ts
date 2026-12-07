@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   assertUsageCounterSnapshot,
+  CapacityProvisioningService,
   estimateProvisioningBytes,
   usageLedgerEntryFromCounterSnapshots,
+  type CapacityProvisioningDependencies,
   type ProvisioningRequest,
+  type ProvisioningSession,
   type UsageCounterSnapshot,
 } from './capacity-provisioning.js';
 
@@ -84,5 +87,144 @@ describe('usageLedgerEntryFromCounterSnapshots', () => {
     expect(() => usageLedgerEntryFromCounterSnapshots(
       'alloc-1', previous, { ...previous, measuredAt: previous.measuredAt },
     )).toThrow(/time did not advance/);
+  });
+});
+
+
+const activeSession = (): ProvisioningSession => ({
+  sessionId: 'session-metering',
+  tenantId: 'tenant-1',
+  planId: 'plan-1',
+  state: 'ACTIVE',
+  allocation: { allocationId: 'allocation-1', status: 'active' } as NonNullable<ProvisioningSession['allocation']>,
+  entitlement: { entitlementId: 'entitlement-1' } as NonNullable<ProvisioningSession['entitlement']>,
+  acquisitionResult: { acquisitionId: 'acquisition-1' } as NonNullable<ProvisioningSession['acquisitionResult']>,
+  adapterId: 'provider',
+  tunnelId: 'tunnel-1',
+  createdAt: '2026-12-07T00:00:00.000Z',
+  updatedAt: '2026-12-07T00:00:00.000Z',
+  decisionEpoch: 1,
+  correlationId: 'metering-test',
+});
+
+type MeteringTestAccess = {
+  readonly usageBaselines: Map<string, UsageCounterSnapshot>;
+  readonly usageInFlight: Map<string, Promise<void>>;
+  startUsageMetering(session: ProvisioningSession): void;
+  stopUsageMetering(sessionId: string): void;
+};
+
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+};
+
+describe('CapacityProvisioningService usage metering lifecycle', () => {
+  it('schedules the next counter sample after a slow sample settles instead of skipping its window', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-07T00:00:00.000Z'));
+    const firstRead = deferred<UsageCounterSnapshot>();
+    let reads = 0;
+    const session = activeSession();
+    const service = new CapacityProvisioningService({
+      usageCounterReader: {
+        read: async () => {
+          reads += 1;
+          if (reads === 1) return firstRead.promise;
+          return {
+            bytesIn: 2_000 + reads,
+            bytesOut: 3_000 + reads,
+            measuredAt: new Date().toISOString(),
+            source: 'tunnel-counter',
+          };
+        },
+      },
+      usageLedgerStore: { append: async () => undefined },
+      entitlementStore: { updateUsage: async () => undefined },
+    } as unknown as CapacityProvisioningDependencies);
+    const internals = service as unknown as MeteringTestAccess;
+    internals.usageBaselines.set(session.sessionId, previous);
+
+    try {
+      internals.startUsageMetering(session);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(reads).toBe(1);
+
+      // Multiple nominal periods pass while the first sample is still pending.
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(reads).toBe(1);
+
+      firstRead.resolve({
+        bytesIn: 1_600,
+        bytesOut: 2_750,
+        measuredAt: new Date().toISOString(),
+        source: 'tunnel-counter',
+      });
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reads).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reads).toBe(2);
+    } finally {
+      internals.stopUsageMetering(session.sessionId);
+      vi.useRealTimers();
+    }
+  });
+
+  it('waits for an in-flight usage sample to finish before releasing the provider allocation', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-07T00:00:00.000Z'));
+    const pendingRead = deferred<UsageCounterSnapshot>();
+    const order: string[] = [];
+    const session = activeSession();
+    const service = new CapacityProvisioningService({
+      usageCounterReader: { read: async () => pendingRead.promise },
+      usageLedgerStore: { append: async () => { order.push('ledger'); } },
+      entitlementStore: { updateUsage: async () => { order.push('entitlement'); } },
+      allocationStore: { put: async () => { order.push('allocation'); } },
+      sessionStore: {
+        get: async () => session,
+        put: async () => { order.push('session'); },
+      },
+      adapters: new Map([[
+        'provider',
+        {
+          adapterId: 'provider',
+          release: async () => { order.push('provider-release'); },
+        },
+      ]]),
+    } as unknown as CapacityProvisioningDependencies);
+    const internals = service as unknown as MeteringTestAccess;
+    internals.usageBaselines.set(session.sessionId, previous);
+
+    try {
+      internals.startUsageMetering(session);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(internals.usageInFlight.has(session.sessionId)).toBe(true);
+
+      const release = service.release(session.sessionId);
+      await Promise.resolve();
+      expect(order).toEqual([]);
+
+      pendingRead.resolve({
+        bytesIn: 1_600,
+        bytesOut: 2_750,
+        measuredAt: '2026-12-07T00:01:00.000Z',
+        source: 'tunnel-counter',
+      });
+      await release;
+
+      expect(order.indexOf('ledger')).toBeGreaterThanOrEqual(0);
+      expect(order.indexOf('entitlement')).toBeGreaterThan(order.indexOf('ledger'));
+      expect(order.indexOf('provider-release')).toBeGreaterThan(order.indexOf('entitlement'));
+      expect(session.state).toBe('RELEASED');
+      expect(internals.usageInFlight.has(session.sessionId)).toBe(false);
+      expect(internals.usageBaselines.has(session.sessionId)).toBe(false);
+    } finally {
+      internals.stopUsageMetering(session.sessionId);
+      vi.useRealTimers();
+    }
   });
 });
