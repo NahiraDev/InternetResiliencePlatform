@@ -85,8 +85,9 @@ Maintainer: Internet Resilience Platform contributors
 Description: Internet Resilience Platform daemon (Linux prerelease)
  Observes network health, records decisions, and (only when explicitly
  opted-in and authorized) applies bounded, verified, rollback-capable
- route changes. DNS write is disabled under the non-root irp service
- account. Prerelease / developer-preview only — not production-certified.
+ route changes. DNS writes for the non-root irp service account are restricted
+ to systemd-resolved per-link nameserver updates by the packaged Polkit rule.
+ Prerelease / developer-preview only — not production-certified.
 EOF
 
 cat > "$PKG_ROOT/DEBIAN/preinst" <<'EOF'
