@@ -418,6 +418,9 @@ export class CapacityProvisioningService {
       offerId: offer.offerId,
       entitlementId: entitlement.entitlementId,
       tenantId: session.tenantId,
+      // Capacity contracts reserve the selected provider offer tier, not a bespoke rate.
+      // The request is admitted against this offer before allocation; reservedBytes remains
+      // the request-specific upper bound computed above.
       reservedThroughputMbps: offer.throughputClassMbps,
       reservedBytes: requestedBytes,
       startAt: now.toISOString(),
@@ -483,7 +486,7 @@ export class CapacityProvisioningService {
     const timer = setInterval(() => {
       if (this.usageInFlight.has(session.sessionId)) return;
       this.usageInFlight.add(session.sessionId);
-      void this.recordUsageSample(session)
+      this.recordUsageSample(session)
         .catch(async (error: unknown) => {
           this.stopUsageMetering(session.sessionId);
           const reason = error instanceof Error ? error.message : String(error);
