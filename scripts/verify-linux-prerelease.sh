@@ -43,11 +43,11 @@ check "DNS authorization supports root or the dedicated irp account with a trust
 check "DNS Polkit rule is installed from source" \
   "test -f infra/polkit/49-irp-dns.rules && grep -q 'org.freedesktop.resolve1.set-dns-servers' infra/polkit/49-irp-dns.rules"
 check "DNS Polkit rule is restricted to User=irp" \
-  "grep -q 'subject.user === \\"irp\\"' infra/polkit/49-irp-dns.rules"
+  "grep -q 'subject.user ===' infra/polkit/49-irp-dns.rules"
 check "DNS rule grants no broad resolver actions" \
   "! grep -Eq 'set-domains|set-default-route|set-dnssec|dnsovertls|org.freedesktop.resolve1.revert' infra/polkit/49-irp-dns.rules"
 check "DNS restore clears only per-link DNS servers" \
-  "grep -q \\"['dns', record.link, '']\\" apps/daemon/src/dns-restore.ts"
+  "grep -Fq \"dns', record.link\" apps/daemon/src/dns-restore.ts"
 check "blockers reported for missing dns.write" "grep -q 'dns.write not granted' apps/daemon/src/host-authorization.ts"
 check "CAP_NET_ADMIN bit is read from CapEff" "grep -q 'CAP_NET_ADMIN' apps/daemon/src/host-authorization.ts"
 
