@@ -150,6 +150,18 @@ jobs:
           set -euo pipefail
           (cd artifact && sha256sum -c irp-daemon_*.deb.sha256)
           docker cp artifact irp:/root/artifact
+          # Docker bind-mounts its resolver file into the container. Copy its contents,
+          # detach only that container-local mount, and restore a normal file so Debian's
+          # systemd-resolved postinst can replace it with its managed symlink.
+          docker exec irp bash -euc '
+            if grep -Fq " /etc/resolv.conf " /proc/self/mountinfo; then
+              cp -L /etc/resolv.conf /run/irp-docker-resolv.conf
+              umount /etc/resolv.conf
+              install -m 0644 /run/irp-docker-resolv.conf /etc/resolv.conf
+            fi
+            systemctl start systemd-networkd.service
+            systemctl is-active --quiet systemd-networkd.service
+          '
           docker exec -e IRP_ACCEPT_REQUIRE_SYSTEMD=1 -e IRP_ACCEPT_REQUIRE_GATEWAY=1 -e IRP_ACCEPT_CREDENTIAL_WORKAROUND=1 -e IRP_ACCEPT_ABSENT="$BUILD_CHECKOUT" irp \
             bash -c 'bash /root/artifact/accept-linux-daemon-deb.sh /root/artifact/irp-daemon_*.deb'
 

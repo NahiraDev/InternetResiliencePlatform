@@ -44,13 +44,13 @@ describe('DnsRestoreJournal', () => {
     expect(after.calls).toEqual([['resolvectl', 'dns', 'eth0', '9.9.9.9']]);
   });
 
-  it('reverts to link defaults when there was no original resolver list', async () => {
+  it('clears only the DNS server override when there was no original resolver list', async () => {
     const p = path();
     const r = recorder('Link 2 (eth0):');
     const j = new DnsRestoreJournal(p, r.exec);
     await j.captureBeforeChange('eth0');
     await j.restore();
-    expect(r.calls.at(-1)).toEqual(['resolvectl', 'revert', 'eth0']);
+    expect(r.calls.at(-1)).toEqual(['resolvectl', 'dns', 'eth0', '']);
   });
 
   it('keeps the record when restore fails so it can be retried', async () => {

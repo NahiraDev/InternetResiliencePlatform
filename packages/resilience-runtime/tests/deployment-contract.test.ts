@@ -82,6 +82,23 @@ describe('Issue #284: deployment/build/startup/readiness/shutdown contract', () 
     expect(text).not.toMatch(/^IRP_ENABLE_LIVE_ROUTE_MUTATION=true\s*$/m);
   });
 
+  it('installs only the narrow systemd-resolved DNS Polkit permission for User=irp', () => {
+    const rulePath = 'infra/polkit/49-irp-dns.rules';
+    expect(exists(rulePath), `${rulePath} missing`).toBe(true);
+    const rule = read(rulePath);
+    expect(rule).toContain('subject.user === "irp"');
+    expect(rule).toContain('org.freedesktop.resolve1.set-dns-servers');
+    expect(rule).toContain('polkit.Result.YES');
+    expect(rule).not.toContain('set-domains');
+    expect(rule).not.toContain('set-default-route');
+    expect(rule).not.toContain('set-dnssec');
+    expect(rule).not.toContain('dnsovertls');
+    expect(rule).not.toContain('org.freedesktop.resolve1.revert');
+    expect(read('scripts/build-linux-daemon-deb.sh')).toContain('polkitd');
+    expect(read('scripts/build-linux-daemon-deb.sh')).toContain('49-irp-dns.rules');
+    expect(read('scripts/install-linux.sh')).toContain('49-irp-dns.rules');
+  });
+
   it('macOS launchd unit keeps the observe-only client supervised and bounded', () => {
     const unit = 'packages/macos-client/launchd/com.nahiradev.irp.macos-client.plist';
     expect(exists(unit), `${unit} missing`).toBe(true);

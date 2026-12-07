@@ -32,6 +32,12 @@ if [ -z "${NO_SYSTEMD:-}" ] && command -v systemctl >/dev/null; then
   id irp >/dev/null 2>&1 || useradd --system --home-dir /var/lib/irp --shell /usr/sbin/nologin --comment "Internet Resilience Platform" irp
   install -d -o irp -g irp -m 0750 /var/lib/irp
   install -d -m 0755 /etc/irp
+  if [ -x /usr/lib/polkit-1/polkitd ] || [ -x /usr/libexec/polkitd ]; then
+    install -d -m 0755 /usr/share/polkit-1/rules.d
+    install -m 0644 "$ROOT/infra/polkit/49-irp-dns.rules" /usr/share/polkit-1/rules.d/49-irp-dns.rules
+  else
+    echo "polkitd is not installed; DNS mutation remains blocked until polkitd is installed."
+  fi
   if [ ! -f /etc/irp/irp.env ]; then
     install -m 0640 -g irp "$ROOT/infra/systemd/irp.env.example" /etc/irp/irp.env
     echo "Created /etc/irp/irp.env from example (safe mode by default)."
@@ -50,7 +56,7 @@ if [ -z "${NO_SYSTEMD:-}" ] && command -v systemctl >/dev/null; then
   echo
   echo "Live route mutation requires explicit dual opt-in in /etc/irp/irp.env"
   echo "and is still limited by host trust (CAP_NET_ADMIN + other checks)."
-  echo "DNS write is intentionally disabled under User=irp (requires root or polkit)."
+  echo "DNS write is authorized for User=irp only when polkitd and the packaged IRP DNS rule are installed."
   echo "This is NOT a production-certified release. See docs/operations/linux-enduser-guide.md"
 else
   echo "Installed to $PREFIX (systemd unit skipped)."
