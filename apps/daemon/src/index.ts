@@ -58,6 +58,7 @@ import { authorizeHost, classifyAdapters, probeHostFacts, type HostAuthorization
 import { DnsRestoreJournal } from './dns-restore.js';
 import { ControlConflictError, ControlServer, type ControlPort } from './control-server.js';
 import { resolveControlSocketPath, resolveRuntimeMode, resolveStateDirectory } from './daemon-config.js';
+import { destinationWithRouteIntent } from './destination-route-intent.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -423,8 +424,12 @@ export class RuntimeDaemonHost {
       context.compiledIntent?.target.hostname ??
       configuredDestination?.hostname;
     if (!destinationValue) return undefined;
+    const observedRouteIntent = context.observationSnapshot?.observations
+      .map((observation) => observation.metadata.routeIntent)
+      .find((value) => value !== undefined);
+    const routeIntent = context.compiledIntent?.constraints.routeIntent ?? observedRouteIntent;
     await this.connectivity.discoverResources();
-    const destination = parseDestination(destinationValue);
+    const destination = destinationWithRouteIntent(destinationValue, routeIntent);
     const decision = await this.routing.simulateRouting({
       destination,
       connectivitySources: this.connectivity.getAvailableSources(),
