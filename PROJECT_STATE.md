@@ -3,10 +3,10 @@
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
 **Product status:** prerelease / developer-preview; not production-certified.  
-**Reviewed main commit:** `40df8ccdd2f8545007a1049d3412df703cbeed70` (merge of PR #581).  
+**Reviewed main commit:** `b0cfcf96665481f9b465f2a0552a5f05f201bd06` (merge of PR #582).  
 **Last state reconciliation:** 2026-12-07.  
-**Latest relevant merged work:** PR #581 (packaged-daemon runtime soak with opt-in controlled failback in an isolated network namespace), PR #580 (opt-in controlled failback), PR #578 (IPv4 default-route uplink failover), PR #576 (strict shared-capacity admission and fail-closed egress verification), and PR #575 (read-only Linux MPTCP readiness observation).  
-**Open execution trackers:** #272, #323, #410, #411, #463.  
+**Latest relevant merged work:** PR #582 (docs reconciliation for #581 baseline), PR #581 (packaged-daemon runtime soak with opt-in controlled failback in an isolated network namespace), PR #580 (opt-in controlled failback), PR #578 (IPv4 default-route uplink failover), PR #576 (strict shared-capacity admission and fail-closed egress verification), and PR #575 (read-only Linux MPTCP readiness observation).  
+**Open execution trackers:** #272, #323, #411, #463.  
 **Linux release candidate:** [`docs/release/linux-release-candidate.md`](docs/release/linux-release-candidate.md) lists the artifact, the verified evidence and the genuine remaining blockers.
 
 ## 1. Product goal and delivery priority
@@ -68,8 +68,8 @@ The following statements describe source and automated test/CI evidence present 
 
 ### CI and repository checks
 
-- PR #576 was merged to main as commit `01bab7cb7e196cc538ebc1d81c248d65da0dfca4`.
-- Exact-SHA CI for reviewed main `40df8ccdd2f8545007a1049d3412df703cbeed70` completed successfully on 2026-12-07: Architecture contract, Linux primary device (Debian 13), Linux network-namespace E2E chain, Linux gateway daemon E2E and `Validate repository` all passed. The repository validation job ran with its real PostgreSQL service, migration/drift checks and repository validation.
+- PR #582 was merged to main as commit `b0cfcf96665481f9b465f2a0552a5f05f201bd06`.
+- Exact-SHA CI for previous baseline `40df8ccdd2f8545007a1049d3412df703cbeed70` completed successfully on 2026-12-07: Architecture contract, Linux primary device (Debian 13), Linux network-namespace E2E chain, Linux gateway daemon E2E and `Validate repository` all passed. The repository validation job ran with its real PostgreSQL service, migration/drift checks and repository validation.
 - The Linux Daemon Package workflow on the same SHA completed successfully: the `.deb` build, clean Debian 13 systemd package acceptance and packaged-daemon runtime soak all passed. The package acceptance covers install, service lifecycle, same-artifact replacement/reinstall (including a simulated earlier symlinked layout), removal and purge; it does not prove a distinct-version production upgrade or physical-hardware behavior.
 - The uploaded soak report records 6/6 verified failovers, maximum failover time 53.184 s, 155 health samples, zero scheduler failures, zero violations, and all 12 opt-in failback checks passed. The failback return checks completed after 146.872 s and 79.456 s. This is disposable network-namespace evidence on one CI host with plain veth uplinks, not physical hardware or a production soak.
 - Two Vercel status contexts were reported failed with a deployment-rate-limit URL. They remain separate from the successful Linux CI and package workflows and are outside the current Linux product gate.
@@ -88,7 +88,7 @@ The following statements describe source and automated test/CI evidence present 
 | Usage metering | NOT VERIFIED as production byte accounting | Replace any synthetic/orphaned metering with actual measured bytes and allocation lifecycle |
 | Destination-aware routing policy | PARTIAL | Prove local/direct and international/alternate path behavior against real destination classes without unnecessary full-tunnel routing |
 | Multi-uplink and multipath | PARTIAL | Host IPv4 default-route failover and opt-in controlled failback between existing uplinks passed required daemon namespace scenarios and the packaged-daemon soak on exact SHA `40df8cc` (6/6 failovers and 12/12 failback checks; zero violations). Physical uplinks, NetworkManager/systemd-networkd interaction, IPv6 and hardware soak remain unverified; active MPTCP still requires a compatible application and peer. |
-| Production API persistence | IMPLEMENTED IN SOURCE; exact-SHA CI VERIFIED; #410 tracker still open | `docs/architecture/api-state-durability.md` inventories the PostgreSQL-backed stores and integration suites (`identity-postgres`, `tenancy-postgres`, `durable-state-postgres`). The `Validate repository` job on `40df8cc` passed with a real PostgreSQL service, Prisma migration/drift checks and repository validation. Reconcile/close #410 against its acceptance criteria; do not rebuild the repositories. |
+| Production API persistence | VERIFIED (source + exact-SHA CI with real PostgreSQL) | Closed via reconciliation of #410. Integration suites (`identity-postgres`, `tenancy-postgres`, `durable-state-postgres`) and `Validate repository` job confirm durable stores, fail-closed behavior and migration checks. |
 | Production PostgreSQL infrastructure | OPEN (#411) | Provision/configure paid or external infrastructure only with owner approval; migrations, pooling, backup/restore and real readiness evidence |
 | Full external validation and certification | OPEN (#323) | Clean-state complete suite, exact-SHA remote evidence, Linux runtime soak, package/runtime evidence and release inventory |
 | Production certification | NOT CERTIFIED | All applicable product, hardware, security, reliability, operational and release gates with evidence |
@@ -114,8 +114,7 @@ The master execution tracker is #272. Current open workstreams relevant to deliv
 
 1. **#323 — External validation gate:** real Linux runtime soak, exact-SHA validation and release evidence.
 2. **#463 — Autonomous egress provisioning:** real authorized capacity source and canonical runtime integration.
-3. **#410 — Durable PostgreSQL repositories:** production API persistence.
-4. **#411 — Production PostgreSQL infrastructure:** external database provisioning and operational evidence.
+3. **#411 — Production PostgreSQL infrastructure:** external database provisioning and operational evidence.
 
 The next implementation task must be selected by inspecting the live issue state, current main source, existing branches/PRs and dependencies. Prefer the smallest complete vertical slice that closes a user-visible gap. Do not duplicate work already merged or currently owned by another PR/agent.
 
