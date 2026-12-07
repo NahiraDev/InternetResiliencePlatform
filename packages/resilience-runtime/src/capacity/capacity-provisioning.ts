@@ -23,6 +23,21 @@ import {
 import { randomUUID } from 'node:crypto';
 
 /**
+ * Conservative upper-bound reservation: the requested throughput sustained for the requested
+ * duration. This value is used only for admission/reservation, never as measured usage.
+ */
+export function estimateProvisioningBytes(request: ProvisioningRequest): number {
+  if (!Number.isFinite(request.targetThroughputMbps) || request.targetThroughputMbps <= 0)
+    throw new RangeError('targetThroughputMbps must be positive and finite');
+  if (!Number.isSafeInteger(request.durationDays) || request.durationDays < 1)
+    throw new RangeError('durationDays must be a positive safe integer');
+  const bytes = Math.ceil(request.targetThroughputMbps * 125_000 * request.durationDays * 86_400);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0)
+    throw new RangeError('requested reservation byte estimate exceeds the safe integer range');
+  return bytes;
+}
+
+/**
  * Validates an actual cumulative counter snapshot. Values are bytes, not Mbps estimates.
  */
 export function assertUsageCounterSnapshot(snapshot: UsageCounterSnapshot): UsageCounterSnapshot {
@@ -192,6 +207,7 @@ export class CapacityProvisioningService {
    * Start a new capacity provisioning session
    */
   async provision(request: ProvisioningRequest): Promise<ProvisioningSession> {
+    estimateProvisioningBytes(request);
     const sessionId = `prov-${randomUUID()}`;
     const correlationId = request.correlationId ?? `cap-${randomUUID()}`;
     const decisionEpoch = this.deps.getDecisionEpoch();
@@ -245,7 +261,7 @@ export class CapacityProvisioningService {
 
       // Step 4: Reservation (Allocation)
       await this.transition(session, 'RESERVED');
-      const allocation = await this.createAllocation(session, offer, entitlement, fencingToken);
+      const allocation = await this.createAllocation(session, offer, entitlement, fencingToken, request);
       session.allocation = allocation;
       await this.deps.allocationStore.put(allocation);
 
@@ -325,7 +341,7 @@ export class CapacityProvisioningService {
 
     // This is a conservative reservation estimate, not recorded usage. Actual usage is
     // recorded separately from cumulative counters supplied by UsageCounterReader.
-    const estimatedBytes = request.durationDays * 24 * 60 * 60 * (request.targetThroughputMbps * 125_000);
+    const estimatedBytes = estimateProvisioningBytes(request);
     const check = canEntitlementSatisfy(entitlement, scope, estimatedBytes);
     if (!check.allowed) {
       throw new Error(`entitlement check failed: ${check.reason}`);
@@ -379,16 +395,31 @@ export class CapacityProvisioningService {
     offer: CapacityOffer,
     entitlement: Entitlement,
     fencingToken: string,
+    request: ProvisioningRequest,
   ): Promise<Allocation> {
+    const now = new Date();
+    const requestedBytes = estimateProvisioningBytes(request);
+    if (offer.quotaBytes > 0 && requestedBytes > offer.quotaBytes)
+      throw new Error('requested reservation exceeds the provider offer byte quota');
+    if (entitlement.quotaBytes > 0 && requestedBytes > entitlement.quotaBytes - entitlement.usedBytes)
+      throw new Error('requested reservation exceeds the remaining entitlement quota');
+    const expiresAt = Math.min(
+      now.getTime() + 24 * 60 * 60 * 1000,
+      now.getTime() + request.durationDays * 24 * 60 * 60 * 1000,
+      Date.parse(offer.expiresAt),
+      Date.parse(entitlement.expiresAt),
+    );
+    if (!Number.isFinite(expiresAt) || expiresAt <= now.getTime())
+      throw new Error('offer or entitlement expires before the allocation can be reserved');
     const allocation: Allocation = {
       allocationId: `alloc-${randomUUID()}`,
       offerId: offer.offerId,
       entitlementId: entitlement.entitlementId,
       tenantId: session.tenantId,
       reservedThroughputMbps: offer.throughputClassMbps,
-      reservedBytes: entitlement.quotaBytes > 0 ? entitlement.quotaBytes : 0,
-      startAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), // 24 hour TTL
+      reservedBytes: requestedBytes,
+      startAt: now.toISOString(),
+      expiresAt: new Date(expiresAt).toISOString(),
       fencingToken,
       decisionEpoch: session.decisionEpoch,
       status: 'reserved',
@@ -402,6 +433,7 @@ export class CapacityProvisioningService {
    * Rollback provisioning on failure
    */
   private async rollback(session: ProvisioningSession, error: Error): Promise<void> {
+    this.stopUsageMetering(session.sessionId);
     await this.transition(session, 'FAILED', error.message);
 
     // Release acquisition if exists
@@ -518,7 +550,6 @@ export class CapacityProvisioningService {
   async release(sessionId: string): Promise<void> {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) throw new Error(`session ${sessionId} not found`);
-    this.stopUsageMetering(sessionId);
 
     if (session.acquisitionResult && session.adapterId) {
       const adapter = this.deps.adapters.get(session.adapterId);
