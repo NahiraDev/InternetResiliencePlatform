@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { authorizeHost, readEffectiveCapabilities, type HostFacts } from './host-authorization.js';
+import { authorizeHost, hasExactIrpDnsPolkitRule, readEffectiveCapabilities, type HostFacts } from './host-authorization.js';
 
 const facts = (over: Partial<HostFacts> = {}): HostFacts => ({
-  platform: 'linux', euid: 0, effectiveCapabilities: 1n << 12n, hasIp: true, hasResolvectl: true, ...over,
+  platform: 'linux',
+  euid: 0,
+  effectiveCapabilities: 1n << 12n,
+  hasIp: true,
+  hasResolvectl: true,
+  isIrpServiceUser: false,
+  hasPolkitDnsAuthorization: false,
+  ...over,
 });
 const live = { mode: 'live', liveRouteMutation: true } as const;
 const safe = { mode: 'safe', liveRouteMutation: false } as const;
@@ -52,19 +59,67 @@ describe('authorizeHost', () => {
     expect(a.blockers.join(' ')).toMatch(/iproute2/);
   });
 
-  it('grants routing without DNS for a non-root service user holding CAP_NET_ADMIN', () => {
-    const a = authorizeHost(live, facts({ euid: 995 }));
+  it('grants DNS to the dedicated irp account only when the packaged Polkit rule is present', () => {
+    const a = authorizeHost(
+      live,
+      facts({ euid: 995, isIrpServiceUser: true, hasPolkitDnsAuthorization: true }),
+    );
     expect(a.liveActive).toBe(true);
     expect(a.trust.capabilities).toContain('route.write');
+    expect(a.trust.capabilities).toContain('dns.write');
+    expect(a.trust.allowedActions).toContain('dns_switch');
+    expect(a.blockers).toEqual([]);
+  });
+
+  it('does not grant DNS to an arbitrary non-root user even when the Polkit rule is installed', () => {
+    const a = authorizeHost(live, facts({ euid: 995, hasPolkitDnsAuthorization: true }));
+    expect(a.liveActive).toBe(true);
     expect(a.trust.capabilities).not.toContain('dns.write');
-    expect(a.trust.allowedActions).not.toContain('dns_switch');
-    expect(a.blockers.join(' ')).toMatch(/dns.write not granted/);
+    expect(a.blockers.join(' ')).toMatch(/dedicated irp service account/);
+  });
+
+  it('withholds DNS from the irp account when Polkit is missing', () => {
+    const a = authorizeHost(live, facts({ euid: 995, isIrpServiceUser: true }));
+    expect(a.trust.capabilities).not.toContain('dns.write');
+    expect(a.blockers.join(' ')).toMatch(/Polkit rule and polkitd/);
   });
 
   it('withholds DNS authority without resolvectl', () => {
     const a = authorizeHost(live, facts({ hasResolvectl: false }));
     expect(a.trust.capabilities).not.toContain('dns.write');
     expect(a.blockers.join(' ')).toMatch(/resolvectl/);
+  });
+});
+
+describe('hasExactIrpDnsPolkitRule', () => {
+  it('accepts only the exact narrow rule and rejects appended permissions', () => {
+    const rule = [
+      '// IRP daemon: permit only per-link DNS server updates for the dedicated service account.',
+      '// This does not grant route, firewall, DNS-domain, DNSSEC, DNS-over-TLS, or service-management rights.',
+      'polkit.addRule(function (action, subject) {',
+      '  if (',
+      '    subject.user === "irp" &&',
+      '    action.id === "org.freedesktop.resolve1.set-dns-servers"',
+      '  ) {',
+      '    return polkit.Result.YES;',
+      '  }',
+      '});',
+    ].join(String.fromCharCode(10));
+    expect(hasExactIrpDnsPolkitRule(rule)).toBe(true);
+    expect(hasExactIrpDnsPolkitRule(rule + String.fromCharCode(10) + 'polkit.addRule(function () { return polkit.Result.YES; });')).toBe(false);
+  });
+});
+
+describe('isAccountUid', () => {
+  it('matches the service account by name and UID instead of assuming a fixed system UID', async () => {
+    const { isAccountUid } = await import('./host-authorization.js');
+    const passwd = [
+      'root:x:0:0:root:/root:/bin/bash',
+      'irp:x:995:995:IRP:/var/lib/irp:/usr/sbin/nologin',
+    ].join(String.fromCharCode(10));
+    expect(isAccountUid(passwd, 'irp', 995)).toBe(true);
+    expect(isAccountUid(passwd, 'irp', 996)).toBe(false);
+    expect(isAccountUid('root:x:0:0:root:/root:/bin/bash', 'irp', 995)).toBe(false);
   });
 });
 
