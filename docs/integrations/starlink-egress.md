@@ -4,6 +4,12 @@ IRP supports Starlink as an optional external egress source without requiring a 
 
 The repository catalog in `@irp/gateway-registry` records the upstream projects and services supplied for Starlink connectivity. The runtime adapter in `@irp/connectivity/starlink-gateway` turns a configured, reachable gateway into a normal `ConnectivityProvider` resource so the existing selection, failover, health verification, and policy pipeline can evaluate it.
 
+## Runtime capability boundary
+
+`ExternalStarlinkGatewayProvider` is a probe-only observer. A healthy TCP/provider probe means only that the configured endpoint answered; it does not establish a tunnel or prove that host traffic can egress through it. The adapter therefore advertises only `monitor` and `health-check`, reports healthy profiles as `available` (not `active`), and rejects `connect`/`activate` until a separate tunnel runtime owns and verifies the lifecycle.
+
+This adapter is not a real provider integration by itself. A real gateway endpoint, credential reference, authorization/terms evidence, tunnel establishment, route application and destination verification are still required before it can become a usable egress path.
+
 ## Important operational rule
 
 IRP does **not** invent, embed, or distribute public Starlink proxy/VPN credentials. The catalog contains upstream references and capabilities only. A live gateway endpoint must be supplied by the operator through the deployment's configuration/secret-management layer.
