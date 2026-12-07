@@ -425,16 +425,16 @@ export class WireGuardProvider implements TunnelProvider {
       throw new Error(result.stderr || 'WireGuard transfer-counter query failed');
     }
 
-    const rows = result.stdout.trim().split(/\\r?\\n/).filter(Boolean);
+    const rows = result.stdout.trim().split(/\r?\n/).filter(Boolean);
     if (rows.length !== 1) {
       throw new Error('WireGuard transfer-counter response must contain exactly the configured peer');
     }
-    const fields = rows[0]!.trim().split(/\\s+/);
+    const fields = rows[0]!.trim().split(/\s+/);
     if (fields.length !== 3 || fields[0] !== this.peer.publicKey) {
       throw new Error('WireGuard transfer-counter response does not match the configured peer');
     }
     const parseBytes = (value: string, label: string): number => {
-      if (!/^\\d+$/.test(value)) throw new Error(`WireGuard ${label} counter is malformed`);
+      if (!/^\d+$/.test(value)) throw new Error(`WireGuard ${label} counter is malformed`);
       const bytes = Number(value);
       if (!Number.isSafeInteger(bytes) || bytes < 0) {
         throw new Error(`WireGuard ${label} counter exceeds the safe integer range`);
