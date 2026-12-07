@@ -89,7 +89,11 @@ describe('Issue #284: deployment/build/startup/readiness/shutdown contract', () 
     expect(rule).toContain('subject.user === "irp"');
     expect(rule).toContain('org.freedesktop.resolve1.set-dns-servers');
     expect(rule).toContain('polkit.Result.YES');
-    expect(rule).not.toMatch(/set-domains|set-default-route|set-dnssec|dnsovertls|org\\.freedesktop\\.resolve1\\.revert/);
+    expect(rule).not.toContain('set-domains');
+    expect(rule).not.toContain('set-default-route');
+    expect(rule).not.toContain('set-dnssec');
+    expect(rule).not.toContain('dnsovertls');
+    expect(rule).not.toContain('org.freedesktop.resolve1.revert');
     expect(read('scripts/build-linux-daemon-deb.sh')).toContain('polkitd');
     expect(read('scripts/build-linux-daemon-deb.sh')).toContain('49-irp-dns.rules');
     expect(read('scripts/install-linux.sh')).toContain('49-irp-dns.rules');
