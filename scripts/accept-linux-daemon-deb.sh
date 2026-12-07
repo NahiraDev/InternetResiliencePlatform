@@ -160,6 +160,16 @@ command -v wg >/dev/null || fail 'wg not installed by the dependency'
 ! grep -Eq '^(IRP_TUNNEL_ENABLED|IRP_WIREGUARD_[A-Z_]+|IRP_GATEWAY_[A-Z_]+)=' "$ENV_FILE" || fail 'gateway enabled by default'
 pass 'provisioning tool and doc installed, wireguard-tools required, gateway off by default'
 
+echo '== narrowly scoped DNS Polkit authorization'
+DNS_POLKIT_RULE=/usr/share/polkit-1/rules.d/49-irp-dns.rules
+[ -f "$DNS_POLKIT_RULE" ] || fail 'IRP DNS Polkit rule missing'
+dpkg-query -W -f='${Status}\n' polkitd | grep -qx 'install ok installed' || fail 'polkitd is not installed'
+grep -Fq 'subject.user === "irp"' "$DNS_POLKIT_RULE" || fail 'DNS rule is not scoped to the irp account'
+grep -Fq 'org.freedesktop.resolve1.set-dns-servers' "$DNS_POLKIT_RULE" || fail 'DNS rule does not name SetLinkDNS'
+! grep -Eq 'set-domains|set-default-route|set-dnssec|dnsovertls|org.freedesktop.resolve1.revert' "$DNS_POLKIT_RULE" || fail 'DNS rule grants broader resolver actions'
+[ "$(stat -c '%U:%G %a' "$DNS_POLKIT_RULE")" = 'root:root 644' ] || fail 'DNS Polkit rule is not root-owned and read-only to the service account'
+pass 'polkitd installed; only User=irp may call systemd-resolved SetLinkDNS'
+
 echo '== systemd unit'
 for line in 'User=irp' 'Group=irp' 'NoNewPrivileges=true' 'ProtectSystem=strict' 'ProtectHome=true' 'PrivateTmp=true' \
   'CapabilityBoundingSet=CAP_NET_ADMIN' 'AmbientCapabilities=CAP_NET_ADMIN' \
