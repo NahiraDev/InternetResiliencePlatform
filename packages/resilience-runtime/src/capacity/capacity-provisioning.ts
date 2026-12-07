@@ -502,8 +502,7 @@ export class CapacityProvisioningService {
           return;
         }
 
-        let sample: Promise<void>;
-        sample = this.recordUsageSample(session)
+        const sample: Promise<void> = this.recordUsageSample(session)
           .catch(async (error: unknown) => {
             this.stopUsageMetering(sessionId);
             const reason = error instanceof Error ? error.message : String(error);

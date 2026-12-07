@@ -401,12 +401,12 @@ DROPIN
   # Persist the exact environment emitted by the lab helper. These are the current
   # IRP_WIREGUARD_* integration keys; do not reconstruct an obsolete IRP_GATEWAY_* schema.
   {
-    printf '%s\\n' 'IRP_RUNTIME_MODE=live' 'IRP_ENABLE_LIVE_ROUTE_MUTATION=true'
+    printf '%s\n' 'IRP_RUNTIME_MODE=live' 'IRP_ENABLE_LIVE_ROUTE_MUTATION=true'
     /usr/bin/node - "$lab" <<'NODE'
 const { readFileSync } = require('node:fs');
 const lab = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 for (const [key, value] of Object.entries(lab.environment ?? {})) {
-  if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\\r\\n]/.test(value)) {
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\r\n]/.test(value)) {
     throw new Error(`unsafe gateway lab environment entry: ${key}`);
   }
   console.log(`${key}=${value}`);
