@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { authorizeHost, readEffectiveCapabilities, type HostFacts } from './host-authorization.js';
+import { authorizeHost, hasExactIrpDnsPolkitRule, readEffectiveCapabilities, type HostFacts } from './host-authorization.js';
 
 const facts = (over: Partial<HostFacts> = {}): HostFacts => ({
   platform: 'linux',
@@ -88,6 +88,25 @@ describe('authorizeHost', () => {
     const a = authorizeHost(live, facts({ hasResolvectl: false }));
     expect(a.trust.capabilities).not.toContain('dns.write');
     expect(a.blockers.join(' ')).toMatch(/resolvectl/);
+  });
+});
+
+describe('hasExactIrpDnsPolkitRule', () => {
+  it('accepts only the exact narrow rule and rejects appended permissions', () => {
+    const rule = [
+      '// IRP daemon: permit only per-link DNS server updates for the dedicated service account.',
+      '// This does not grant route, firewall, DNS-domain, DNSSEC, DNS-over-TLS, or service-management rights.',
+      'polkit.addRule(function (action, subject) {',
+      '  if (',
+      '    subject.user === "irp" &&',
+      '    action.id === "org.freedesktop.resolve1.set-dns-servers"',
+      '  ) {',
+      '    return polkit.Result.YES;',
+      '  }',
+      '});',
+    ].join(String.fromCharCode(10));
+    expect(hasExactIrpDnsPolkitRule(rule)).toBe(true);
+    expect(hasExactIrpDnsPolkitRule(rule + String.fromCharCode(10) + 'polkit.addRule(function () { return polkit.Result.YES; });')).toBe(false);
   });
 });
 
