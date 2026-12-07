@@ -226,35 +226,42 @@ if [ "$SYSTEMD" = 1 ]; then
   systemctl is-active --quiet systemd-resolved.service || fail 'systemd-resolved.service is not active'
   (
     set -euo pipefail
-    original_dns="$(resolvectl dns lo | sed 's/^[^:]*:[[:space:]]*//')"
-    restore_loopback_dns() {
+    # systemd-resolved deliberately rejects SetLinkDNS for the loopback device.
+    # Select a real link in this disposable container and never touch the host network.
+    dns_link="$(ip -o link show | awk -F': ' '$2 != "lo" { sub(/@.*/, "", $2); print $2; exit }')"
+    [ -n "$dns_link" ] || {
+      echo 'FAIL  no non-loopback network link is available for the DNS authorization test' >&2
+      exit 1
+    }
+    original_dns="$(resolvectl dns "$dns_link" | sed 's/^[^:]*:[[:space:]]*//')"
+    restore_link_dns() {
       if [ -n "${original_dns//[[:space:]]/}" ]; then
         # The value originates from resolvectl and consists only of DNS server addresses.
         # shellcheck disable=SC2086
-        resolvectl dns lo $original_dns
+        resolvectl dns "$dns_link" $original_dns
       else
-        resolvectl dns lo ""
+        resolvectl dns "$dns_link" ""
       fi
     }
-    trap restore_loopback_dns EXIT
+    trap restore_link_dns EXIT
 
     # Exact positive grant: SetLinkDNS is allowed for the dedicated daemon account.
-    runuser -u irp -- resolvectl dns lo 127.0.0.1
-    resolvectl dns lo | grep -Fq '127.0.0.1' || {
-      echo 'FAIL  User=irp SetLinkDNS was not reflected by systemd-resolved' >&2
+    runuser -u irp -- resolvectl dns "$dns_link" 127.0.0.1
+    resolvectl dns "$dns_link" | grep -Fq '127.0.0.1' || {
+      echo "FAIL  User=irp SetLinkDNS was not reflected on $dns_link by systemd-resolved" >&2
       exit 1
     }
 
     # Negative grants: the same account must not configure domains or use broad RevertLink.
-    if runuser -u irp -- resolvectl domain lo irp-acceptance.invalid >/dev/null 2>&1; then
+    if runuser -u irp -- resolvectl domain "$dns_link" irp-acceptance.invalid >/dev/null 2>&1; then
       echo 'FAIL  User=irp unexpectedly received SetLinkDomains permission' >&2
       exit 1
     fi
-    if runuser -u irp -- resolvectl revert lo >/dev/null 2>&1; then
+    if runuser -u irp -- resolvectl revert "$dns_link" >/dev/null 2>&1; then
       echo 'FAIL  User=irp unexpectedly received broad RevertLink permission' >&2
       exit 1
     fi
-    echo 'PASS  User=irp can set per-link DNS servers, but cannot set domains or revert all link settings'
+    echo "PASS  User=irp can set per-link DNS servers on $dns_link, but cannot set domains or revert all link settings"
   ) || fail 'real systemd-resolved / Polkit DNS authorization test failed'
 else
   install -d -o irp -g irp -m 0700 /run/irp
