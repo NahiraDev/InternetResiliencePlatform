@@ -94,7 +94,10 @@ describe('authorizeHost', () => {
 describe('isAccountUid', () => {
   it('matches the service account by name and UID instead of assuming a fixed system UID', async () => {
     const { isAccountUid } = await import('./host-authorization.js');
-    const passwd = 'root:x:0:0:root:/root:/bin/bash\\nirp:x:995:995:IRP:/var/lib/irp:/usr/sbin/nologin\\n';
+    const passwd = [
+      'root:x:0:0:root:/root:/bin/bash',
+      'irp:x:995:995:IRP:/var/lib/irp:/usr/sbin/nologin',
+    ].join('\\n');
     expect(isAccountUid(passwd, 'irp', 995)).toBe(true);
     expect(isAccountUid(passwd, 'irp', 996)).toBe(false);
     expect(isAccountUid('root:x:0:0:root:/root:/bin/bash\\n', 'irp', 995)).toBe(false);
