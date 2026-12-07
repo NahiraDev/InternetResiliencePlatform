@@ -402,6 +402,51 @@ export class WireGuardProvider implements TunnelProvider {
       return { ...unknownHealth(checkedAt), status: 'unhealthy', authenticated: true };
     }
   }
+  /**
+   * Reads cumulative transfer counters for the one peer this provider owns.
+   * Counters are read from `wg show <interface> transfer`; unknown peers,
+   * malformed rows, command failures and values outside the safe integer
+   * range fail closed rather than fabricating zero usage.
+   */
+  async readTransferCounters(tunnelId: string): Promise<{
+    readonly bytesReceived: number;
+    readonly bytesSent: number;
+  }> {
+    const runtime = this.runtime.get(tunnelId);
+    if (!runtime) {
+      throw tunnelErrors.state('WireGuard tunnel is not active in this provider process');
+    }
+    const result = await this.commandRunner.run(
+      WG_COMMAND,
+      ['show', runtime.interfaceName, 'transfer'],
+      { timeoutMs: this.commandTimeoutMs },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr || 'WireGuard transfer-counter query failed');
+    }
+
+    const rows = result.stdout.trim().split(/\\r?\\n/).filter(Boolean);
+    if (rows.length !== 1) {
+      throw new Error('WireGuard transfer-counter response must contain exactly the configured peer');
+    }
+    const fields = rows[0]!.trim().split(/\\s+/);
+    if (fields.length !== 3 || fields[0] !== this.peer.publicKey) {
+      throw new Error('WireGuard transfer-counter response does not match the configured peer');
+    }
+    const parseBytes = (value: string, label: string): number => {
+      if (!/^\\d+$/.test(value)) throw new Error(`WireGuard ${label} counter is malformed`);
+      const bytes = Number(value);
+      if (!Number.isSafeInteger(bytes) || bytes < 0) {
+        throw new Error(`WireGuard ${label} counter exceeds the safe integer range`);
+      }
+      return bytes;
+    };
+    return {
+      bytesReceived: parseBytes(fields[1]!, 'received'),
+      bytesSent: parseBytes(fields[2]!, 'sent'),
+    };
+  }
+
   static async generateKeyPair(
     commandRunner: CommandRunner = new NodeCommandRunner(),
   ): Promise<WireGuardKeyPair> {
