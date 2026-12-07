@@ -2,7 +2,7 @@
 
 **Status:** release candidate path for the first real Linux release. **Prerelease / developer preview; not production-certified.** Nothing here is tagged or published. Tagging, publishing and any production claim need the repository owner's explicit approval.
 
-Base: `main` at `40df8ccdd2f8545007a1049d3412df703cbeed70` (PR #581 merge). This baseline includes the packaged-daemon soak and opt-in controlled-failback scenario. Re-check exact-SHA CI for any later head before relying on this page.
+Evidence base: `main` at `40df8ccdd2f8545007a1049d3412df703cbeed70` (PR #581 merge), whose exact-SHA CI was green and which includes the packaged-daemon soak and the opt-in controlled-failback scenario. Current `main` is `973c69db637a6f584ec9ec77d291a0cdef556dbb`; its CI is red until PR #588 (lint and Debian acceptance env-block fixes) passes exact-SHA CI. Do not cut a candidate from a head whose own CI is not green.
 
 ## The artifact
 
@@ -78,7 +78,7 @@ This is **namespace evidence, not hardware**. The harness refuses to run outside
 
 - Real authorized egress source and one-click provisioning (#463): no real provider, entitlement or byte metering exists; not claimed.
 - API durability #410: PostgreSQL-backed repositories and integration-test coverage exist in source; the `Validate repository` job, including real-PostgreSQL migration/drift validation, passed on exact SHA `40df8cc`. Reconcile #410's tracker against its acceptance criteria without duplicating implementation. Production hosted-API database provisioning and operational evidence remain separate under #411, require owner approval, and do not block the Linux daemon package itself.
-- DNS mutation under `User=irp` (requires root or an explicit polkit design); remains fail-closed.
+- Real-host verification of DNS mutation under `User=irp` (PR #584 ships the narrow Polkit rule and proves it in the Debian 13 systemd container; it has not been run on a physical host).
 - IPv6 for local uplink failover; active MPTCP; `arm64`.
 - Production certification.
 
