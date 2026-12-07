@@ -228,7 +228,7 @@ if [ "$SYSTEMD" = 1 ]; then
     set -euo pipefail
     # systemd-resolved deliberately rejects SetLinkDNS for the loopback device.
     # Select a real link in this disposable container and never touch the host network.
-    dns_link="$(ip -o link show | awk -F': ' '$2 != "lo" { sub(/@.*/, "", $2); print $2; exit }')"
+    dns_link="$(ip -o link show | awk -F': ' '{ name=$2; sub(/@.*/, "", name); if (name != "" && name != "lo") { print name; exit } }')"
     [ -n "$dns_link" ] || {
       echo 'FAIL  no non-loopback network link is available for the DNS authorization test' >&2
       exit 1
@@ -378,27 +378,41 @@ DROPIN
   echo '== gateway: network-namespace lab'
   # The lab is a disposable pair of network namespaces. It is not physical hardware.
   # See docs/release/linux-release-candidate.md for the evidence level of this test.
-  node "$SCRIPT_DIR/accept-gateway-lab.mjs" >"$lab" || fail 'gateway lab failed to start'
-  labpid=$(json lab.pid <"$lab")
-  [ -n "$labpid" ] || fail 'gateway lab did not report a pid'
-  pass "gateway lab running (pid $labpid)"
+  # The helper's current contract requires the provisioned client public key and writes its
+  # description to --out; it then stays alive so its namespaces/listener remain available.
+  node "$SCRIPT_DIR/accept-gateway-lab.mjs" \
+    --public-key "$pub" --credential-ref irp-wireguard-key --out "$lab" \
+    >"$WORK/gateway-lab.log" 2>&1 &
+  labpid=$!
+  for _ in $(seq 1 60); do
+    [ -s "$lab" ] && break
+    if ! kill -0 "$labpid" 2>/dev/null; then
+      cat "$WORK/gateway-lab.log" >&2
+      fail 'gateway lab exited before it became ready'
+    fi
+    sleep 1
+  done
+  [ -s "$lab" ] || {
+    cat "$WORK/gateway-lab.log" >&2
+    fail 'gateway lab did not become ready within 60s'
+  }
+  pass "gateway lab running (helper pid $labpid; peer namespace pid $(json lab.peerNamespacePid <"$lab"))"
 
-  # Apply the lab's environment to the daemon so it sees the namespaces.
-  # The lab file is JSON; extract the env vars the daemon needs.
-  # This is test-only; production uses the operator's irp.env.
-  eval "$(node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1]));for(const [k,v] of Object.entries(j.env||{})) console.log(`export ${k}=${JSON.stringify(v)}`)' "$lab")"
-  # Persist the lab env into the daemon's env file for the duration of the test, then restore.
-  # The daemon reads /etc/irp/irp.env at start.
-  cat >>"$ENV_FILE" <<EOF
-IRP_RUNTIME_MODE=live
-IRP_ENABLE_LIVE_ROUTE_MUTATION=true
-IRP_TUNNEL_ENABLED=true
-IRP_WIREGUARD_PRIVATE_KEY_CREDENTIAL=irp-wireguard-key
-IRP_GATEWAY_PEER_PUBLIC_KEY=$pub
-IRP_GATEWAY_PEER_ENDPOINT=$(json lab.peerEndpoint <"$lab")
-IRP_GATEWAY_ALLOWED_IPS=$(json lab.allowedIps <"$lab")
-IRP_GATEWAY_UPLINK_INTERFACE=$(json lab.uplink <"$lab")
-EOF
+  # Persist the exact environment emitted by the lab helper. These are the current
+  # IRP_WIREGUARD_* integration keys; do not reconstruct an obsolete IRP_GATEWAY_* schema.
+  {
+    printf '%s\\n' 'IRP_RUNTIME_MODE=live' 'IRP_ENABLE_LIVE_ROUTE_MUTATION=true'
+    /usr/bin/node - "$lab" <<'NODE'
+const { readFileSync } = require('node:fs');
+const lab = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+for (const [key, value] of Object.entries(lab.environment ?? {})) {
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\\r\\n]/.test(value) || value.includes('=')) {
+    throw new Error(`unsafe gateway lab environment entry: ${key}`);
+  }
+  console.log(`${key}=${value}`);
+}
+NODE
+  } >>"$ENV_FILE"
   systemctl restart irp-daemon
   wait_up
   wait_for 30 'gateway committed' committed
