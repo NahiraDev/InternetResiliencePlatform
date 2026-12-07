@@ -267,7 +267,7 @@ describe('WireGuardProvider', () => {
       connectedAt: new Date().toISOString(),
     });
 
-    runner.queue({ stdout: `${PUBLIC_KEY}\\t123456\\t654321\\n`, stderr: '', exitCode: 0 });
+    runner.queue({ stdout: `${PUBLIC_KEY}\t123456\t654321\n`, stderr: '', exitCode: 0 });
     await expect(provider.readTransferCounters(tunnel.id)).resolves.toEqual({
       bytesReceived: 123456,
       bytesSent: 654321,
@@ -299,11 +299,11 @@ describe('WireGuardProvider', () => {
       connectedAt: new Date().toISOString(),
     });
 
-    runner.queue({ stdout: `${'C'.repeat(43)}= 10 20\\n`, stderr: '', exitCode: 0 });
+    runner.queue({ stdout: `${'C'.repeat(43)}= 10 20\n`, stderr: '', exitCode: 0 });
     await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/configured peer/);
-    runner.queue({ stdout: `${PUBLIC_KEY} nope 20\\n`, stderr: '', exitCode: 0 });
+    runner.queue({ stdout: `${PUBLIC_KEY} nope 20\n`, stderr: '', exitCode: 0 });
     await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/malformed/);
-    runner.queue({ stdout: `${PUBLIC_KEY} 9007199254740992 20\\n`, stderr: '', exitCode: 0 });
+    runner.queue({ stdout: `${PUBLIC_KEY} 9007199254740992 20\n`, stderr: '', exitCode: 0 });
     await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/safe integer/);
     runner.queue({ stdout: '', stderr: 'permission denied', exitCode: 1 });
     await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/permission denied/);
