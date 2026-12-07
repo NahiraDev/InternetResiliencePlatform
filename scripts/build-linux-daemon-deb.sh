@@ -20,7 +20,8 @@ rm -rf "$OUT_DIR/daemon-package" "$OUT_DIR/$PKG_NAME" "$OUT_DIR/$PKG_NAME.sha256
 mkdir -p "$PKG_ROOT/DEBIAN" \
   "$PKG_ROOT/usr/lib/systemd/system" \
   "$PKG_ROOT/usr/bin" \
-  "$PKG_ROOT/etc/irp"
+  "$PKG_ROOT/etc/irp" \
+  "$PKG_ROOT/usr/share/polkit-1/rules.d"
 
 echo "==> Building daemon and CLI workspace packages"
 pnpm --dir "$ROOT_DIR" --filter @irp/daemon... --filter @irp/cli... build
@@ -64,6 +65,10 @@ mkdir -p "$PKG_ROOT/usr/share/doc/irp-daemon"
 install -m 0644 "$ROOT_DIR/docs/operations/debian-wireguard-gateway.md" \
   "$PKG_ROOT/usr/share/doc/irp-daemon/debian-wireguard-gateway.md"
 
+# Polkit grant is limited to systemd-resolved SetLinkDNS for User=irp.
+install -m 0644 "$ROOT_DIR/infra/polkit/49-irp-dns.rules" \
+  "$PKG_ROOT/usr/share/polkit-1/rules.d/49-irp-dns.rules"
+
 # Example environment (safe defaults)
 install -m 0644 "$ROOT_DIR/infra/systemd/irp.env.example" \
   "$PKG_ROOT/etc/irp/irp.env.example"
@@ -74,7 +79,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: nodejs (>= 24.0.0), iproute2, wireguard-tools, systemd (>= 254)
+Depends: nodejs (>= 24.0.0), iproute2, wireguard-tools, systemd (>= 254), polkitd
 Recommends: systemd-resolved
 Maintainer: Internet Resilience Platform contributors
 Description: Internet Resilience Platform daemon (Linux prerelease)
