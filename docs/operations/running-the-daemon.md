@@ -5,7 +5,7 @@ mutation. The `irp` CLI is a client of that running daemon: it never builds its 
 
 ## Install
 
-Requirements: Linux (Debian 13 is the release-critical gate), Node.js >= 24, pnpm (for source builds), iproute2 (`ip`). `systemd-resolved` (`resolvectl`) is needed only for live DNS switching (disabled under the shipped unit).
+Requirements: Linux (Debian 13 is the release-critical gate), Node.js >= 24, pnpm (for source builds), iproute2 (`ip`). Live DNS switching additionally needs `systemd-resolved` (`resolvectl`), `polkitd`, and the root-owned IRP Polkit rule installed by the Debian package or source installer.
 
 ### Debian package (end-user path)
 
@@ -49,9 +49,9 @@ operator's request and facts probed from the host:
 | --- | --- |
 | `network.observe` (always) | nothing |
 | route mutation | Linux + CAP_NET_ADMIN + `ip` on PATH + dual live opt-in |
-| DNS write | additionally root (`euid === 0`) and `resolvectl` (disabled under shipped `User=irp`) |
+| DNS write | root + `resolvectl`, or `User=irp` + `resolvectl` + `polkitd` + the packaged root-owned Polkit rule |
 
-Blockers are reported honestly in status. DNS write under the non-root service account is intentionally not granted.
+The Polkit rule grants only `org.freedesktop.resolve1.set-dns-servers` to the exact `irp` account. It does not grant DNS domains, DNSSEC, DNS-over-TLS, default-route changes, route mutation or other system administration. If the rule or `polkitd` is missing, the daemon withholds `dns.write` and reports the blocker. DNS snapshots are restored by resetting only that interface's DNS server list; the daemon does not use `resolvectl revert`, which would also clear unrelated per-link resolver settings.
 
 ## Tunnel and gateway settings
 
