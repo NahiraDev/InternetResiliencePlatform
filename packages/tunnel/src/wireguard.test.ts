@@ -248,6 +248,67 @@ describe('WireGuardProvider', () => {
     expect(health.handshake).toBe(true);
   });
 
+  it('reads cumulative RX/TX counters only for the configured active WireGuard peer', async () => {
+    const runner = new FakeRunner();
+    const provider = new WireGuardProvider({
+      commandRunner: runner,
+      credentialStore,
+      peer: { publicKey: PUBLIC_KEY, allowedIPs: ['10.0.0.0/8'] },
+    });
+    const tunnel = await provider.create(config());
+    const runtime = (
+      provider as unknown as {
+        runtime: Map<string, { interfaceName: string; connectionId: string; connectedAt: string }>;
+      }
+    ).runtime;
+    runtime.set(tunnel.id, {
+      interfaceName: 'irpwg0',
+      connectionId: 'test-connection',
+      connectedAt: new Date().toISOString(),
+    });
+
+    runner.queue({ stdout: `${PUBLIC_KEY}\\t123456\\t654321\\n`, stderr: '', exitCode: 0 });
+    await expect(provider.readTransferCounters(tunnel.id)).resolves.toEqual({
+      bytesReceived: 123456,
+      bytesSent: 654321,
+    });
+    expect(runner.calls.at(-1)).toMatchObject({
+      command: 'wg',
+      args: ['show', 'irpwg0', 'transfer'],
+    });
+  });
+
+  it('rejects unknown tunnels, unexpected peers, malformed and unsafe transfer counters', async () => {
+    const runner = new FakeRunner();
+    const provider = new WireGuardProvider({
+      commandRunner: runner,
+      credentialStore,
+      peer: { publicKey: PUBLIC_KEY, allowedIPs: ['10.0.0.0/8'] },
+    });
+    await expect(provider.readTransferCounters('unknown-tunnel')).rejects.toThrow(/not active/);
+
+    const tunnel = await provider.create(config());
+    const runtime = (
+      provider as unknown as {
+        runtime: Map<string, { interfaceName: string; connectionId: string; connectedAt: string }>;
+      }
+    ).runtime;
+    runtime.set(tunnel.id, {
+      interfaceName: 'irpwg0',
+      connectionId: 'test-connection',
+      connectedAt: new Date().toISOString(),
+    });
+
+    runner.queue({ stdout: `${'C'.repeat(43)}= 10 20\\n`, stderr: '', exitCode: 0 });
+    await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/configured peer/);
+    runner.queue({ stdout: `${PUBLIC_KEY} nope 20\\n`, stderr: '', exitCode: 0 });
+    await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/malformed/);
+    runner.queue({ stdout: `${PUBLIC_KEY} 9007199254740992 20\\n`, stderr: '', exitCode: 0 });
+    await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/safe integer/);
+    runner.queue({ stdout: '', stderr: 'permission denied', exitCode: 1 });
+    await expect(provider.readTransferCounters(tunnel.id)).rejects.toThrow(/permission denied/);
+  });
+
   it('cleans up a newly created interface when connect fails', async () => {
     const runner = new FakeRunner();
     runner.queue({ stdout: '', stderr: 'not found', exitCode: 1 });
