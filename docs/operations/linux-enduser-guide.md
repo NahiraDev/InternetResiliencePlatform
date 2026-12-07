@@ -113,9 +113,9 @@ The MPTCP observer does not change sysctls or endpoint entries. It deliberately 
 
 - Linux MPTCP is currently observed, not automatically configured or enforced for all applications.
 - DNS write under `User=irp` is disabled by design.
-- No production soak evidence yet (Linux runtime soak #323).
-- PostgreSQL stores exist but production deployment evidence is incomplete (#410/#411).
-- exact-SHA CI / release-gate evidence is still pending for phases 94–150.
+- The packaged-daemon soak, including opt-in controlled failback, passed on main SHA `40df8cc` in isolated network namespaces (6/6 failovers and 12/12 failback checks); no physical-host or hardware soak has been recorded yet (#323).
+- PostgreSQL-backed API repositories and real-PostgreSQL integration tests exist in source (#410), and the exact-SHA `Validate repository` CI job passed with migrations/drift checks. Production database provisioning, backups and restore evidence remain separate infrastructure work (#411).
+- Re-check exact-SHA CI and physical-device acceptance for any later main commit before making a release claim.
 - This is a prerelease. Do not treat it as production-certified.
 
 ## Uninstall
@@ -145,9 +145,9 @@ The script is non-destructive. A successful exit means the systemd unit, host-au
 
 These are listed so an operator is not surprised:
 
-- Linux runtime soak / external validation evidence remains open (#323).
-- PostgreSQL production deployment evidence remains open (#410 / #411).
-- exact-SHA CI cleanliness for the full release gate is still pending.
+- Physical Debian 13 device acceptance and a real host soak remain open (#323); the automated package soak passed but is namespace-only.
+- #410's PostgreSQL repository implementation and integration-test path passed in exact-SHA CI. Production database infrastructure and restore evidence remain open separately under #411.
+- Exact-SHA Linux CI, repository validation and the Linux Daemon Package workflow all passed on main `40df8ccdd2f8545007a1049d3412df703cbeed70`; re-check a newer main before release.
 - DNS write remains intentionally disabled under the non-root `User=irp` unit (requires root or an explicit polkit path that is not shipped).
 - Full production certification / Phase 150 evidence is open.
 
