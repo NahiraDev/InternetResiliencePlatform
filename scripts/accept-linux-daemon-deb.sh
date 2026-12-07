@@ -163,7 +163,7 @@ pass 'provisioning tool and doc installed, wireguard-tools required, gateway off
 echo '== narrowly scoped DNS Polkit authorization'
 DNS_POLKIT_RULE=/usr/share/polkit-1/rules.d/49-irp-dns.rules
 [ -f "$DNS_POLKIT_RULE" ] || fail 'IRP DNS Polkit rule missing'
-dpkg-query -W -f='${Status}\\n' polkitd | grep -qx 'install ok installed' || fail 'polkitd is not installed'
+dpkg-query -W -f='${Status}\n' polkitd | grep -qx 'install ok installed' || fail 'polkitd is not installed'
 grep -Fq 'subject.user === "irp"' "$DNS_POLKIT_RULE" || fail 'DNS rule is not scoped to the irp account'
 grep -Fq 'org.freedesktop.resolve1.set-dns-servers' "$DNS_POLKIT_RULE" || fail 'DNS rule does not name SetLinkDNS'
 ! grep -Eq 'set-domains|set-default-route|set-dnssec|dnsovertls|org.freedesktop.resolve1.revert' "$DNS_POLKIT_RULE" || fail 'DNS rule grants broader resolver actions'
