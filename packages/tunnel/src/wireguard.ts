@@ -406,7 +406,10 @@ export class WireGuardProvider implements TunnelProvider {
    * Reads cumulative transfer counters for the one peer this provider owns.
    * Counters are read from `wg show <interface> transfer`; unknown peers,
    * malformed rows, command failures and values outside the safe integer
-   * range fail closed rather than fabricating zero usage.
+   * range fail closed rather than fabricating zero usage. The provider-native
+   * RX/TX result must be adapted by the integration layer to the runtime's
+   * UsageCounterSnapshot (bytesIn/bytesOut, measuredAt and source) contract;
+   * this package does not claim that a production metering adapter is registered.
    */
   async readTransferCounters(tunnelId: string): Promise<{
     readonly bytesReceived: number;
