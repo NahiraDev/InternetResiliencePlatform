@@ -262,7 +262,7 @@ jobs:
       - name: Require a version tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: printf '%s\\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$'
+        run: printf '%s\n' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 
       - name: Download the verified package
         uses: actions/download-artifact@v8
