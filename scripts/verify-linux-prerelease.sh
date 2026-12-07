@@ -38,9 +38,16 @@ check "ProtectSystem=strict" "grep -q 'ProtectSystem=strict' infra/systemd/irp-d
 echo
 echo "== host authorization (fail-closed)"
 check "host-authorization.ts exists" "test -f apps/daemon/src/host-authorization.ts"
-check "dns.write requires euid === 0" "grep -q 'euid === 0' apps/daemon/src/host-authorization.ts"
-check "dns.write capability is only pushed when root + resolvectl" \
-  "grep -q \"capabilities.push('dns.write')\" apps/daemon/src/host-authorization.ts"
+check "DNS authorization supports root or the dedicated irp account with a trusted Polkit rule" \
+  "grep -q 'isIrpServiceUser && facts.hasPolkitDnsAuthorization' apps/daemon/src/host-authorization.ts"
+check "DNS Polkit rule is installed from source" \
+  "test -f infra/polkit/49-irp-dns.rules && grep -q 'org.freedesktop.resolve1.set-dns-servers' infra/polkit/49-irp-dns.rules"
+check "DNS Polkit rule is restricted to User=irp" \
+  "grep -q 'subject.user === \\"irp\\"' infra/polkit/49-irp-dns.rules"
+check "DNS rule grants no broad resolver actions" \
+  "! grep -Eq 'set-domains|set-default-route|set-dnssec|dnsovertls|org.freedesktop.resolve1.revert' infra/polkit/49-irp-dns.rules"
+check "DNS restore clears only per-link DNS servers" \
+  "grep -q \\"['dns', record.link, '']\\" apps/daemon/src/dns-restore.ts"
 check "blockers reported for missing dns.write" "grep -q 'dns.write not granted' apps/daemon/src/host-authorization.ts"
 check "CAP_NET_ADMIN bit is read from CapEff" "grep -q 'CAP_NET_ADMIN' apps/daemon/src/host-authorization.ts"
 
@@ -115,8 +122,8 @@ echo
 if [ "$fail" -eq 0 ]; then
   echo "All expected Linux prerelease contracts are present in the tree."
   echo "This does NOT certify production readiness."
-  echo "Remaining blockers (explicit): soak evidence (#323), Postgres production evidence (#410/#411),"
-  echo "exact-SHA CI cleanliness, DNS write under non-root User=irp (intentional), Phase 150 certification."
+  echo "Remaining blockers (explicit): physical Debian 13 acceptance (#323), Postgres production evidence (#410/#411),"
+  echo "real external egress/provider integration (#463), production byte metering, IPv6/MPTCP execution and Phase 150 certification."
   exit 0
 else
   echo "One or more contracts are missing. The Linux end-user path is not yet coherent."
