@@ -53,6 +53,22 @@ describe('routing runtime integration guards', () => {
     );
   });
 
+  it('enforces a pre-classified direct destination before candidate scoring', async () => {
+    const engine = new RoutingEngine();
+    const decision = await engine.simulateRouting({
+      destination: {
+        ...parseDestination('192.0.2.10'),
+        metadata: { routeIntent: 'direct' },
+      },
+      routes: [route('direct', 'direct'), route('vpn', 'vpn')],
+    });
+
+    expect(decision.selected?.path.type).toBe('direct');
+    expect(decision.candidates.find((candidate) => candidate.path.type === 'vpn')?.rejectionReason).toBe(
+      'policy-prohibited',
+    );
+  });
+
   it('fails closed when live routing has no kernel execution backend', async () => {
     const engine = new RoutingEngine();
     const decision = await engine.decide({
