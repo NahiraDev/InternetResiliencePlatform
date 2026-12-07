@@ -36,15 +36,48 @@ describe('ExternalStarlinkGatewayProvider', () => {
     expect(resources[0]).toMatchObject({
       providerId: 'starlink-external-gateways',
       id: profile.id,
-      state: 'active',
+      state: 'available',
       priority: 45,
       metadata: {
         starlink: true,
         externalGateway: true,
+        observationOnly: true,
+        lifecycleOwner: 'external-tunnel-runtime',
         source: 'starlink-reverse-egress',
         protocol: 'wireguard',
         endpointConfigured: true,
       },
+    });
+  });
+
+  it('does not advertise or claim an active egress connection from a health probe', async () => {
+    const provider = new ExternalStarlinkGatewayProvider(
+      [profile],
+      createStarlinkGatewayHealthProbe(async () => ({
+        score: 100,
+        status: 'healthy',
+        internetReachable: true,
+        gatewayReachable: true,
+        checkedAt: new Date(0).toISOString(),
+        source: 'provider',
+      })),
+    );
+
+    const resource = (await provider.discover())[0];
+    expect(resource?.state).toBe('available');
+    expect(provider.capabilities()).toEqual(['monitor', 'health-check']);
+    expect(await provider.getState(profile.id)).toBe('available');
+    await expect(provider.connect(profile.id)).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringContaining('probe-only'),
+    });
+    await expect(provider.activate(profile.id)).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringContaining('probe-only'),
+    });
+    await expect(provider.disconnect(profile.id)).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringContaining('owns no active connection'),
     });
   });
 
