@@ -52,6 +52,13 @@ The following statements describe source and automated test/CI evidence present 
 - Live mode remains opt-in and authorization-gated. Status must distinguish requested/configured/selected/connected/committed/operational state and report blockers.
 - Gateway/tunnel behavior is not a claim that full-tunnel routing, arbitrary remote relay discovery, or every host mutation is available.
 
+### Destination-aware route intent (PR #586 — pending)
+
+- The daemon now passes an explicit `routeIntent` from the active compiled intent, or from the observation that names the exact same destination, into the existing canonical `RoutingEngine`.
+- Supported values are `direct`, `vpn-required`, `vpn-preferred` and `unknown`; malformed explicit values fail closed.
+- The RoutingEngine rejects non-direct candidates for `direct` intent and preserves the existing VPN-required/preferred behavior.
+- This is intent propagation and candidate-policy enforcement, not an automatic domestic/international classifier or proof of per-destination kernel packet separation. No geolocation, country inference or fabricated domain catalog is used. Per-destination apply/verify and multi-destination real-host evidence remain open.
+
 ### Gateway capacity and egress evidence (PR #576)
 
 - Gateway metadata can carry a validated service-capacity profile with freshness, throughput class, quota, terms, trust, failure domain and evidence provenance.
@@ -86,7 +93,7 @@ The following statements describe source and automated test/CI evidence present 
 | External egress source | NOT ESTABLISHED | A real authorized provider/partner/community gateway or independent uplink with actual credentials, reachable endpoint, entitlement and terms |
 | Egress provisioning runtime | PARTIAL | Connect real inventory/acquisition/reservation/tunnel lifecycle/usage accounting/release to the canonical `ResilienceRuntime` transaction and verification flow |
 | Usage metering | NOT VERIFIED as production byte accounting | Replace any synthetic/orphaned metering with actual measured bytes and allocation lifecycle |
-| Destination-aware routing policy | PARTIAL | Prove local/direct and international/alternate path behavior against real destination classes without unnecessary full-tunnel routing |
+| Destination-aware routing policy | PARTIAL — explicit compiled-intent / matching-observation `routeIntent` now reaches the canonical `RoutingEngine`; `direct` candidates are enforced alongside existing `vpn-required` / `vpn-preferred` semantics (PR #586, pending CI/merge) | Still required: authoritative domain/profile classification, per-destination kernel route application and verification for multiple destinations, and real traffic-separation evidence; no domestic/international geolocation or domain list is inferred |
 | Multi-uplink and multipath | PARTIAL | Host IPv4 default-route failover and opt-in controlled failback between existing uplinks passed required daemon namespace scenarios and the packaged-daemon soak on exact SHA `40df8cc` (6/6 failovers and 12/12 failback checks; zero violations). Physical uplinks, NetworkManager/systemd-networkd interaction, IPv6 and hardware soak remain unverified; active MPTCP still requires a compatible application and peer. |
 | Production API persistence | IMPLEMENTED IN SOURCE; exact-SHA CI VERIFIED; #410 tracker still open | `docs/architecture/api-state-durability.md` inventories the PostgreSQL-backed stores and integration suites (`identity-postgres`, `tenancy-postgres`, `durable-state-postgres`). The `Validate repository` job on `40df8cc` passed with a real PostgreSQL service, Prisma migration/drift checks and repository validation. Reconcile/close #410 against its acceptance criteria; do not rebuild the repositories. |
 | Production PostgreSQL infrastructure | OPEN (#411) | Provision/configure paid or external infrastructure only with owner approval; migrations, pooling, backup/restore and real readiness evidence |
