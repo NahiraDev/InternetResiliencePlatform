@@ -200,6 +200,48 @@ if [ "$SYSTEMD" = 1 ]; then
   systemctl stop irp-daemon
   check_status down
   pass "systemd: start, 15s stability, user irp, irp status (exit $STATUS_RC), restart, stop"
+
+  echo '== real systemd-resolved DNS permission as User=irp'
+  # The package intentionally only Recommends systemd-resolved. Install it in this disposable
+  # acceptance machine so we can exercise the actual D-Bus/Polkit action, not just inspect files.
+  apt-get update -qq || fail 'apt metadata refresh for systemd-resolved failed'
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd-resolved || fail 'systemd-resolved install failed'
+  systemctl start polkit.service || fail 'polkit.service did not start'
+  systemctl start systemd-resolved.service || fail 'systemd-resolved.service did not start'
+  systemctl is-active --quiet polkit.service || fail 'polkit.service is not active'
+  systemctl is-active --quiet systemd-resolved.service || fail 'systemd-resolved.service is not active'
+  (
+    set -euo pipefail
+    original_dns="$(resolvectl dns lo | sed 's/^[^:]*:[[:space:]]*//')"
+    restore_loopback_dns() {
+      if [ -n "${original_dns//[[:space:]]/}" ]; then
+        # The value originates from resolvectl and consists only of DNS server addresses.
+        # shellcheck disable=SC2086
+        resolvectl dns lo $original_dns
+      else
+        resolvectl dns lo ""
+      fi
+    }
+    trap restore_loopback_dns EXIT
+
+    # Exact positive grant: SetLinkDNS is allowed for the dedicated daemon account.
+    runuser -u irp -- resolvectl dns lo 127.0.0.1
+    resolvectl dns lo | grep -Fq '127.0.0.1' || {
+      echo 'FAIL  User=irp SetLinkDNS was not reflected by systemd-resolved' >&2
+      exit 1
+    }
+
+    # Negative grants: the same account must not configure domains or use broad RevertLink.
+    if runuser -u irp -- resolvectl domain lo irp-acceptance.invalid >/dev/null 2>&1; then
+      echo 'FAIL  User=irp unexpectedly received SetLinkDomains permission' >&2
+      exit 1
+    fi
+    if runuser -u irp -- resolvectl revert lo >/dev/null 2>&1; then
+      echo 'FAIL  User=irp unexpectedly received broad RevertLink permission' >&2
+      exit 1
+    fi
+    echo 'PASS  User=irp can set per-link DNS servers, but cannot set domains or revert all link settings'
+  ) || fail 'real systemd-resolved / Polkit DNS authorization test failed'
 else
   install -d -o irp -g irp -m 0700 /run/irp
   runuser -u irp -- env IRP_STATE_DIR=/var/lib/irp IRP_CONTROL_SOCKET=/run/irp/irp.sock \
