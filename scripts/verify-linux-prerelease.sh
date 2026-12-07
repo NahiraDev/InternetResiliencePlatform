@@ -47,7 +47,7 @@ check "DNS Polkit rule is restricted to User=irp" \
 check "DNS rule grants no broad resolver actions" \
   "! grep -Eq 'set-domains|set-default-route|set-dnssec|dnsovertls|org.freedesktop.resolve1.revert' infra/polkit/49-irp-dns.rules"
 check "DNS restore clears only per-link DNS servers" \
-  "grep -Fq \"record.link, '']\" apps/daemon/src/dns-restore.ts"
+  "grep -Fq \"['dns', record.link\" apps/daemon/src/dns-restore.ts"
 check "blockers reported for missing dns.write" "grep -q 'dns.write not granted' apps/daemon/src/host-authorization.ts"
 check "CAP_NET_ADMIN bit is read from CapEff" "grep -q 'CAP_NET_ADMIN' apps/daemon/src/host-authorization.ts"
 
