@@ -12,7 +12,7 @@
  * Anything missing fails closed: the runtime is granted observe-only trust and the missing
  * requirement is reported as a blocker, so an operator can see exactly why live mode is not active.
  */
-import { accessSync, constants, readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ActionIntent, HostTrust } from '@irp/resilience-runtime';
 import type { DaemonModeResolution } from './daemon-config.js';
@@ -27,6 +27,10 @@ export interface HostFacts {
   readonly effectiveCapabilities: bigint | undefined;
   readonly hasIp: boolean;
   readonly hasResolvectl: boolean;
+  /** True only for the dedicated local irp account used by the shipped systemd unit. */
+  readonly isIrpServiceUser: boolean;
+  /** True only when the root-owned IRP Polkit rule and polkitd are installed. */
+  readonly hasPolkitDnsAuthorization: boolean;
 }
 
 export interface HostAuthorization {
@@ -43,6 +47,8 @@ export interface HostAuthorization {
     readonly capNetAdmin: boolean | null;
     readonly ipBinary: boolean;
     readonly resolvectl: boolean;
+    readonly irpServiceUser: boolean;
+    readonly polkitDnsAuthorization: boolean;
   };
 }
 
@@ -65,13 +71,61 @@ export const onPath = (name: string, pathVariable: string = process.env.PATH ?? 
       }
     });
 
+const IRP_PASSWD = '/etc/passwd';
+const IRP_POLKIT_RULE = '/usr/share/polkit-1/rules.d/49-irp-dns.rules';
+const POLKITD_BINARIES = ['/usr/lib/polkit-1/polkitd', '/usr/libexec/polkitd'] as const;
+
+/** Match the service account by its local passwd entry; never assume a fixed numeric UID. */
+export const isAccountUid = (passwdText: string, account: string, uid: number | undefined): boolean => {
+  if (uid === undefined) return false;
+  return passwdText.split(/\r?\n/).some((line) => {
+    const fields = line.split(':');
+    return fields[0] === account && fields.length >= 4 && Number(fields[2]) === uid;
+  });
+};
+
+/**
+ * The rule is deliberately narrow: it permits only systemd-resolved SetLinkDNS for the irp
+ * service account. Require the exact root-owned packaged file and an installed polkitd binary;
+ * a missing, writable, or untrusted rule keeps DNS mutation disabled.
+ */
+export const probePolkitDnsAuthorization = (): boolean => {
+  if (process.platform !== 'linux') return false;
+  try {
+    const ruleStat = statSync(IRP_POLKIT_RULE);
+    if (ruleStat.uid !== 0 || (ruleStat.mode & 0o022) !== 0) return false;
+    const rule = readFileSync(IRP_POLKIT_RULE, 'utf8');
+    const exactAccount = /subject\.user\s*===\s*['"]irp['"]/.test(rule);
+    const exactAction = /action\.id\s*===\s*['"]org\.freedesktop\.resolve1\.set-dns-servers['"]/.test(rule);
+    const grants = /return\s+polkit\.Result\.YES/.test(rule);
+    if (!exactAccount || !exactAction || !grants) return false;
+    return POLKITD_BINARIES.some((binary) => {
+      try {
+        accessSync(binary, constants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+};
+
 export const probeHostFacts = (): HostFacts => {
   let effectiveCapabilities: bigint | undefined;
+  let isIrpServiceUser = false;
   if (process.platform === 'linux') {
     try {
       effectiveCapabilities = readEffectiveCapabilities(readFileSync('/proc/self/status', 'utf8'));
     } catch {
       effectiveCapabilities = undefined;
+    }
+    try {
+      const euid = typeof process.geteuid === 'function' ? process.geteuid() : undefined;
+      isIrpServiceUser = isAccountUid(readFileSync(IRP_PASSWD, 'utf8'), 'irp', euid);
+    } catch {
+      isIrpServiceUser = false;
     }
   }
   return {
@@ -80,6 +134,8 @@ export const probeHostFacts = (): HostFacts => {
     effectiveCapabilities,
     hasIp: process.platform === 'linux' && onPath('ip'),
     hasResolvectl: process.platform === 'linux' && onPath('resolvectl'),
+    isIrpServiceUser,
+    hasPolkitDnsAuthorization: probePolkitDnsAuthorization(),
   };
 };
 
@@ -95,6 +151,8 @@ export const authorizeHost = (request: DaemonModeResolution, facts: HostFacts): 
     capNetAdmin,
     ipBinary: facts.hasIp,
     resolvectl: facts.hasResolvectl,
+    irpServiceUser: facts.isIrpServiceUser,
+    polkitDnsAuthorization: facts.hasPolkitDnsAuthorization,
   };
 
   const capabilities = ['network.observe'];
@@ -112,16 +170,20 @@ export const authorizeHost = (request: DaemonModeResolution, facts: HostFacts): 
       actions.push('route_change', 'connectivity_failover', 'gateway_revert');
     }
 
-    // DNS changes go through systemd-resolved over D-Bus, which authorizes by identity (polkit),
-    // not by capability: only root is assumed to be permitted.
-    if (routingAllowed && facts.hasResolvectl && facts.euid === 0) {
+    // systemd-resolved authorizes SetLinkDNS over D-Bus through Polkit, not CAP_NET_ADMIN.
+    // Root remains valid; the dedicated service account is granted only by IRP's exact rule.
+    const dnsIdentityAllowed =
+      facts.euid === 0 || (facts.isIrpServiceUser && facts.hasPolkitDnsAuthorization);
+    if (routingAllowed && facts.hasResolvectl && dnsIdentityAllowed) {
       capabilities.push('dns.write');
       actions.push('dns_switch');
     } else if (routingAllowed) {
       blockers.push(
-        facts.hasResolvectl
-          ? 'dns.write not granted: DNS switching needs root to change systemd-resolved settings'
-          : 'dns.write not granted: `resolvectl` (systemd-resolved) is not available',
+        !facts.hasResolvectl
+          ? 'dns.write not granted: `resolvectl` (systemd-resolved) is not available'
+          : !facts.isIrpServiceUser
+            ? 'dns.write not granted: only root or the dedicated irp service account may change DNS'
+            : 'dns.write not granted: the root-owned IRP Polkit rule and polkitd are required',
       );
     }
   }
