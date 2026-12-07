@@ -1,9 +1,10 @@
 /**
- * Capacity Provisioning Service
+ * Legacy capacity-provisioning slice.
  *
- * Implements the canonical transactional capacity provisioning flow:
- * Intent → Discovery → Ranking → Reservation → Acquisition → Tunnel → Route → Verification → Commit
- * with full rollback and recovery semantics.
+ * This class is not wired to a production consumer and is not the canonical runtime transaction
+ * authority. It must not be used as evidence of production provisioning, route execution or
+ * restart recovery. It now fails closed without an existing plan entitlement and a real cumulative
+ * usage-counter reader; synthetic quota and usage are deliberately unsupported.
  */
 
 import {
