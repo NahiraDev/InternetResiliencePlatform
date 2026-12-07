@@ -986,7 +986,9 @@ export class RoutingEngine {
       c.explanation.push(e);
     };
     const intent = context.destination.metadata?.routeIntent as DestinationRouteIntent | undefined;
-    if (intent === 'vpn-required' && path.type !== 'vpn')
+    if (intent === 'direct' && path.type !== 'direct')
+      reject('policy-prohibited', `destination requires a direct path but path type is ${path.type}`);
+    else if (intent === 'vpn-required' && path.type !== 'vpn')
       reject('destination-requires-vpn', `destination requires VPN but path type is ${path.type}`);
     else if (intent === 'vpn-preferred' && path.type !== 'vpn') c.policyScore -= 20;
     if (!this.config.allowedPathTypes.includes(path.type))
