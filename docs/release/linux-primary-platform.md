@@ -62,7 +62,7 @@ The first IRP device release is complete only when a real Debian-compatible arti
 The reference systemd units run the daemon and Linux full client as `User=irp` with only `CAP_NET_ADMIN` ambient.
 
 - **Route mutation** is authorized only when the process is on Linux, holds CAP_NET_ADMIN, has the `ip` binary, and the operator has explicitly opted into live mode.
-- **DNS write** currently requires root (`euid === 0`) and `resolvectl` (systemd-resolved). Under `User=irp`, `dns.write` is **not granted** and is reported as a host-authorization blocker. This is intentional fail-closed behaviour for the prerelease; operators must not assume DNS switching works when the service runs as the dedicated non-root account.
+- **DNS write** uses systemd-resolved through Polkit, not `CAP_NET_ADMIN`. Root remains authorized; the packaged `User=irp` account is authorized only when `polkitd` is installed and the root-owned IRP rule grants exactly `org.freedesktop.resolve1.set-dns-servers` to that account. Missing or untrusted policy keeps `dns.write` blocked.
 - All live network mutation still flows only through `@irp/resilience-runtime` and `PrivilegedMutationBoundary`.
 
-This posture keeps the Linux-first prerelease honest: observation and (when opted-in) route changes are in scope; DNS mutation under the service account is out of scope until a non-root policy (for example polkit) is designed and evidenced.
+The Polkit rule intentionally does not grant DNS domain, default-route, DNSSEC, DNS-over-TLS, or broad resolver-revert operations. DNS rollback clears only the previous per-link nameserver override, preserving independent resolver settings on the interface.
