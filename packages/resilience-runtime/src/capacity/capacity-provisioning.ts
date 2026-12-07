@@ -313,7 +313,8 @@ export class CapacityProvisioningService {
       // Start metering only from the actual cumulative tunnel/provider counters.
       this.startUsageMetering(session);
     } catch (error) {
-      await this.rollback(session, error instanceof Error ? error : new Error(String(error)));
+      // The public provision() entry point owns the single rollback call. Do not release
+      // provider acquisition/allocation here and again in its rejection handler.
       throw error instanceof Error ? error : new Error(String(error));
     }
   }
