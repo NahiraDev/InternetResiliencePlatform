@@ -23,7 +23,7 @@ Keep these evidence classes separate:
 3. **Network-namespace E2E/soak:** tests route and tunnel behavior in disposable namespaces. The packaged daemon soak deliberately refuses to run outside an isolated network namespace.
 4. **Physical device:** still pending. Only this runbook's real-device evidence can close the device-level release gate.
 
-For main SHA `40df8ccdd2f8545007a1049d3412df703cbeed70`, the build and clean systemd install jobs passed; the packaged runtime soak and required Linux gateway namespace E2E were still in progress at the last check (2026-12-07). Re-check the linked GitHub Actions runs before starting a device session.
+For main SHA `40df8ccdd2f8545007a1049d3412df703cbeed70`, the required CI jobs and Linux Daemon Package workflow completed successfully on 2026-12-07, including the packaged namespace soak. Its report records 6/6 failovers and 12/12 opt-in failback checks with zero violations; the evidence is still isolated namespace evidence, not physical hardware. Re-check the linked GitHub Actions runs for any newer main before starting a device session.
 
 ## Safety and test-host requirements
 
