@@ -19,7 +19,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 1. **Linux real usability and external validation (#323):** validate clean Debian 13 installation, daemon/systemd lifecycle, kernel/real-interface behavior, restart and interrupted-transaction recovery, operator revert, and a real runtime soak.
 2. **Real alternate egress (#463):** choose and integrate an actual authorized provider/partner/community capacity source; connect discovery, entitlement, reservation, tunnel lifecycle, real metering, destination verification and release through the canonical runtime.
-3. **API durability and hosted database (#410/#411):** #410's PostgreSQL repository implementation and integration suites exist in source; revalidate on the latest exact-SHA CI and reconcile the still-open tracker. #411 remains the separate owner-approved production database, pooling, backup and restore work.
+3. **API durability and hosted database (#410/#411):** #410's PostgreSQL repository implementation and integration suites are validated by the successful exact-SHA `Validate repository` job on `40df8cc`; reconcile the tracker against its acceptance criteria. #411 remains the separate owner-approved production database, pooling, backup and restore work.
 4. Continue only with the smallest end-to-end work item that advances one of these outcomes.
 
 Do not create a new phase or broad refactor as a substitute for closing a concrete integration gap.
@@ -57,5 +57,5 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 - The previous `release/debian13-rc` release-candidate work is merged through PR #581; do not treat that branch as an active implementation task.
 - Current branch `docs/reconcile-main-40df8cc` is documentation-only: exact-SHA CI evidence, current implementation status, release-candidate evidence levels and the physical Debian 13 acceptance runbook.
 - No Linux runtime or package source behavior is changed by this documentation slice.
-- At the last exact-SHA check, CI run [47702978528](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978528) still had the required gateway namespace E2E in progress; package run [47702978386](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978386) had build and clean systemd install successful but packaged soak in progress. Re-check these run conclusions before release.
+- Exact-SHA CI run [47702978528](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978528) and package run [47702978386](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978386) both completed successfully on `40df8cc`. The package run includes a passing namespace soak with 6/6 failovers and 12/12 controlled-failback checks. Its report is namespace-only; physical-device acceptance remains open.
 - Physical-device acceptance remains an external task requiring a dedicated Debian 13 amd64 device and operator-controlled real uplinks. Do not represent namespace evidence as hardware evidence.
