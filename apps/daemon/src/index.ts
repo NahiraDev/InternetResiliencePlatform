@@ -424,9 +424,10 @@ export class RuntimeDaemonHost {
       context.compiledIntent?.target.hostname ??
       configuredDestination?.hostname;
     if (!destinationValue) return undefined;
-    const observedRouteIntent = context.observationSnapshot?.observations
-      .map((observation) => observation.metadata.routeIntent)
-      .find((value) => value !== undefined);
+    const destinationObservation = context.observationSnapshot?.observations.find(
+      (observation) => observation.metadata.destination === destinationValue,
+    );
+    const observedRouteIntent = destinationObservation?.metadata.routeIntent;
     const routeIntent = context.compiledIntent?.constraints.routeIntent ?? observedRouteIntent;
     await this.connectivity.discoverResources();
     const destination = destinationWithRouteIntent(destinationValue, routeIntent);
