@@ -2,7 +2,7 @@
 
 IRP supports Starlink as an optional external egress source without requiring a local Starlink Dish on the client.
 
-The repository catalog in `@irp/gateway-registry` records the upstream projects and services supplied for Starlink connectivity. The runtime adapter in `@irp/connectivity/starlink-gateway` turns a configured, reachable gateway into a normal `ConnectivityProvider` resource so the existing selection, failover, health verification, and policy pipeline can evaluate it.
+The repository catalog in `@irp/gateway-registry` records upstream Starlink gateway projects and services. The adapter in `@irp/connectivity/starlink-gateway` currently exposes only probe evidence; it does not register a usable route, establish a tunnel or participate in source selection/failover.
 
 ## Runtime capability boundary
 
@@ -37,23 +37,19 @@ This distinction is intentional:
 ## Runtime flow
 
 ```text
-Configured external gateway
+Configured external endpoint
         |
         v
 ExternalStarlinkGatewayProvider
         |
-        v
-ConnectivityManager
+        +--> endpoint health probe
+        +--> available / degraded / unavailable evidence
         |
-        +--> health measurement
-        +--> source scoring
-        +--> policy evaluation
-        +--> selection / failover
-        +--> activation verification
-        +--> rollback / recovery
+        +--> NO activation capability
+        +--> NO tunnel / route / egress ownership
 ```
 
-The adapter intentionally treats tunnel lifecycle as externally managed. `connect`/`activate` verify the configured gateway rather than attempting to manipulate a provider account or a remote Starlink node without an explicit runtime integration.
+The adapter intentionally remains probe-only. It advertises only `monitor` and `health-check`, reports healthy probes as `available` (not `active`), and rejects `connect`/`activate`. A separate authorized tunnel/runtime integration must establish the tunnel, apply and verify a route, and prove an external destination before the gateway can be considered a usable egress path.
 
 ## Example profile
 
