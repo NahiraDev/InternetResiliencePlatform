@@ -55,7 +55,7 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 ## Current active change
 
 - The previous `release/debian13-rc` release-candidate work is merged through PR #581; do not treat that branch as an active implementation task.
-- Current branch `docs/reconcile-main-40df8cc` is documentation-only: exact-SHA CI evidence, current implementation status, release-candidate evidence levels and the physical Debian 13 acceptance runbook.
-- No Linux runtime or package source behavior is changed by this documentation slice.
+- Current branch `docs/reconcile-main-40df8cc` contains the exact-SHA evidence reconciliation, the physical Debian 13 acceptance runbook and one E2E-test race fix: wait for the successful route decision to be persisted before killing the daemon.
+- No Linux daemon runtime, package or CI workflow behavior is changed; the only source-file change is test synchronization.
 - Exact-SHA CI run [47702978528](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978528) and package run [47702978386](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/47702978386) both completed successfully on `40df8cc`. The package run includes a passing namespace soak with 6/6 failovers and 12/12 controlled-failback checks. Its report is namespace-only; physical-device acceptance remains open.
 - Physical-device acceptance remains an external task requiring a dedicated Debian 13 amd64 device and operator-controlled real uplinks. Do not represent namespace evidence as hardware evidence.
