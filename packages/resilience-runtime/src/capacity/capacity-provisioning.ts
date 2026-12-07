@@ -197,8 +197,9 @@ export class CapacityProvisioningService {
   private readonly deps: CapacityProvisioningDependencies;
   private readonly activeSessions = new Map<string, ProvisioningSession>();
   private readonly usageBaselines = new Map<string, UsageCounterSnapshot>();
-  private readonly usageTimers = new Map<string, ReturnType<typeof setInterval>>();
-  private readonly usageInFlight = new Set<string>();
+  private readonly usageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly usageInFlight = new Map<string, Promise<void>>();
+  private readonly usageStopped = new Set<string>();
 
   constructor(deps: CapacityProvisioningDependencies) {
     this.deps = deps;
@@ -483,28 +484,57 @@ export class CapacityProvisioningService {
       throw new Error('cannot start metering without an allocation, entitlement, tunnel and real counter baseline');
     }
 
-    const timer = setInterval(() => {
-      if (this.usageInFlight.has(session.sessionId)) return;
-      this.usageInFlight.add(session.sessionId);
-      this.recordUsageSample(session)
-        .catch(async (error: unknown) => {
-          this.stopUsageMetering(session.sessionId);
-          const reason = error instanceof Error ? error.message : String(error);
-          if (session.state === 'ACTIVE') {
-            await this.transition(session, 'DEGRADED', `real usage metering failed: ${reason}`);
-          }
-        })
-        .finally(() => this.usageInFlight.delete(session.sessionId));
-    }, 60_000);
-    timer.unref?.();
-    this.usageTimers.set(session.sessionId, timer);
+    const sessionId = session.sessionId;
+    this.usageStopped.delete(sessionId);
+
+    // Schedule the next sample only after the previous sample has fully settled. The
+    // counter window therefore grows to cover slow readers/stores instead of skipping
+    // an interval while a previous sample is still in flight.
+    const scheduleNext = (): void => {
+      if (this.usageStopped.has(sessionId) || session.state !== 'ACTIVE') {
+        this.usageBaselines.delete(sessionId);
+        return;
+      }
+      const timer = setTimeout(() => {
+        this.usageTimers.delete(sessionId);
+        if (this.usageStopped.has(sessionId) || session.state !== 'ACTIVE') {
+          this.usageBaselines.delete(sessionId);
+          return;
+        }
+
+        let sample: Promise<void>;
+        sample = this.recordUsageSample(session)
+          .catch(async (error: unknown) => {
+            this.stopUsageMetering(sessionId);
+            const reason = error instanceof Error ? error.message : String(error);
+            if (session.state === 'ACTIVE') {
+              await this.transition(session, 'DEGRADED', `real usage metering failed: ${reason}`);
+            }
+          })
+          .finally(() => {
+            if (this.usageInFlight.get(sessionId) === sample) {
+              this.usageInFlight.delete(sessionId);
+            }
+            if (!this.usageStopped.has(sessionId) && session.state === 'ACTIVE') scheduleNext();
+            else this.usageBaselines.delete(sessionId);
+          });
+        this.usageInFlight.set(sessionId, sample);
+      }, 60_000);
+      timer.unref?.();
+      this.usageTimers.set(sessionId, timer);
+    };
+
+    scheduleNext();
   }
 
   private stopUsageMetering(sessionId: string): void {
+    this.usageStopped.add(sessionId);
     const timer = this.usageTimers.get(sessionId);
-    if (timer) clearInterval(timer);
+    if (timer) clearTimeout(timer);
     this.usageTimers.delete(sessionId);
-    this.usageBaselines.delete(sessionId);
+    // Keep the baseline until an in-flight sample settles. release() waits for that
+    // sample before releasing the provider resource.
+    if (!this.usageInFlight.has(sessionId)) this.usageBaselines.delete(sessionId);
   }
 
   private async recordUsageSample(session: ProvisioningSession): Promise<void> {
@@ -514,6 +544,8 @@ export class CapacityProvisioningService {
     const current = assertUsageCounterSnapshot(
       await this.deps.usageCounterReader.read(session.tunnelId),
     );
+    // A terminal transition must never be followed by a late ledger write.
+    if (session.state !== 'ACTIVE') return;
     const entry = usageLedgerEntryFromCounterSnapshots(session.allocation.allocationId, previous, current);
     if (entry) {
       await this.deps.usageLedgerStore.append(entry);
@@ -556,6 +588,20 @@ export class CapacityProvisioningService {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) throw new Error(`session ${sessionId} not found`);
 
+    // Stop future samples and wait for an already-started sample to finish before
+    // releasing the provider allocation. This prevents a late ledger/entitlement write
+    // from racing with the RELEASED transition.
+    this.stopUsageMetering(sessionId);
+    const inFlightSample = this.usageInFlight.get(sessionId);
+    if (inFlightSample) {
+      try {
+        await inFlightSample;
+      } catch (error) {
+        console.error('In-flight usage sample failed during release:', error);
+      }
+    }
+    this.usageBaselines.delete(sessionId);
+
     if (session.acquisitionResult && session.adapterId) {
       const adapter = this.deps.adapters.get(session.adapterId);
       if (adapter) {
@@ -572,7 +618,6 @@ export class CapacityProvisioningService {
     session.updatedAt = new Date().toISOString();
     await this.deps.sessionStore.put(session);
     this.activeSessions.delete(sessionId);
-    this.stopUsageMetering(sessionId);
   }
 }
 
