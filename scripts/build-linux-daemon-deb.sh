@@ -158,7 +158,26 @@ fi
 exit 0
 EOF
 
-chmod 0755 "$PKG_ROOT/DEBIAN/preinst" "$PKG_ROOT/DEBIAN/postinst" "$PKG_ROOT/DEBIAN/prerm"
+cat > "$PKG_ROOT/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -eu
+# Only purge removes operator configuration, daemon state and the service account. A plain
+# removal keeps them. The key credential in /etc/credstore is root-owned operator data that this
+# package never creates, so it is never touched here.
+if [ "${1:-}" = purge ]; then
+  rm -f /etc/irp/irp.env
+  rmdir /etc/irp 2>/dev/null || true
+  rm -rf /var/lib/irp
+  if getent passwd irp >/dev/null 2>&1; then userdel irp 2>/dev/null || true; fi
+  if getent group irp >/dev/null 2>&1; then groupdel irp 2>/dev/null || true; fi
+fi
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi
+exit 0
+EOF
+
+chmod 0755 "$PKG_ROOT/DEBIAN/preinst" "$PKG_ROOT/DEBIAN/postinst" "$PKG_ROOT/DEBIAN/prerm" "$PKG_ROOT/DEBIAN/postrm"
 
 # Fail closed: nothing in the package may be a link or refer to this checkout.
 if [ -n "$(find "$PKG_ROOT" -type l -print -quit)" ]; then

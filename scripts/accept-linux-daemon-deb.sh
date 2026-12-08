@@ -372,89 +372,180 @@ DROPIN
   # Patterns are passed in a file: a key given to grep as an argument would itself show up in ps.
   (umask 077; printf '%s\n' "$priv" >"$WORK/priv.pattern")
   case "$pub$(cat "$WORK/provision.err")" in *"$priv"*) fail 'provisioning printed the private key' ;; esac
-  [ "${#pub}" = 44 ] || fail 'provisioning output is not a WireGuard public key'
-  pass 'WireGuard key provisioned to root-only credential store; private key not printed'
+  [ "${#pub}" = 44 ] || fail 'provisioning did not print a public key'
+  [ "$(printf '%s' "$priv" | wg pubkey)" = "$pub" ] || fail 'printed public key does not match the credential'
+  rc=0; irp-provision-wireguard-key --generate >/dev/null 2>&1 || rc=$?
+  [ "$rc" = 3 ] && [ "$(cat "$cred")" = "$priv" ] || fail 'a second provisioning replaced the credential'
+  pass 'private key installed root-only, never printed; existing key kept on a second run'
 
-  echo '== gateway: network-namespace lab'
-  # The lab is a disposable pair of network namespaces. It is not physical hardware.
-  # See docs/release/linux-release-candidate.md for the evidence level of this test.
-  # The helper's current contract requires the provisioned client public key and writes its
-  # description to --out; it then stays alive so its namespaces/listener remain available.
-  node "$SCRIPT_DIR/accept-gateway-lab.mjs" \
-    --public-key "$pub" --credential-ref irp-wireguard-key --out "$lab" \
-    >"$WORK/gateway-lab.log" 2>&1 &
+  echo '== gateway: lab (peer gateway + destination in a disposable namespace, two uplinks)'
+  /usr/bin/node "$SCRIPT_DIR/accept-gateway-lab.mjs" --public-key "$pub" --credential-ref irp-wireguard-key --out "$lab" >"$WORK/lab.log" 2>&1 &
   labpid=$!
-  for _ in $(seq 1 60); do
-    [ -s "$lab" ] && break
-    if ! kill -0 "$labpid" 2>/dev/null; then
-      cat "$WORK/gateway-lab.log" >&2
-      fail 'gateway lab exited before it became ready'
-    fi
-    sleep 1
-  done
-  [ -s "$lab" ] || {
-    cat "$WORK/gateway-lab.log" >&2
-    fail 'gateway lab did not become ready within 60s'
-  }
-  pass "gateway lab running (helper pid $labpid; peer namespace pid $(json peerNamespacePid <"$lab"))"
+  lab_ready() { kill -0 "$labpid" 2>/dev/null || { cat "$WORK/lab.log" >&2; fail 'the gateway lab exited'; }; test -s "$lab"; }
+  wait_for 90 'the gateway lab' lab_ready
+  local dest port endpoint up1 up2 tun peerpid
+  dest="$(json destination <"$lab")"; port="$(json destinationPort <"$lab")"; endpoint="$(json endpoint <"$lab")"
+  up1="$(json uplinks.0.interfaceName <"$lab")"; up2="$(json uplinks.1.interfaceName <"$lab")"
+  tun="$(json tunnelInterface <"$lab")"; peerpid="$(json peerNamespacePid <"$lab")"
+  pass "lab ready: destination $dest:$port behind endpoint $endpoint via uplinks $up1,$up2"
 
-  # Persist the exact environment emitted by the lab helper. These are the current
-  # IRP_WIREGUARD_* integration keys; do not reconstruct an obsolete IRP_GATEWAY_* schema.
+  echo '== gateway: explicit configuration (gateway mode is never enabled by the package)'
   {
-    printf '%s\\n' 'IRP_RUNTIME_MODE=live' 'IRP_ENABLE_LIVE_ROUTE_MUTATION=true'
-    /usr/bin/node - "$lab" <<'NODE'
-const { readFileSync } = require('node:fs');
-const lab = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-for (const [key, value] of Object.entries(lab.environment ?? {})) {
-  if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || typeof value !== 'string' || /[\\r\\n]/.test(value)) {
-    throw new Error(`unsafe gateway lab environment entry: ${key}`);
-  }
-  console.log(`${key}=${value}`);
-}
-NODE
-  } >>"$ENV_FILE"
-  systemctl restart irp-daemon
+    grep -Ev '^(IRP_RUNTIME_MODE|IRP_ENABLE_LIVE_ROUTE_MUTATION)=' "$env_backup"
+    echo 'IRP_RUNTIME_MODE=live'
+    echo 'IRP_ENABLE_LIVE_ROUTE_MUTATION=true'
+    /usr/bin/node -e 'const e=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).environment;for(const[k,v]of Object.entries(e))if(k!=="CREDENTIALS_DIRECTORY")console.log(k+"="+v)' "$lab"
+    echo 'IRP_GATEWAY_SELECTION_ENABLED=true'
+    echo "IRP_GATEWAY_TRUSTED_SOURCE_IDS=linux-host:$up1,linux-host:$up2"
+    echo "IRP_GATEWAY_DESTINATION_HOST=$dest"
+    echo "IRP_GATEWAY_DESTINATION_PORT=$port"
+  } >"$ENV_FILE"
+  chown root:irp "$ENV_FILE"; chmod 0640 "$ENV_FILE"
+  ! grep -qFf "$WORK/priv.pattern" "$ENV_FILE" || fail 'the private key leaked into irp.env'
+  local env_hash; env_hash="$(sha256sum "$ENV_FILE")"
+  pass 'irp.env carries the gateway configuration and no secret'
+
+  echo '== gateway: diagnostics with the credential missing'
+  mv "$cred" "$WORK/credential.hold"
+  systemctl restart irp-daemon; wait_up
+  [ "$(gateway_status | json provisioning.ready)" = false ] || fail 'daemon claimed to be ready without the credential'
+  gateway_status | json provisioning.problems | grep -Eq 'credential-unavailable|credentials-directory-missing' || fail 'missing credential not diagnosed'
+  ! ip link show "$tun" >/dev/null 2>&1 || fail 'a tunnel was created without a credential'
+  [ "$(ip route get "$dest" 2>/dev/null | grep -c "dev $tun")" = 0 ] || fail 'a route was installed without a credential'
+  systemctl is-active --quiet irp-daemon || fail 'daemon died instead of reporting the problem'
+  systemctl stop irp-daemon
+  mv "$WORK/credential.hold" "$cred"
+  pass 'missing credential diagnosed; nothing changed on the host'
+
+  echo '== gateway: establish through the selected uplink'
+  systemctl start irp-daemon; wait_up
+  [ "$(gateway_status | json provisioning.ready)" = true ] || fail "provisioning not ready: $(gateway_status | json provisioning.problems)"
+  wait_for 150 'a committed gateway' committed
+  local status gid iface revision
+  status="$(gateway_status)"
+  gid="$(printf '%s' "$status" | json record.gatewayId)"
+  iface="$(printf '%s' "$status" | json record.interfaceName)"
+  [ "$iface" = "$tun" ] || fail "committed interface $iface, expected $tun"
+  case "$gid" in "linux-host:$up1" | "linux-host:$up2") ;; *) fail "unexpected gateway id $gid" ;; esac
+  [ "$(printf '%s' "$status" | json interface)" = owned ] || fail 'kernel interface not reported as owned'
+  [ "$(printf '%s' "$status" | json destinationUsesTunnel)" = true ] || fail 'status does not report the destination through the tunnel'
+  wg show "$tun" >/dev/null 2>&1 || fail "$tun is not a WireGuard interface"
+  if [ "$impl" = kernel ]; then ip -d link show "$tun" | grep -q wireguard || fail "$tun is not a kernel WireGuard link"; fi
+  local hs; hs="$(wg show "$tun" latest-handshakes | awk '{print $2}')"
+  [ -n "$hs" ] && [ "$hs" != 0 ] || fail 'the client has no WireGuard handshake'
+  local phs; phs="$(nsenter -t "$peerpid" -n wg show "$(json peerTunnelInterface <"$lab")" latest-handshakes | awk '{print $2}')"
+  [ -n "$phs" ] && [ "$phs" != 0 ] || fail 'the gateway peer saw no handshake'
+  ip route get "$dest" | grep -q "dev $tun" || fail 'destination is not routed through the tunnel'
+  local selected="${gid#linux-host:}"
+  ip route get "$endpoint" | grep -q "dev $selected" || fail "endpoint is not pinned to the selected uplink $selected"
+  /usr/bin/node -e 'const s=require("net").connect({host:process.argv[1],port:+process.argv[2],timeout:5000},()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1));s.on("timeout",()=>process.exit(1))' "$dest" "$port" || fail "destination $dest:$port is unreachable"
+  pass "committed $gid on $tun: handshake both sides, $dest via tunnel, endpoint pinned to $selected, destination reachable"
+
+  echo '== gateway: privilege and secret hygiene'
+  local pid; pid="$(systemctl show irp-daemon -p MainPID --value)"
+  [ "$(stat -c %U "/proc/$pid")" = irp ] || fail 'daemon is not running as irp'
+  ! tr '\0' '\n' <"/proc/$pid/environ" | grep -qFf "$WORK/priv.pattern" || fail 'private key is in the daemon environment'
+  ! tr '\0' '\n' <"/proc/$pid/cmdline" | grep -qFf "$WORK/priv.pattern" || fail 'private key is on the daemon command line'
+  ! ps -eo args | grep -qFf "$WORK/priv.pattern" || fail 'private key appears in a process command line'
+  ! journalctl -u irp-daemon --no-pager | grep -qFf "$WORK/priv.pattern" || fail 'private key appears in the journal'
+  ! gateway_status | grep -qFf "$WORK/priv.pattern" || fail 'private key appears in gateway status'
+  pass 'daemon runs as irp; the private key is in no environment, argv, log or report'
+
+  echo '== gateway: SIGKILL recovery under systemd'
+  revision="$(printf '%s' "$status" | json record.revision)"
+  systemctl kill -s KILL irp-daemon
+  wait_for 60 'systemd to restart the daemon' systemctl is-active --quiet irp-daemon
   wait_up
-  wait_for 30 'gateway committed' committed
-  pass 'gateway committed in namespace lab'
+  wait_for 120 'the gateway to be recovered' committed
+  [ "$(gateway_status | json record.gatewayId)" = "$gid" ] || fail 'a different gateway after the restart'
+  ip route get "$dest" | grep -q "dev $tun" || fail 'destination route lost across SIGKILL'
+  pass 'after SIGKILL the same gateway was recovered and the kernel state is intact'
 
-  # Verify destination reachability through the tunnel.
-  # The lab provides a destination that is only reachable via the WireGuard path.
-  dest=$(json destination <"$lab")
-  wait_for 20 "ping $dest" ping -c 1 -W 2 "$dest"
-  pass "destination $dest reachable through provisioned gateway"
+  echo '== gateway: upgrade preserves configuration and the running gateway'
+  local cred_hash; cred_hash="$(sha256sum "$cred")"
+  dpkg -i "$DEB" >/dev/null
+  [ "$(sha256sum "$ENV_FILE")" = "$env_hash" ] || fail 'upgrade changed irp.env'
+  [ "$(sha256sum "$cred")" = "$cred_hash" ] || fail 'upgrade changed the credential'
+  wait_for 60 'the daemon to be running again after the upgrade' systemctl is-active --quiet irp-daemon
+  wait_up
+  wait_for 120 'the gateway after the upgrade' committed
+  ip route get "$dest" | grep -q "dev $tun" || fail 'destination route lost across the upgrade'
+  pass 'upgrade kept irp.env and the credential, restarted the daemon, gateway recovered'
 
-  # Revert and confirm the path is gone.
-  irp gateway revert $(json record.id < <(gateway_status)) || fail 'gateway revert failed'
-  wait_for 20 'gateway held or reverted' reverted_or_held
-  ! ping -c 1 -W 2 "$dest" >/dev/null 2>&1 || fail 'destination still reachable after revert'
-  pass 'gateway reverted; destination no longer reachable'
+  echo '== gateway: operator inspect and revert'
+  gateway_status | json record.revision >"$WORK/revision"
+  revision="$(cat "$WORK/revision")"
+  if irp gateway revert "linux-host:nope" >/dev/null 2>&1; then fail 'revert accepted a mismatched gateway id'; fi
+  if irp gateway revert "$gid" --revision stale >/dev/null 2>&1; then fail 'revert accepted a stale revision'; fi
+  ip route get "$dest" | grep -q "dev $tun" || fail 'a refused revert changed the host'
+  revert_once() { out="$(irp gateway revert "$gid" --revision "$revision" 2>&1)"; case "$out" in *'"reverted"'*) return 0 ;; *) return 1 ;; esac; }
+  wait_for 90 'the revert to complete (retrying while a cycle holds the runtime)' revert_once
+  ! ip link show "$tun" >/dev/null 2>&1 || fail "$tun survived the revert"
+  ip route get "$dest" 2>/dev/null | grep -q "dev $tun" && fail 'tunnel route survived the revert'
+  [ -z "$(ip route show "$endpoint")" ] || fail 'endpoint route survived the revert'
+  pass 'mismatched and stale reverts refused with no change; revert removed tunnel, interface and routes'
+  out="$(irp gateway revert "$gid" 2>&1)" || true
+  case "$out" in *already-reverted*) ;; *) fail "repeated revert was not idempotent: $out" ;; esac
+  systemctl restart irp-daemon; wait_up
+  sleep 5
+  reverted_or_held || fail 'a restart after the revert did not keep the gateway held'
+  ! ip link show "$tun" >/dev/null 2>&1 || fail 'a restart re-established the reverted gateway'
+  pass 'repeated revert is idempotent; the revert survives a restart'
 
-  # Restore the original env so later package operations see the clean configuration.
-  cp "$env_backup" "$ENV_FILE"
-  systemctl restart irp-daemon || true
-  wait_up || true
+  echo '== gateway: cleanup'
+  systemctl stop irp-daemon
+  kill "$labpid" 2>/dev/null || true; wait "$labpid" 2>/dev/null || true
+  rm -f "$cred" "$WORK/priv.pattern" /etc/systemd/system/irp-daemon.service.d/zz-test-credential-delivery.conf
+  systemctl daemon-reload
+  cp "$env_backup" "$ENV_FILE"; chown root:irp "$ENV_FILE"; chmod 0640 "$ENV_FILE"
+  rm -rf /var/lib/irp/*
+  [ -z "$(ip -o link show | grep -E "$tun|irpv|irpu")" ] || fail 'lab interfaces left behind'
+  trap - RETURN
+  pass "gateway acceptance complete ($impl WireGuard, credential delivery: $CREDENTIAL_DELIVERY; package-level integration evidence, not physical hardware)"
 }
 
 gateway_skip() {
-  echo "SKIP  gateway: $1"
-  if [ "${IRP_ACCEPT_REQUIRE_GATEWAY:-0}" = 1 ]; then
-    fail "gateway acceptance required but skipped: $1"
-  fi
+  if [ "${IRP_ACCEPT_REQUIRE_GATEWAY:-0}" = 1 ]; then fail "gateway acceptance is required but cannot run: $1"; fi
+  echo "SKIP  gateway acceptance NOT run: $1"
 }
 
-if [ "${IRP_ACCEPT_GATEWAY:-1}" = 1 ]; then
+if [ "$SYSTEMD" = 1 ] && [ "${IRP_ACCEPT_GATEWAY:-1}" = 1 ]; then
   gateway_acceptance
 else
-  gateway_skip 'IRP_ACCEPT_GATEWAY=0'
+  gateway_skip 'systemd is not running or IRP_ACCEPT_GATEWAY=0'
 fi
 
-echo '== remove'
-systemctl stop irp-daemon 2>/dev/null || true
-dpkg -r irp-daemon || fail 'dpkg -r failed'
-[ ! -e /usr/lib/irp/daemon ] || fail 'daemon tree still present after remove'
-[ -e "$ENV_FILE" ] || fail 'irp.env removed by dpkg -r (should be kept)'
-pass 'removed; configuration kept'
+echo '== upgrade from the earlier symlinked layout'
+# Recreate its shape: a .pnpm store with a top-level dependency symlinked into it.
+mkdir -p "$DAEMON/node_modules/.pnpm/stale/node_modules"
+mv "$DAEMON/node_modules/yaml" "$DAEMON/node_modules/.pnpm/stale/node_modules/yaml"
+ln -s .pnpm/stale/node_modules/yaml "$DAEMON/node_modules/yaml"
+dpkg -i "$DEB"
+[ ! -e "$DAEMON/node_modules/.pnpm" ] || fail 'old .pnpm layout survived the upgrade'
+check_installed_tree
+pass 'upgrade replaces the earlier symlinked layout'
+
+echo '== remove and reinstall'
+dpkg -r irp-daemon
+for path in "$DAEMON" "$CLI" /usr/bin/irp "$UNIT"; do
+  [ ! -e "$path" ] && [ ! -L "$path" ] || fail "left behind after removal: $path"
+done
+if [ "$SYSTEMD" = 1 ]; then
+  [ -z "$(find /etc/systemd/system -name 'irp-daemon.service' -print -quit)" ] || fail 'dangling unit enablement after removal'
+  systemctl daemon-reload
+fi
+[ "$(sha256sum "$ENV_FILE")" = "$before" ] || fail 'removal changed the configuration'
+dpkg -i "$DEB"
+[ "$(sha256sum "$ENV_FILE")" = "$before" ] || fail 'reinstall changed the configuration'
+check_installed_tree
+check_cli
+if [ "$SYSTEMD" = 1 ]; then
+  systemctl start irp-daemon || fail 'systemctl start after reinstall failed'
+  wait_up
+  systemctl stop irp-daemon
+fi
+pass 'remove and reinstall leave no broken paths'
+
 
 echo '== purge'
 dpkg -P irp-daemon || fail 'dpkg -P failed'
