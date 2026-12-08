@@ -3,7 +3,12 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 export type RemoteClientPlatform = 'android' | 'ios' | 'linux' | 'macos' | 'windows' | 'unknown';
 
 export type RemoteClientScope =
-  'runtime.read' | 'runtime.inspect' | 'autopilot.read' | 'measurements.read' | 'platform.status';
+  | 'runtime.read'
+  | 'runtime.inspect'
+  | 'autopilot.read'
+  | 'measurements.read'
+  | 'platform.status'
+  | 'commands.pull';
 
 export const DEFAULT_REMOTE_CLIENT_SCOPES: readonly RemoteClientScope[] = [
   'runtime.read',
@@ -13,7 +18,16 @@ export const DEFAULT_REMOTE_CLIENT_SCOPES: readonly RemoteClientScope[] = [
   'platform.status',
 ];
 
-export const REMOTE_CLIENT_SCOPE_SET = new Set<RemoteClientScope>(DEFAULT_REMOTE_CLIENT_SCOPES);
+/**
+ * Scopes a device only gets when an administrator asks for them at enrollment. `commands.pull` lets a
+ * device fetch and acknowledge its own queued commands; no existing device gains it implicitly.
+ */
+export const OPT_IN_REMOTE_CLIENT_SCOPES: readonly RemoteClientScope[] = ['commands.pull'];
+
+export const REMOTE_CLIENT_SCOPE_SET = new Set<RemoteClientScope>([
+  ...DEFAULT_REMOTE_CLIENT_SCOPES,
+  ...OPT_IN_REMOTE_CLIENT_SCOPES,
+]);
 
 const DEFAULT_CREDENTIAL_TTL_SECONDS = 90 * 24 * 60 * 60;
 const DEFAULT_REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -258,7 +272,10 @@ export type SecurityAuditAction =
   | 'client.revoked'
   | 'refresh.rotated'
   | 'refresh.rejected'
-  | 'authorization.denied';
+  | 'authorization.denied'
+  | 'command.enqueued'
+  | 'command.leased'
+  | 'command.completed';
 
 export interface SecurityAuditEvent {
   id: string;
