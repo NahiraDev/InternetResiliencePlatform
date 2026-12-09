@@ -11,6 +11,7 @@ import { createPostgresIdentityRepositories } from './identity/postgres.js';
 import { createPostgresRemoteClientStore } from './remote-client-store.js';
 import { createPostgresSettingsStore } from './durability.js';
 import { resolveRemoteClientKeys } from './remote-client-api.js';
+import { createPostgresDeviceCommandStore } from './device-command-store.js';
 
 /**
  * Issue #411: when every database connection is busy the API must answer quickly with an error status,
@@ -92,6 +93,7 @@ maybe('database saturation returns errors, never hangs', () => {
       mailer: new CapturingEmailSender(),
       remoteClientStore: createPostgresRemoteClientStore(sql, resolveRemoteClientKeys()),
       settings: createPostgresSettingsStore(sql),
+      deviceCommandStore: createPostgresDeviceCommandStore(sql),
     });
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));

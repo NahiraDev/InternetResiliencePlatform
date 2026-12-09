@@ -8,6 +8,8 @@ import {
   createMemoryRemoteClientStore,
   type RemoteClientStore,
 } from './remote-client-store.js';
+import { registerDeviceCommandRoutes } from './device-command-api.js';
+import type { DeviceCommandStore } from './device-command-store.js';
 import {
   createMemorySettingsStore,
   requireDurableOrDevelopment,
@@ -198,6 +200,8 @@ export interface BuildServerOptions {
   mailer?: EmailSender;
   /** Inject the remote-client store (tests). Production resolves PostgreSQL and fails closed without it. */
   remoteClientStore?: RemoteClientStore;
+  /** Inject the device command queue (tests). Production resolves PostgreSQL and fails closed without it. */
+  deviceCommandStore?: DeviceCommandStore;
   /** Inject the platform settings store (tests). Production resolves PostgreSQL and fails closed without it. */
   settings?: SettingsStore;
 }
@@ -267,6 +271,7 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
   };
   const remoteClientStore =
     options.remoteClientStore ?? durable?.remoteClient ?? developmentRemoteClientStore();
+  const deviceCommandStore = options.deviceCommandStore ?? durable?.deviceCommands;
   const settings = options.settings ?? durable?.settings ?? developmentSettingsStore();
   const mailer = options.mailer ?? resolveEmailSender();
   const publicBaseUrl = resolvePublicBaseUrl();
@@ -1489,6 +1494,10 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     registerHistoryRoutes(app);
   }
   registerRemoteClientRoutes(app, { store: remoteClientStore });
+  registerDeviceCommandRoutes(app, {
+    clients: remoteClientStore,
+    ...(deviceCommandStore ? { commandStore: deviceCommandStore } : {}),
+  });
   registerProbeFederationRoutes(app);
   registerNotificationIncidentRoutes(app);
 
