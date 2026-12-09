@@ -526,3 +526,22 @@ model PlatformSetting {
   value Json
   updatedAt DateTime @default(now())
 }
+
+model DeviceCommand {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  deviceId       String
+  type           String
+  payload        Json      @default("{}")
+  status         String    @default("queued")
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(3)
+  createdBy      String
+  createdAt      DateTime  @default(now())
+  expiresAt      DateTime
+  leasedAt       DateTime?
+  leaseExpiresAt DateTime?
+  completedAt    DateTime?
+  result         Json?
+  @@index([deviceId, status, createdAt])
+  @@index([status, leaseExpiresAt])
+}

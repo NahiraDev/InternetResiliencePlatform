@@ -3,6 +3,11 @@ import { createMemoryIdentityRepositories } from './identity/memory.js';
 import { createPostgresIdentityRepositories } from './identity/postgres.js';
 import type { IdentityRepositories } from './identity/types.js';
 import {
+  createMemoryDeviceCommandStore,
+  createPostgresDeviceCommandStore,
+  type DeviceCommandStore,
+} from './device-command-store.js';
+import {
   createMemoryRemoteClientStore,
   createPostgresRemoteClientStore,
   type RemoteClientKeys,
@@ -81,6 +86,7 @@ export interface DurableStores {
   readonly kind: 'postgres' | 'development-memory';
   readonly identity: IdentityRepositories;
   readonly remoteClient: RemoteClientStore;
+  readonly deviceCommands: DeviceCommandStore;
   readonly settings: SettingsStore;
 }
 
@@ -100,6 +106,7 @@ export const resolveDurableStores = (
       kind: 'postgres',
       identity: createPostgresIdentityRepositories(sql),
       remoteClient: createPostgresRemoteClientStore(sql, keys),
+      deviceCommands: createPostgresDeviceCommandStore(sql),
       settings: createPostgresSettingsStore(sql),
     };
   }
@@ -114,6 +121,7 @@ export const resolveDurableStores = (
     kind: 'development-memory',
     identity: createMemoryIdentityRepositories(),
     remoteClient: createMemoryRemoteClientStore(keys),
+    deviceCommands: createMemoryDeviceCommandStore(),
     settings: createMemorySettingsStore(),
   };
 };
