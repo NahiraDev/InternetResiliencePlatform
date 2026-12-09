@@ -6,12 +6,12 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `973c69db637a6f584ec9ec77d291a0cdef556dbb` (PR #587 merge). Exact-SHA CI on it is red (lint and Debian acceptance env block); PR #588 fixes both and awaits its own exact-SHA CI.
+- Reviewed main SHA: `a1551fe6071797f88c567d2a894fdc3057d4a681` (PR #590 merge). Exact-SHA CI status not re-verified in this reconciliation; re-check before any merge.
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
-- Latest merged slices: PR #584 (Polkit DNS for `irp`), #585 (fail-closed capacity metering), #586 (route intent into `RoutingEngine`), #587 (probe-only gateway), PR #578 (IPv4 default-route uplink failover), PR #580 (opt-in controlled failback), PR #581 (packaged-daemon soak coverage for opt-in failback); PR #575/#576 remain the MPTCP-observation and strict-capacity-admission slices.
-- Current documentation reconciliation: branch `docs/reconcile-main-973c69d` (this PR; documentation only).
+- Latest merged slices: PR #591 (durable device command queue, server-side), PR #590 (failback E2E decision race), PR #584 (Polkit DNS for `irp`), #585 (fail-closed capacity metering), #586 (route intent into `RoutingEngine`), #587 (probe-only gateway), PR #578 (IPv4 default-route uplink failover), PR #580 (opt-in controlled failback), PR #581 (packaged-daemon soak coverage for opt-in failback); PR #575/#576 remain the MPTCP-observation and strict-capacity-admission slices.
+- Current documentation reconciliation: branch `docs/reconcile-main-a1551fe` (this PR; documentation only).
 - Open master/workstream trackers: #272, #323, #410, #411, #463.
 - Vercel checks are not part of the current Linux delivery priority; do not spend implementation time on them unless explicitly reprioritized.
 
