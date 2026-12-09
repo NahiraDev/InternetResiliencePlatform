@@ -1,0 +1,242 @@
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  CloudCommandPoller,
+  resolveCloudCommandConfig,
+  type CloudCommandConfig,
+} from './cloud-commands.js';
+
+const baseEnv = {
+  IRP_CLOUD_API_URL: 'https://api.example.test',
+  IRP_CLOUD_CREDENTIAL_ID: 'cred-1',
+  CREDENTIALS_DIRECTORY: '/run/credentials/irp-daemon.service',
+};
+
+describe('cloud command configuration', () => {
+  it('is off unless an API URL is configured', () => {
+    expect(resolveCloudCommandConfig({})).toEqual({ enabled: false });
+  });
+
+  it('accepts https and loopback http, and clamps the poll interval', () => {
+    const ok = resolveCloudCommandConfig({ ...baseEnv, IRP_CLOUD_POLL_INTERVAL_SECONDS: '1' });
+    expect(ok).toMatchObject({
+      enabled: true,
+      config: { apiUrl: 'https://api.example.test', pollIntervalMs: 10_000 },
+    });
+    expect(
+      resolveCloudCommandConfig({
+        ...baseEnv,
+        IRP_CLOUD_API_URL: 'http://127.0.0.1:8080/',
+        IRP_CLOUD_POLL_INTERVAL_SECONDS: '9999',
+      }),
+    ).toMatchObject({
+      enabled: true,
+      config: { apiUrl: 'http://127.0.0.1:8080', pollIntervalMs: 300_000 },
+    });
+  });
+
+  it.each([
+    ['plain http to a remote host', { IRP_CLOUD_API_URL: 'http://api.example.test' }],
+    ['credentials in the URL', { IRP_CLOUD_API_URL: 'https://user:pw@api.example.test' }],
+    ['a missing credential id', { IRP_CLOUD_CREDENTIAL_ID: '' }],
+    ['a path-like credential reference', { IRP_CLOUD_CREDENTIAL_REF: '../etc/shadow' }],
+    ['a missing credentials directory', { CREDENTIALS_DIRECTORY: '' }],
+    ['a non-numeric interval', { IRP_CLOUD_POLL_INTERVAL_SECONDS: 'soon' }],
+  ])('refuses %s', (_name, override) => {
+    const result = resolveCloudCommandConfig({ ...baseEnv, ...override });
+    expect(result.enabled).toBe(false);
+    expect(result.error).toBeTruthy();
+  });
+});
+
+interface QueuedCommand {
+  id: string;
+  type: string;
+  payload?: Record<string, unknown>;
+}
+
+/** A small stand-in for the control-plane API with the real route shapes. */
+const startFakeApi = async (commands: QueuedCommand[]) => {
+  const seen = {
+    tokenCalls: 0,
+    results: [] as { id: string; body: { status: string; result?: Record<string, unknown> } }[],
+    badAuth: 0,
+  };
+  const server: Server = createServer(async (req: IncomingMessage, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    const send = (status: number, json: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(json));
+    };
+    if (req.url === '/api/v1/auth/remote/token') {
+      seen.tokenCalls += 1;
+      return body.secret === 'device-secret'
+        ? send(200, { success: true, data: { accessToken: 'access-1', expiresIn: 900 } })
+        : send(401, { success: false });
+    }
+    if (req.headers.authorization !== 'Bearer access-1') {
+      seen.badAuth += 1;
+      return send(401, { success: false });
+    }
+    if (req.url === '/api/v1/remote/commands/pull')
+      return send(200, { success: true, data: commands.shift() ?? null });
+    const match = /^\/api\/v1\/remote\/commands\/([^/]+)\/result$/.exec(req.url ?? '');
+    if (match) {
+      seen.results.push({ id: match[1]!, body });
+      return send(200, { success: true, data: { id: match[1], status: body.status } });
+    }
+    return send(404, {});
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { url, seen, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+};
+
+const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+const fakePort = () => ({
+  health: vi.fn(async (): Promise<unknown> => ({ lifecycle: 'running' })),
+  cycle: vi.fn(async (_mode: 'simulation' | 'safe') => ({ outcome: 'observed' })),
+  gatewayRevert: vi.fn(
+    async (_request: { gatewayId: string }) => ({ outcome: 'reverted' }) as Record<string, unknown>,
+  ),
+});
+
+let closers: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  await Promise.all(closers.map((close) => close()));
+  closers = [];
+  vi.clearAllMocks();
+});
+
+const poller = async (commands: QueuedCommand[], port = fakePort(), secret = 'device-secret') => {
+  const api = await startFakeApi(commands);
+  closers.push(api.close);
+  const config: CloudCommandConfig = {
+    apiUrl: api.url,
+    credentialId: 'cred-1',
+    credentialRef: 'irp-cloud-device-secret',
+    credentialsDirectory: '/unused',
+    pollIntervalMs: 10_000,
+  };
+  return {
+    api,
+    port,
+    poller: new CloudCommandPoller({ config, port, log, readSecret: async () => secret }),
+  };
+};
+
+describe('cloud command poller', () => {
+  it('reports idle when there is no work and authenticates once for several polls', async () => {
+    const { api, poller: p } = await poller([]);
+    expect(await p.pollOnce()).toBe('idle');
+    expect(await p.pollOnce()).toBe('idle');
+    expect(api.seen.tokenCalls).toBe(1);
+  });
+
+  it('runs report-status and refresh-probes through the control port and acknowledges each', async () => {
+    const {
+      api,
+      port,
+      poller: p,
+    } = await poller([
+      { id: 'c1', type: 'report-status' },
+      { id: 'c2', type: 'refresh-probes' },
+    ]);
+    expect(await p.pollOnce()).toBe('handled');
+    expect(await p.pollOnce()).toBe('handled');
+    expect(port.health).toHaveBeenCalledTimes(1);
+    expect(port.cycle).toHaveBeenCalledWith('safe');
+    expect(api.seen.results).toEqual([
+      { id: 'c1', body: { status: 'succeeded', result: { lifecycle: 'running' } } },
+      { id: 'c2', body: { status: 'succeeded', result: { outcome: 'observed' } } },
+    ]);
+  });
+
+  it('reverts a gateway only through the runtime and reports a refusal as failed', async () => {
+    const port = fakePort();
+    port.gatewayRevert
+      .mockResolvedValueOnce({ outcome: 'reverted' })
+      .mockResolvedValueOnce({ code: 'not-authorized', reason: 'mutation disabled' });
+    const { api, poller: p } = await poller(
+      [
+        { id: 'g1', type: 'revert-gateway', payload: { gatewayId: 'gw-1' } },
+        { id: 'g2', type: 'revert-gateway', payload: { gatewayId: 'gw-1' } },
+      ],
+      port,
+    );
+    await p.pollOnce();
+    await p.pollOnce();
+    expect(port.gatewayRevert).toHaveBeenNthCalledWith(1, { gatewayId: 'gw-1' });
+    expect(api.seen.results.map((r) => r.body.status)).toEqual(['succeeded', 'failed']);
+    expect(api.seen.results[1]!.body.result).toMatchObject({ code: 'not-authorized' });
+  });
+
+  it('never executes an unknown type or a malformed revert, and reports why', async () => {
+    const {
+      api,
+      port,
+      poller: p,
+    } = await poller([
+      { id: 'x1', type: 'run-shell', payload: { cmd: 'id' } },
+      { id: 'x2', type: 'revert-gateway', payload: {} },
+    ]);
+    await p.pollOnce();
+    await p.pollOnce();
+    expect(port.gatewayRevert).not.toHaveBeenCalled();
+    expect(port.cycle).not.toHaveBeenCalled();
+    expect(api.seen.results.map((r) => r.body.status)).toEqual(['failed', 'failed']);
+  });
+
+  it('turns a runtime exception into a failed result instead of crashing', async () => {
+    const port = fakePort();
+    port.health.mockRejectedValueOnce(new Error('daemon is stopping'));
+    const { api, poller: p } = await poller([{ id: 'e1', type: 'report-status' }], port);
+    expect(await p.pollOnce()).toBe('handled');
+    expect(api.seen.results[0]).toEqual({
+      id: 'e1',
+      body: { status: 'failed', result: { error: 'daemon is stopping' } },
+    });
+  });
+
+  it('bounds a large result instead of sending it', async () => {
+    const port = fakePort();
+    port.health.mockResolvedValueOnce({ blob: 'x'.repeat(50_000) });
+    const { api, poller: p } = await poller([{ id: 'b1', type: 'report-status' }], port);
+    await p.pollOnce();
+    expect(api.seen.results[0]!.body.result).toMatchObject({ truncated: true });
+  });
+
+  it('reports an error and runs nothing when the device secret is refused', async () => {
+    const {
+      api,
+      port,
+      poller: p,
+    } = await poller([{ id: 'n1', type: 'report-status' }], fakePort(), 'wrong-secret');
+    expect(await p.pollOnce()).toBe('error');
+    expect(port.health).not.toHaveBeenCalled();
+    expect(api.seen.results).toEqual([]);
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain('wrong-secret');
+  });
+
+  it('keeps running when the API is unreachable', async () => {
+    const api = await startFakeApi([]);
+    const url = api.url;
+    await api.close();
+    const p = new CloudCommandPoller({
+      config: {
+        apiUrl: url,
+        credentialId: 'cred-1',
+        credentialRef: 'r',
+        credentialsDirectory: '/unused',
+        pollIntervalMs: 10_000,
+      },
+      port: fakePort(),
+      log,
+      readSecret: async () => 'device-secret',
+    });
+    expect(await p.pollOnce()).toBe('error');
+  });
+});

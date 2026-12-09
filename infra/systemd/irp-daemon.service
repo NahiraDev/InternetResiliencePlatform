@@ -16,6 +16,7 @@ EnvironmentFile=-/etc/irp/irp.env
 # ImportCredential= (systemd >= 254) silently skips a missing credential, so a host without a
 # gateway starts normally and the daemon reports the missing key only if a gateway is configured.
 ImportCredential=irp-wireguard-key
+ImportCredential=irp-cloud-device-secret
 Environment=IRP_STATE_DIR=/var/lib/irp
 Environment=IRP_CONTROL_SOCKET=/run/irp/irp.sock
 StateDirectory=irp
