@@ -898,6 +898,13 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       async () => (preferredDev() === primary.interfaceName ? true : undefined),
       6 * CYCLE_WAIT_MS,
     );
+    // The kernel route moves when the change is applied; its decision is recorded only after the
+    // change was verified. Wait for that record instead of racing it (a slow runner lost this race).
+    await daemon.until(
+      'both route changes to be recorded as verified decisions',
+      async () => ((await routeChangesApplied(daemon)).length >= 2 ? true : undefined),
+      CYCLE_WAIT_MS,
+    );
 
     expect(defaultRoutes().find((route) => route.protocol === '250')).toMatchObject({
       dev: primary.interfaceName,
