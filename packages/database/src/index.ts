@@ -51,6 +51,48 @@ const resolveStatementTimeout = (explicit?: number): number | undefined => {
   return Number.isFinite(raw) && raw > 0 ? raw : undefined;
 };
 
+/** URL parameters that node-postgres turns into TLS settings; superseded when DATABASE_CA_CERT is set. */
+const URL_TLS_PARAMS = ['ssl', 'sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'uselibpqcompat'] as const;
+
+export interface PostgresConnectionConfig {
+  connectionString: string;
+  ssl?: { ca: string; rejectUnauthorized: true };
+}
+
+/**
+ * Resolves how node-postgres verifies the database's TLS certificate.
+ *
+ * `sslrootcert=<path>` in DATABASE_URL makes node-postgres read a CA file from disk, which does not exist in a
+ * serverless bundle (Vercel) unless it is explicitly shipped. DATABASE_CA_CERT carries the managed database's
+ * root CA as PEM text instead (a public certificate, not a secret). When it is set, the URL's own TLS
+ * parameters are removed and the connection verifies the server certificate against exactly that CA, with
+ * hostname checking (equivalent to sslmode=verify-full). Without it, DATABASE_URL is used unchanged.
+ */
+export const resolvePostgresConnection = (
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): PostgresConnectionConfig => {
+  const rawCa = env.DATABASE_CA_CERT?.trim();
+  if (!rawCa) return { connectionString: databaseUrl };
+  // Dashboards often store multi-line values with literal "\n" sequences.
+  const ca = rawCa.includes('\\n') ? rawCa.replace(/\\n/g, '\n') : rawCa;
+  if (!/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(ca)) {
+    throw new Error('DATABASE_CA_CERT must contain a PEM certificate (-----BEGIN CERTIFICATE----- ...).');
+  }
+  let url: URL;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    throw new Error('DATABASE_URL must be a valid PostgreSQL connection URL.');
+  }
+  const sslmode = url.searchParams.get('sslmode');
+  if (sslmode && sslmode !== 'verify-full') {
+    throw new Error('DATABASE_CA_CERT requires DATABASE_URL sslmode=verify-full (or no sslmode).');
+  }
+  for (const param of URL_TLS_PARAMS) url.searchParams.delete(param);
+  return { connectionString: url.toString(), ssl: { ca, rejectUnauthorized: true } };
+};
+
 export const createPrismaClient = (
   databaseUrl = process.env.DATABASE_URL,
   options: DatabaseClientOptions = {},
@@ -64,7 +106,7 @@ export const createPrismaClient = (
     return createMemoryDatabaseClient();
   }
   const pool = new Pool({
-    connectionString: databaseUrl,
+    ...resolvePostgresConnection(databaseUrl),
     max: options.max ?? 5,
     // pg's default is to wait forever for a free connection, which turns pool exhaustion into a hung request.
     connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
@@ -108,7 +150,7 @@ export interface SqlClientOptions extends DatabaseClientOptions {
 export const createSqlClient = (databaseUrl: string, options: SqlClientOptions = {}): SqlClient => {
   if (!databaseUrl) throw new Error('createSqlClient requires a DATABASE_URL.');
   const pool = new Pool({
-    connectionString: databaseUrl,
+    ...resolvePostgresConnection(databaseUrl),
     max: options.max ?? 5,
     connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
     idleTimeoutMillis: options.idleTimeoutMs ?? 10_000,

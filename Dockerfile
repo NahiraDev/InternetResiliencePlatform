@@ -41,9 +41,16 @@ FROM node:26-slim AS runtime
 ENV NODE_ENV=production \
     IRP_CONFIG_DIR=/app/config
 WORKDIR /app
+# Image-scan hygiene (Docker Publish Trivy gate): take the Debian security updates published after the
+# base tag was built, and remove the npm/npx/corepack toolchain that node:26-slim ships. The runtime never
+# invokes it (the entrypoint runs node_modules/.bin/prisma and node directly), and its bundled
+# dependencies are inherited scanner findings with no runtime purpose.
 RUN apt-get update \
+  && apt-get upgrade -y --no-install-recommends \
   && apt-get install -y --no-install-recommends openssl ca-certificates dumb-init \
   && rm -rf /var/lib/apt/lists/* \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
   && groupadd --system --gid 1001 irp \
   && useradd --system --uid 1001 --gid irp --home-dir /app --shell /usr/sbin/nologin irp \
   && mkdir -p /app/tmp \
