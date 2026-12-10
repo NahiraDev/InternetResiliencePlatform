@@ -1287,7 +1287,14 @@ if (process.argv[1]?.endsWith('index.js')) {
   const cloud = resolveCloudCommandConfig(process.env);
   if (cloud.error) daemon.logger.error('cloud command channel disabled', { error: cloud.error });
   const cloudPoller = cloud.enabled
-    ? new CloudCommandPoller({ config: cloud.config, port: host.controlPort(), log: daemon.logger })
+    ? new CloudCommandPoller({
+        config: cloud.config,
+        port: host.controlPort(),
+        log: daemon.logger,
+        ...(host.stateDirectory
+          ? { journalPath: join(host.stateDirectory, 'cloud-commands.json') }
+          : {}),
+      })
     : undefined;
   if (cloud.enabled) {
     cloudPoller?.start();

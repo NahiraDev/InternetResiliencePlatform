@@ -115,7 +115,9 @@ Allowed commands: `report-status` (returns runtime health), `refresh-probes` (on
 3. Add to `/etc/irp/irp.env`: `IRP_CLOUD_API_URL=https://<api host>`, `IRP_CLOUD_CREDENTIAL_ID=<credential id>`, optional `IRP_CLOUD_POLL_INTERVAL_SECONDS` (10-300, default 30). `http` is accepted only for loopback.
 4. `sudo systemctl restart irp-daemon` and check `journalctl -u irp-daemon` for `cloud command channel enabled`. A configuration problem is logged as `cloud command channel disabled` and the daemon keeps running without it.
 
-Evidence level: unit tests, and a run of the real API against the real daemon control port on a development host. It has not run against the production API or on hardware.
+Delivery behavior: the control plane delivers at least once, so the daemon makes execution happen once per command id. It records each outcome in `/var/lib/irp/cloud-commands.json` (mode 0600, last 64 commands or 24 hours) *before* acknowledging. A command that is delivered again after a lost acknowledgement, a dropped connection, a lease expiry or a daemon restart is acknowledged with the recorded outcome and is not run again. A command whose expiry has passed is never run and is reported as failed. An access token that stops working is renewed once; if the device secret itself is refused (for example the device was revoked), nothing runs and the daemon retries with a backoff of up to five minutes, logging `cloud command poll failed`. If the journal file is unreadable the daemon starts with an empty one and logs it.
+
+Evidence level: unit tests with a stand-in API for the failure cases, and a manual end-to-end run of the real API routes on real PostgreSQL against the real built daemon process (report-status and refresh-probes succeeded, revert-gateway was refused by the runtime with "gateway selection is not configured" and reported as failed, a `kill -9` restart was served by the new process, and a revoked device was refused and stopped). That run was not automated in CI. It has not run against the production API, a configured real gateway through this channel, or hardware.
 
 ## MPTCP readiness diagnostics
 
