@@ -46,8 +46,15 @@ export function validateProductionApiEnvironment(env = process.env) {
       if (databaseUrl.searchParams.get('sslmode') !== 'verify-full') {
         errors.push('DATABASE_URL must enable sslmode=verify-full');
       }
-      if (!databaseUrl.searchParams.has('sslrootcert')) {
-        errors.push('DATABASE_URL must reference the managed database root CA with sslrootcert');
+      // A Vercel function bundle does not contain a CA file referenced by sslrootcert=<path>; node-postgres
+      // would throw ENOENT on the first connection. The root CA must be supplied as PEM text instead.
+      const caCert = env.DATABASE_CA_CERT?.trim().replace(/\\n/g, '\n');
+      if (!caCert) {
+        errors.push(
+          'DATABASE_CA_CERT is required: the managed database root CA as PEM text (sslrootcert file paths are not bundled on Vercel)',
+        );
+      } else if (!/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(caCert)) {
+        errors.push('DATABASE_CA_CERT must contain a PEM certificate');
       }
     } catch {
       errors.push('DATABASE_URL must be a valid PostgreSQL connection URL');
