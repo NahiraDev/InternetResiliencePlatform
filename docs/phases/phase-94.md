@@ -2,8 +2,7 @@
 
 ## Status
 
-**Implemented pending exact-SHA CI evidence.** Deterministic flow classification is implemented. This phase remains **PARTIAL** until exact-SHA CI
-evidence is recorded; it does not claim live or production-environment validation.
+**Implemented with exact-SHA CI evidence on main `73ce56669ab5ca0c2064489319a646409c7d2e27`.** Deterministic flow classification is implemented and covered by package tests that passed under the successful CI on that SHA. This does not claim live or production-environment validation.
 
 ## Objective
 
@@ -47,8 +46,8 @@ Classify observed flows into traffic classes and application identities that fee
 ## Verification boundary
 
 - Package unit tests for `@irp/resilience-runtime`.
-- Existing CI that runs those suites.
-- No claim of live-environment, device or production validation until exact-SHA CI and runtime evidence exist.
+- Exact-SHA CI on main `73ce56669ab5ca0c2064489319a646409c7d2e27` (successful).
+- No claim of live-environment, device or production validation until runtime evidence exists.
 
 ## Rollback considerations
 
@@ -59,4 +58,4 @@ Classify observed flows into traffic classes and application identities that fee
 ## Related issues
 
 - Tracking: open roadmap workstream
-- External blockers remain in issues #254, #272, #284 and #323
+- External blockers remain in issues #323
