@@ -1,0 +1,326 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { ControlPort } from './control-server.js';
+
+/**
+ * Device side of the cloud command channel (`apps/api/src/device-command-api.ts`).
+ *
+ * The daemon asks the control plane for work; it never listens for it. Each command is turned into a call on
+ * the same `ControlPort` the local `irp` socket uses, so `ResilienceRuntime` stays the only authority and the
+ * existing safeguards (live mutation flag, authorization, verification, rollback) apply unchanged. Only the
+ * three allowlisted command types exist; anything else is reported back as failed and never executed.
+ *
+ * Opt-in: nothing happens unless `IRP_CLOUD_API_URL` is set. The device secret is a systemd credential, never
+ * an environment value, and is not logged.
+ */
+
+export const CLOUD_COMMAND_TYPES = ['report-status', 'refresh-probes', 'revert-gateway'] as const;
+
+export interface CloudCommandConfig {
+  readonly apiUrl: string;
+  readonly credentialId: string;
+  readonly credentialRef: string;
+  readonly credentialsDirectory: string;
+  readonly pollIntervalMs: number;
+}
+
+export type CloudCommandConfigResult =
+  | { readonly enabled: false; readonly error?: undefined }
+  | { readonly enabled: false; readonly error: string }
+  | { readonly enabled: true; readonly config: CloudCommandConfig; readonly error?: undefined };
+
+const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const REF = /^[A-Za-z0-9._-]{1,64}$/;
+const ID = /^[A-Za-z0-9._:-]{1,128}$/;
+const MIN_POLL_SECONDS = 10;
+const MAX_POLL_SECONDS = 300;
+const DEFAULT_POLL_SECONDS = 30;
+
+export const resolveCloudCommandConfig = (env: NodeJS.ProcessEnv): CloudCommandConfigResult => {
+  const raw = env.IRP_CLOUD_API_URL?.trim();
+  if (!raw) return { enabled: false };
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { enabled: false, error: 'IRP_CLOUD_API_URL is not a valid URL' };
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.has(url.hostname)))
+    return { enabled: false, error: 'IRP_CLOUD_API_URL must use https (http only for loopback)' };
+  if (url.username || url.password || url.search || url.hash)
+    return {
+      enabled: false,
+      error: 'IRP_CLOUD_API_URL must not carry credentials, a query or a fragment',
+    };
+  const credentialId = env.IRP_CLOUD_CREDENTIAL_ID?.trim() ?? '';
+  if (!ID.test(credentialId))
+    return { enabled: false, error: 'IRP_CLOUD_CREDENTIAL_ID is missing or malformed' };
+  const credentialRef = env.IRP_CLOUD_CREDENTIAL_REF?.trim() || 'irp-cloud-device-secret';
+  if (!REF.test(credentialRef))
+    return {
+      enabled: false,
+      error: 'IRP_CLOUD_CREDENTIAL_REF must be a simple systemd credential name',
+    };
+  const credentialsDirectory = env.CREDENTIALS_DIRECTORY?.trim();
+  if (!credentialsDirectory)
+    return {
+      enabled: false,
+      error: `CREDENTIALS_DIRECTORY is not set: deliver the device secret as the systemd credential "${credentialRef}"`,
+    };
+  const seconds = Number(env.IRP_CLOUD_POLL_INTERVAL_SECONDS ?? DEFAULT_POLL_SECONDS);
+  if (!Number.isFinite(seconds))
+    return { enabled: false, error: 'IRP_CLOUD_POLL_INTERVAL_SECONDS is not a number' };
+  const clamped = Math.min(MAX_POLL_SECONDS, Math.max(MIN_POLL_SECONDS, seconds));
+  return {
+    enabled: true,
+    config: {
+      apiUrl: url.origin + url.pathname.replace(/\/+$/, ''),
+      credentialId,
+      credentialRef,
+      credentialsDirectory,
+      pollIntervalMs: clamped * 1000,
+    },
+  };
+};
+
+type RuntimePort = Pick<ControlPort, 'health' | 'cycle' | 'gatewayRevert'>;
+type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
+
+export interface CloudCommandLogger {
+  info(message: string, fields?: Record<string, unknown>): void;
+  warn(message: string, fields?: Record<string, unknown>): void;
+  error(message: string, fields?: Record<string, unknown>): void;
+}
+
+export interface CloudCommandPollerDeps {
+  readonly config: CloudCommandConfig;
+  readonly port: RuntimePort;
+  readonly log: CloudCommandLogger;
+  readonly fetch?: FetchLike;
+  readonly readSecret?: (config: CloudCommandConfig) => Promise<string>;
+  readonly now?: () => number;
+}
+
+export type PollOutcome = 'idle' | 'handled' | 'error';
+
+const REQUEST_TIMEOUT_MS = 15_000;
+// The API leases a command for 60 s; finishing and acknowledging after that is refused, so stop earlier.
+const COMMAND_TIMEOUT_MS = 40_000;
+const MAX_RESULT_BYTES = 12 * 1024;
+const MAX_BACKOFF_MS = 5 * 60_000;
+
+const defaultReadSecret = async (config: CloudCommandConfig): Promise<string> => {
+  const value = (
+    await readFile(join(config.credentialsDirectory, config.credentialRef), 'utf8')
+  ).trim();
+  if (!value) throw new Error(`systemd credential "${config.credentialRef}" is empty`);
+  return value;
+};
+
+const bounded = (value: unknown): Record<string, unknown> => {
+  const result = (typeof value === 'object' && value !== null ? value : { value }) as Record<
+    string,
+    unknown
+  >;
+  const text = JSON.stringify(result);
+  return Buffer.byteLength(text) <= MAX_RESULT_BYTES
+    ? result
+    : { truncated: true, bytes: Buffer.byteLength(text) };
+};
+
+const withTimeout = async <T>(work: Promise<T>, ms: number, what: string): Promise<T> => {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
+interface ApiEnvelope {
+  data?: { accessToken?: unknown; expiresIn?: unknown } & Partial<LeasedCommand>;
+}
+
+interface LeasedCommand {
+  id: string;
+  type: string;
+  payload?: Record<string, unknown>;
+}
+
+export class CloudCommandPoller {
+  private readonly fetchImpl: FetchLike;
+  private readonly readSecret: (config: CloudCommandConfig) => Promise<string>;
+  private readonly now: () => number;
+  private token: { value: string; expiresAt: number } | undefined;
+  private timer: NodeJS.Timeout | undefined;
+  private running = false;
+  private inFlight: Promise<unknown> = Promise.resolve();
+  private failures = 0;
+
+  constructor(private readonly deps: CloudCommandPollerDeps) {
+    this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
+    this.readSecret = deps.readSecret ?? defaultReadSecret;
+    this.now = deps.now ?? Date.now;
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.schedule(0);
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    await this.inFlight.catch(() => undefined);
+  }
+
+  private schedule(delayMs: number): void {
+    if (!this.running) return;
+    this.timer = setTimeout(() => {
+      this.inFlight = this.pollOnce().then((outcome) => {
+        // A handled command may be followed by more work: check again soon instead of waiting a full interval.
+        const next =
+          outcome === 'handled'
+            ? 1_000
+            : outcome === 'error'
+              ? Math.min(
+                  MAX_BACKOFF_MS,
+                  this.deps.config.pollIntervalMs * 2 ** Math.min(this.failures, 4),
+                )
+              : this.deps.config.pollIntervalMs;
+        this.schedule(next);
+      });
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
+  private async request(
+    path: string,
+    body: unknown,
+    token?: string,
+  ): Promise<{ status: number; json: ApiEnvelope | undefined }> {
+    const response = await this.fetchImpl(`${this.deps.config.apiUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    const json = (await response.json().catch(() => undefined)) as ApiEnvelope | undefined;
+    return { status: response.status, json };
+  }
+
+  private async accessToken(): Promise<string> {
+    if (this.token && this.token.expiresAt - 60_000 > this.now()) return this.token.value;
+    const secret = await this.readSecret(this.deps.config);
+    const { status, json } = await this.request('/api/v1/auth/remote/token', {
+      credentialId: this.deps.config.credentialId,
+      secret,
+    });
+    const value = json?.data?.accessToken;
+    if (status !== 200 || typeof value !== 'string')
+      throw new Error(`device authentication was refused (HTTP ${status})`);
+    const expiresIn = typeof json?.data?.expiresIn === 'number' ? json.data.expiresIn : 300;
+    this.token = { value, expiresAt: this.now() + expiresIn * 1000 };
+    return value;
+  }
+
+  /** One poll: authenticate if needed, lease at most one command, run it, acknowledge it. */
+  async pollOnce(): Promise<PollOutcome> {
+    try {
+      const token = await this.accessToken();
+      const pulled = await this.request('/api/v1/remote/commands/pull', {}, token);
+      if (pulled.status === 401 || pulled.status === 403) {
+        this.token = undefined;
+        throw new Error(`command pull was refused (HTTP ${pulled.status})`);
+      }
+      if (pulled.status !== 200) throw new Error(`command pull failed (HTTP ${pulled.status})`);
+      const command = pulled.json?.data as LeasedCommand | null | undefined;
+      if (!command) {
+        this.failures = 0;
+        return 'idle';
+      }
+      const outcome = await this.execute(command);
+      const ack = await this.request(
+        `/api/v1/remote/commands/${encodeURIComponent(command.id)}/result`,
+        outcome,
+        token,
+      );
+      if (ack.status !== 200)
+        this.deps.log.warn('cloud command acknowledgement refused', {
+          commandId: command.id,
+          status: ack.status,
+        });
+      this.failures = 0;
+      return 'handled';
+    } catch (error) {
+      this.failures += 1;
+      this.deps.log.warn('cloud command poll failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return 'error';
+    }
+  }
+
+  private async execute(
+    command: LeasedCommand,
+  ): Promise<{ status: 'succeeded' | 'failed'; result: Record<string, unknown> }> {
+    const { port } = this.deps;
+    try {
+      switch (command.type) {
+        case 'report-status':
+          return {
+            status: 'succeeded',
+            result: bounded(
+              await withTimeout(
+                Promise.resolve(port.health()),
+                COMMAND_TIMEOUT_MS,
+                'report-status',
+              ),
+            ),
+          };
+        case 'refresh-probes':
+          // Safe mode observes and decides; live mutation stays governed by the daemon's own configuration.
+          return {
+            status: 'succeeded',
+            result: bounded(
+              await withTimeout(
+                Promise.resolve(port.cycle('safe')),
+                COMMAND_TIMEOUT_MS,
+                'refresh-probes',
+              ),
+            ),
+          };
+        case 'revert-gateway': {
+          const gatewayId = command.payload?.gatewayId;
+          if (typeof gatewayId !== 'string' || gatewayId.length === 0 || gatewayId.length > 128)
+            return { status: 'failed', result: { error: 'gatewayId is required' } };
+          const result = await withTimeout(
+            port.gatewayRevert({ gatewayId }),
+            COMMAND_TIMEOUT_MS,
+            'revert-gateway',
+          );
+          // A refusal carries a code; an "incomplete" outcome is not a success either.
+          const ok = result.code === undefined && result.outcome !== 'incomplete';
+          return { status: ok ? 'succeeded' : 'failed', result: bounded(result) };
+        }
+        default:
+          return { status: 'failed', result: { error: 'unsupported command type' } };
+      }
+    } catch (error) {
+      return {
+        status: 'failed',
+        result: { error: error instanceof Error ? error.message : String(error) },
+      };
+    }
+  }
+}

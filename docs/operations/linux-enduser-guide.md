@@ -103,6 +103,20 @@ Under the shipped unit (`User=irp`), DNS write is never granted and appears in `
 
 Mutation authority is exclusively `@irp/resilience-runtime` + `PrivilegedMutationBoundary`. The CLI and control socket can only request safe/simulation cycles; live mutation cannot be enabled from the socket.
 
+## Optional: cloud command channel
+
+Off by default. When enabled, the daemon **polls** the IRP control plane for commands queued by an administrator; it never opens a listening port for them. Each command becomes a call on the same control port as the local `irp` socket, so `ResilienceRuntime` stays the only authority and the daemon's own live-mutation and authorization settings still decide whether anything changes.
+
+Allowed commands: `report-status` (returns runtime health), `refresh-probes` (one safe-mode cycle) and `revert-gateway` (the operator revert for one gateway). Anything else is reported back as failed and is never run.
+
+1. An administrator enrolls the device with the `commands.pull` scope (`POST /api/v1/auth/remote/devices/enroll`). Devices enrolled without it cannot receive commands.
+2. Install the device secret as a root-only systemd credential, never in `irp.env`:
+   `sudo install -m 0600 /dev/stdin /etc/credstore/irp-cloud-device-secret` (paste the secret, then end input).
+3. Add to `/etc/irp/irp.env`: `IRP_CLOUD_API_URL=https://<api host>`, `IRP_CLOUD_CREDENTIAL_ID=<credential id>`, optional `IRP_CLOUD_POLL_INTERVAL_SECONDS` (10-300, default 30). `http` is accepted only for loopback.
+4. `sudo systemctl restart irp-daemon` and check `journalctl -u irp-daemon` for `cloud command channel enabled`. A configuration problem is logged as `cloud command channel disabled` and the daemon keeps running without it.
+
+Evidence level: unit tests, and a run of the real API against the real daemon control port on a development host. It has not run against the production API or on hardware.
+
 ## MPTCP readiness diagnostics
 
 The daemon's existing read-only `GET /v1/topology` response includes an `mptcp` object on Linux. It reports kernel support and enablement, the selected path manager and scheduler, configured endpoints, and kernel subflow/address limits. This evidence is also collected by the canonical runtime.
