@@ -151,6 +151,25 @@ jobs:
           # Report the scanned digest explicitly.
           printf 'Scanned digest: %s\n' "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: List HIGH/CRITICAL findings in the log
+        if: always()
+        run: |
+          # Diagnostic only: the gate above already decided pass or fail. Printing the findings
+          # makes a failed scan actionable without downloading the artifact.
+          test -s /tmp/trivy-scan.json || { echo 'No Trivy report was produced.'; exit 0; }
+          jq -r '[.Results[]? | .Target as $t | (.Vulnerabilities // [])[]
+                  | select(.Severity == "CRITICAL" or .Severity == "HIGH")
+                  | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion,
+                     (.FixedVersion // "no fix available"), $t]]
+                 | sort_by(.[0], .[2]) | .[] | @tsv' /tmp/trivy-scan.json \
+            | tee /tmp/trivy-findings.tsv
+          {
+            echo '### Trivy HIGH/CRITICAL findings (severity, id, package, installed, fixed, target)'
+            echo '```'
+            head -n 60 /tmp/trivy-findings.tsv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Trivy scan result
         if: always()
         uses: actions/upload-artifact@v4
