@@ -107,6 +107,7 @@ const REQUEST_TIMEOUT_MS = 15_000;
 // The API leases a command for 60 s; finishing and acknowledging after that is refused, so stop earlier.
 const COMMAND_TIMEOUT_MS = 40_000;
 const MAX_RESULT_BYTES = 12 * 1024;
+const MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_BACKOFF_MS = 5 * 60_000;
 
 const defaultReadSecret = async (config: CloudCommandConfig): Promise<string> => {
@@ -145,6 +146,55 @@ const withTimeout = async <T>(work: Promise<T>, ms: number, what: string): Promi
 interface ApiEnvelope {
   data?: { accessToken?: unknown; expiresIn?: unknown } & Partial<LeasedCommand>;
 }
+
+/**
+ * Read an API response with a hard byte ceiling before JSON parsing. Content-Length is
+ * an early rejection hint only: the streamed byte count is authoritative because
+ * responses may be chunked, compressed, or have a missing/incorrect length header.
+ */
+const readBoundedJson = async (response: Response): Promise<ApiEnvelope | undefined> => {
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null && /^\d+$/.test(contentLength)) {
+    const declaredBytes = Number(contentLength);
+    if (!Number.isSafeInteger(declaredBytes) || declaredBytes > MAX_RESPONSE_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`cloud command API response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+    }
+  }
+
+  if (!response.body) return undefined;
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`cloud command API response exceeds ${MAX_RESPONSE_BYTES} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as ApiEnvelope;
+  } catch {
+    return undefined;
+  }
+};
 
 interface LeasedCommand {
   id: string;
@@ -212,10 +262,11 @@ export class CloudCommandPoller {
         'content-type': 'application/json',
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
+      redirect: 'error',
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    const json = (await response.json().catch(() => undefined)) as ApiEnvelope | undefined;
+    const json = await readBoundedJson(response);
     return { status: response.status, json };
   }
 
@@ -309,8 +360,11 @@ export class CloudCommandPoller {
             COMMAND_TIMEOUT_MS,
             'revert-gateway',
           );
-          // A refusal carries a code; an "incomplete" outcome is not a success either.
-          const ok = result.code === undefined && result.outcome !== 'incomplete';
+          // Only explicit terminal success outcomes count as a successful revert. In
+          // particular, a refusal may legitimately omit its optional refusal code.
+          const ok =
+            result.code === undefined &&
+            (result.outcome === 'reverted' || result.outcome === 'already-reverted');
           return { status: ok ? 'succeeded' : 'failed', result: bounded(result) };
         }
         default:

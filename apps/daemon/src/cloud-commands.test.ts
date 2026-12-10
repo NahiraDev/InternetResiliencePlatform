@@ -159,19 +159,106 @@ describe('cloud command poller', () => {
     const port = fakePort();
     port.gatewayRevert
       .mockResolvedValueOnce({ outcome: 'reverted' })
+      .mockResolvedValueOnce({ outcome: 'refused', reason: 'mutation disabled' })
+      .mockResolvedValueOnce({ outcome: 'already-reverted' })
       .mockResolvedValueOnce({ code: 'not-authorized', reason: 'mutation disabled' });
     const { api, poller: p } = await poller(
       [
         { id: 'g1', type: 'revert-gateway', payload: { gatewayId: 'gw-1' } },
         { id: 'g2', type: 'revert-gateway', payload: { gatewayId: 'gw-1' } },
+        { id: 'g3', type: 'revert-gateway', payload: { gatewayId: 'gw-1' } },
+        { id: 'g4', type: 'revert-gateway', payload: { gatewayId: 'gw-1' } },
       ],
       port,
     );
     await p.pollOnce();
     await p.pollOnce();
+    await p.pollOnce();
+    await p.pollOnce();
     expect(port.gatewayRevert).toHaveBeenNthCalledWith(1, { gatewayId: 'gw-1' });
-    expect(api.seen.results.map((r) => r.body.status)).toEqual(['succeeded', 'failed']);
-    expect(api.seen.results[1]!.body.result).toMatchObject({ code: 'not-authorized' });
+    expect(api.seen.results.map((r) => r.body.status)).toEqual([
+      'succeeded',
+      'failed',
+      'succeeded',
+      'failed',
+    ]);
+    expect(api.seen.results[3]!.body.result).toMatchObject({ code: 'not-authorized' });
+  });
+
+  it('rejects a redirect before the credential-bearing token request can be forwarded', async () => {
+    const forwarded = { count: 0 };
+    const receiver: Server = createServer((_req, res) => {
+      forwarded.count += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, data: { accessToken: 'stolen' } }));
+    });
+    await new Promise<void>((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+    const receiverUrl = `http://127.0.0.1:${(receiver.address() as AddressInfo).port}/capture`;
+
+    const redirector: Server = createServer((_req, res) => {
+      res.writeHead(307, { location: receiverUrl });
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, '127.0.0.1', resolve));
+    closers.push(() => new Promise<void>((resolve) => redirector.close(() => resolve())));
+    closers.push(() => new Promise<void>((resolve) => receiver.close(() => resolve())));
+
+    const config: CloudCommandConfig = {
+      apiUrl: `http://127.0.0.1:${(redirector.address() as AddressInfo).port}`,
+      credentialId: 'cred-1',
+      credentialRef: 'irp-cloud-device-secret',
+      credentialsDirectory: '/unused',
+      pollIntervalMs: 10_000,
+    };
+    const port = fakePort();
+    const p = new CloudCommandPoller({
+      config,
+      port,
+      log,
+      readSecret: async () => 'device-secret',
+    });
+
+    expect(await p.pollOnce()).toBe('error');
+    expect(forwarded.count).toBe(0);
+    expect(port.health).not.toHaveBeenCalled();
+  });
+
+  it('rejects an oversized response stream before attempting JSON parsing', async () => {
+    const port = fakePort();
+    const oversizedFetch = vi.fn(async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"success":true}'.padEnd(64 * 1024 + 1, ' ')));
+            controller.close();
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    const p = new CloudCommandPoller({
+      config: {
+        apiUrl: 'https://api.example.test',
+        credentialId: 'cred-1',
+        credentialRef: 'irp-cloud-device-secret',
+        credentialsDirectory: '/unused',
+        pollIntervalMs: 10_000,
+      },
+      port,
+      log,
+      readSecret: async () => 'device-secret',
+      fetch: oversizedFetch,
+    });
+
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(await p.pollOnce()).toBe('error');
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+    }
+    expect(oversizedFetch).toHaveBeenCalledTimes(1);
+    expect(port.health).not.toHaveBeenCalled();
   });
 
   it('never executes an unknown type or a malformed revert, and reports why', async () => {
