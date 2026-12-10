@@ -6,7 +6,7 @@ evidence that `/api/v1/ready` is healthy in production until that check has actu
 ## What exists
 
 - Managed PostgreSQL 17 on Supabase, project `irp-production`, region `eu-central-1`.
-- 8 of 9 Prisma migrations applied (verified 2026-12-10); `20261208000000_device_commands` is pending, see below, and recorded in `_prisma_migrations` with the real file checksums, so
+- All 9 Prisma migrations applied, including `20261208000000_device_commands` (applied and verified 2026-12-10, see below), and recorded in `_prisma_migrations` with the real file checksums, so
   `prisma migrate deploy` treats the schema as up to date instead of failing with "database is not empty".
 - Row level security is enabled on every table. The Supabase API roles (`anon`, `authenticated`) have no
   privileges. IRP never uses the Supabase REST API; it connects directly as a database role.
@@ -35,11 +35,14 @@ evidence that `/api/v1/ready` is healthy in production until that check has actu
    machine, never with the runtime role.
 5. Redeploy and confirm `GET /api/v1/ready` returns 200 with `database: healthy`.
 
-## Pending migration: `20261208000000_device_commands` (PR #591)
+## Migration `20261208000000_device_commands` (PR #591)
 
-Verified read-only on 2026-12-10: `_prisma_migrations` lists the first 8 migrations as finished, and
-`public."DeviceCommand"` does not exist. Until it is applied, every cloud command endpoint and the daemon poller fail
-against production. Apply only with the owner's approval.
+Applied to `irp-production` on 2026-12-10 with the owner's approval, as the `postgres` migrator role, in one
+transaction together with its `_prisma_migrations` row (checksum = SHA-256 of `migration.sql`, the same method as the
+earlier eight), so `prisma migrate deploy` treats it as applied. Verification results: 9 finished migrations; the four
+constraints and three indexes below; RLS on; policy `irp_runtime_all` for `{irp_runtime}`; `irp_runtime` has
+DELETE, INSERT, SELECT and UPDATE; `anon`/`authenticated` have no grants; the security advisor reports nothing for the
+table. The procedure below is kept for other environments.
 
 1. Pre-check (expect 8 rows and `null`):
    ```sql
