@@ -1,5 +1,5 @@
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import type { ControlPort } from './control-server.js';
 
 /**
@@ -99,6 +99,8 @@ export interface CloudCommandPollerDeps {
   readonly fetch?: FetchLike;
   readonly readSecret?: (config: CloudCommandConfig) => Promise<string>;
   readonly now?: () => number;
+  /** Where finished command outcomes are remembered so a re-delivered command is acknowledged, not re-run. */
+  readonly journalPath?: string;
 }
 
 export type PollOutcome = 'idle' | 'handled' | 'error';
@@ -200,6 +202,83 @@ interface LeasedCommand {
   id: string;
   type: string;
   payload?: Record<string, unknown>;
+  expiresAt?: string;
+}
+
+interface CommandOutcome {
+  status: 'succeeded' | 'failed';
+  result: Record<string, unknown>;
+}
+
+const JOURNAL_MAX_ENTRIES = 64;
+const JOURNAL_MAX_AGE_MS = 24 * 60 * 60_000;
+
+/**
+ * Outcomes of commands this daemon already ran, keyed by command id. The control plane delivers at least
+ * once (a lost acknowledgement, an expired lease or a restart re-leases the same command), so the device is
+ * what makes execution happen at most once per delivery id. Bounded, written atomically with mode 0600
+ * before the acknowledgement is sent, and best effort: an unreadable file starts empty.
+ */
+class CommandJournal {
+  private entries = new Map<string, { outcome: CommandOutcome; at: number }>();
+  private loaded = false;
+
+  constructor(
+    private readonly path: string | undefined,
+    private readonly now: () => number,
+    private readonly log: CloudCommandLogger,
+  ) {}
+
+  private async load(): Promise<void> {
+    if (this.loaded) return;
+    this.loaded = true;
+    if (!this.path) return;
+    try {
+      const parsed = JSON.parse(await readFile(this.path, 'utf8')) as {
+        entries?: Record<string, { outcome?: CommandOutcome; at?: number }>;
+      };
+      for (const [id, entry] of Object.entries(parsed.entries ?? {})) {
+        if (
+          entry?.outcome &&
+          (entry.outcome.status === 'succeeded' || entry.outcome.status === 'failed') &&
+          typeof entry.at === 'number'
+        )
+          this.entries.set(id, { outcome: entry.outcome, at: entry.at });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+        this.log.warn('cloud command journal unreadable, starting empty', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+    }
+  }
+
+  async find(id: string): Promise<CommandOutcome | undefined> {
+    await this.load();
+    return this.entries.get(id)?.outcome;
+  }
+
+  async record(id: string, outcome: CommandOutcome): Promise<void> {
+    await this.load();
+    const cutoff = this.now() - JOURNAL_MAX_AGE_MS;
+    this.entries.set(id, { outcome, at: this.now() });
+    for (const [key, entry] of this.entries) if (entry.at < cutoff) this.entries.delete(key);
+    while (this.entries.size > JOURNAL_MAX_ENTRIES)
+      this.entries.delete(this.entries.keys().next().value as string);
+    if (!this.path) return;
+    try {
+      await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
+      const temporary = `${this.path}.tmp`;
+      await writeFile(temporary, JSON.stringify({ entries: Object.fromEntries(this.entries) }), {
+        mode: 0o600,
+      });
+      await rename(temporary, this.path);
+    } catch (error) {
+      this.log.warn('cloud command journal could not be written', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 }
 
 export class CloudCommandPoller {
@@ -211,11 +290,13 @@ export class CloudCommandPoller {
   private running = false;
   private inFlight: Promise<unknown> = Promise.resolve();
   private failures = 0;
+  private readonly journal: CommandJournal;
 
   constructor(private readonly deps: CloudCommandPollerDeps) {
     this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
     this.readSecret = deps.readSecret ?? defaultReadSecret;
     this.now = deps.now ?? Date.now;
+    this.journal = new CommandJournal(deps.journalPath, this.now, deps.log);
   }
 
   start(): void {
@@ -270,6 +351,19 @@ export class CloudCommandPoller {
     return { status: response.status, json };
   }
 
+  /** An authenticated call. A 401 means the token was rotated or expired early: renew it once and retry. */
+  private async authorized(
+    path: string,
+    body: unknown,
+  ): Promise<{ status: number; json: ApiEnvelope | undefined }> {
+    let response = await this.request(path, body, await this.accessToken());
+    if (response.status === 401) {
+      this.token = undefined;
+      response = await this.request(path, body, await this.accessToken());
+    }
+    return response;
+  }
+
   private async accessToken(): Promise<string> {
     if (this.token && this.token.expiresAt - 60_000 > this.now()) return this.token.value;
     const secret = await this.readSecret(this.deps.config);
@@ -285,11 +379,10 @@ export class CloudCommandPoller {
     return value;
   }
 
-  /** One poll: authenticate if needed, lease at most one command, run it, acknowledge it. */
+  /** One poll: authenticate if needed, lease at most one command, run it once, acknowledge it. */
   async pollOnce(): Promise<PollOutcome> {
     try {
-      const token = await this.accessToken();
-      const pulled = await this.request('/api/v1/remote/commands/pull', {}, token);
+      const pulled = await this.authorized('/api/v1/remote/commands/pull', {});
       if (pulled.status === 401 || pulled.status === 403) {
         this.token = undefined;
         throw new Error(`command pull was refused (HTTP ${pulled.status})`);
@@ -300,11 +393,20 @@ export class CloudCommandPoller {
         this.failures = 0;
         return 'idle';
       }
-      const outcome = await this.execute(command);
-      const ack = await this.request(
+      // Re-delivery (lost acknowledgement, expired lease, daemon restart): replay the recorded outcome.
+      let outcome = await this.journal.find(command.id);
+      if (outcome) {
+        this.deps.log.info('cloud command already executed, re-acknowledging', {
+          commandId: command.id,
+        });
+      } else {
+        outcome = await this.run(command);
+        // Written before the acknowledgement so a crash or a dropped connection cannot cause a second run.
+        await this.journal.record(command.id, outcome);
+      }
+      const ack = await this.authorized(
         `/api/v1/remote/commands/${encodeURIComponent(command.id)}/result`,
         outcome,
-        token,
       );
       if (ack.status !== 200)
         this.deps.log.warn('cloud command acknowledgement refused', {
@@ -320,6 +422,14 @@ export class CloudCommandPoller {
       });
       return 'error';
     }
+  }
+
+  private async run(command: LeasedCommand): Promise<CommandOutcome> {
+    // The control plane refuses to lease an expired command; a clock-skewed or replayed one is still not run.
+    const expiresAt = command.expiresAt ? Date.parse(command.expiresAt) : undefined;
+    if (expiresAt !== undefined && Number.isFinite(expiresAt) && expiresAt <= this.now())
+      return { status: 'failed', result: { error: 'command expired before execution' } };
+    return this.execute(command);
   }
 
   private async execute(
