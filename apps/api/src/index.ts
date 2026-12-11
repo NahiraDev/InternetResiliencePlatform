@@ -377,8 +377,14 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
     const swaggerUi = (await import('@fastify/swagger-ui')).default;
     await app.register(swaggerUi, { routePrefix: '/docs' });
   }
-  const serveDashboard = async (_request: FastifyRequest, reply: import('fastify').FastifyReply) =>
-    reply.header('cache-control', 'no-store').type('text/html; charset=utf-8').send(dashboardHtml);
+  const serveDashboard = async (_request: FastifyRequest, reply: import('fastify').FastifyReply) => {
+    // Inject Speed Insights into the dashboard HTML
+    const htmlWithInsights = injectSpeedInsightsIntoHtml(dashboardHtml, {
+      ...defaultSpeedInsightsConfig,
+      route: _request.url,
+    });
+    return reply.header('cache-control', 'no-store').type('text/html; charset=utf-8').send(htmlWithInsights);
+  };
   app.get('/', serveDashboard);
   app.get('/dashboard', serveDashboard);
   app.get('/assets/dashboard.css', async (_request, reply) =>
