@@ -6,12 +6,12 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `73ce56669ab5ca0c2064489319a646409c7d2e27` (PR #596 merge). Exact-SHA CI and Linux Daemon Package succeeded on 2026-12-10; re-check before any later merge.
+- Reviewed main SHA: `7d4d7baa32d955c5f5e930d8f9cc8a5d637ca4ee` (PR #600 merge). Exact-SHA CI and Linux Daemon Package succeeded on 2026-12-10; Docker Publish failed on image scan (diagnostics improved in open PR #601). Re-check before any later merge.
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
-- Latest merged slices: PRs #594/#596 (daemon cloud command poller), PR #593 (effect advisory), PR #591 (durable device command queue, server-side), PR #590 (failback E2E decision race), PR #584 (Polkit DNS for `irp`), #585 (fail-closed capacity metering), #586 (route intent into `RoutingEngine`), #587 (probe-only gateway), PR #578 (IPv4 default-route uplink failover), PR #580 (opt-in controlled failback), PR #581 (packaged-daemon soak coverage for opt-in failback); PR #575/#576 remain the MPTCP-observation and strict-capacity-admission slices.
-- Current documentation reconciliation: branch `docs/reconcile-main-73ce566` (documentation only).
+- Latest merged slices: PR #600 (DB TLS CA cert + image scan), PR #599 (cloud command idempotency), PRs #594/#596 (daemon cloud command poller), PR #593 (effect advisory), PR #591 (durable device command queue, server-side), PR #590 (failback E2E decision race), PR #584 (Polkit DNS for `irp`), #585 (fail-closed capacity metering), #586 (route intent into `RoutingEngine`), #587 (probe-only gateway), PR #578 (IPv4 default-route uplink failover), PR #580 (opt-in controlled failback), PR #581 (packaged-daemon soak coverage for opt-in failback); PR #575/#576 remain the MPTCP-observation and strict-capacity-admission slices.
+- Current documentation reconciliation: this PR (docs only).
 - Open master/workstream trackers: #272, #323, #410, #411, #463.
 - Vercel checks are not part of the current Linux delivery priority; do not spend implementation time on them unless explicitly reprioritized.
 
@@ -19,7 +19,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 1. **Linux real usability and external validation (#323):** validate clean Debian 13 installation, daemon/systemd lifecycle, kernel/real-interface behavior, restart and interrupted-transaction recovery, operator revert, and a real runtime soak.
 2. **Real alternate egress (#463):** choose and integrate an actual authorized provider/partner/community capacity source; connect discovery, entitlement, reservation, tunnel lifecycle, real metering, destination verification and release through the canonical runtime.
-3. **API durability and hosted database (#410/#411):** #410's PostgreSQL repository implementation and integration suites are validated by the successful exact-SHA `Validate repository` job on `73ce566`; reconcile the tracker against its acceptance criteria. #411 remains the separate owner-approved production database, pooling, backup and restore work.
+3. **API durability and hosted database (#410/#411):** #410's PostgreSQL repository implementation and integration suites are validated by successful exact-SHA `Validate repository` jobs on recent main SHAs; reconcile the tracker against its acceptance criteria. #411 remains the separate owner-approved production database, pooling, backup and restore work.
 4. Continue only with the smallest end-to-end work item that advances one of these outcomes.
 
 Do not create a new phase or broad refactor as a substitute for closing a concrete integration gap.
@@ -54,5 +54,5 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Documentation reconciliation to main `73ce566` (this PR); no code change.
-- Physical-device acceptance, a real egress provider, applying the `DeviceCommand` migration to `irp-production`, and the owner's Vercel production configuration (`DATABASE_URL`, `IRP_EMAIL_WEBHOOK_URL`, `IRP_PUBLIC_BASE_URL`) remain external tasks (see `PROJECT_STATE.md` section 4). Do not represent namespace or container evidence as hardware evidence.
+- Documentation reconciliation to main `7d4d7baa` (this PR); no code change.
+- Physical-device acceptance, a real egress provider, applying the `DeviceCommand` migration to `irp-production`, and the owner's Vercel production configuration (`DATABASE_URL`, `DATABASE_CA_CERT`, `IRP_EMAIL_WEBHOOK_URL`, `IRP_PUBLIC_BASE_URL`) remain external tasks (see `PROJECT_STATE.md` section 4). Do not represent namespace or container evidence as hardware evidence.
