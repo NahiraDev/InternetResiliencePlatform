@@ -45,6 +45,22 @@ describe('Speed Insights Utilities', () => {
       const script = generateSpeedInsightsScript(config);
       expect(script).toContain('/custom/path/script.js');
     });
+
+    it('supports softNavs configuration', () => {
+      const configEnabled = { softNavs: true };
+      const scriptEnabled = generateSpeedInsightsScript(configEnabled);
+      expect(scriptEnabled).toContain('"softNavs":true');
+
+      const configDisabled = { softNavs: false };
+      const scriptDisabled = generateSpeedInsightsScript(configDisabled);
+      expect(scriptDisabled).toContain('"softNavs":false');
+    });
+
+    it('supports endpoint configuration', () => {
+      const config = { endpoint: 'https://custom.endpoint.com' };
+      const script = generateSpeedInsightsScript(config);
+      expect(script).toContain('"endpoint":"https://custom.endpoint.com"');
+    });
   });
 
   describe('injectSpeedInsightsIntoHtml', () => {
