@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { pathToFileURL } from 'node:url';
+import { normalizeAndValidateCaCertificate } from '../packages/database/src/ca-certificate.mjs';
 
 /**
  * Fail the Vercel production build before publishing an API deployment that
@@ -46,8 +47,19 @@ export function validateProductionApiEnvironment(env = process.env) {
       if (databaseUrl.searchParams.get('sslmode') !== 'verify-full') {
         errors.push('DATABASE_URL must enable sslmode=verify-full');
       }
-      if (!databaseUrl.searchParams.has('sslrootcert')) {
-        errors.push('DATABASE_URL must reference the managed database root CA with sslrootcert');
+      // A Vercel function bundle does not contain a CA file referenced by sslrootcert=<path>.
+      // Use the same X.509 parser as the runtime database connection.
+      const caCert = env.DATABASE_CA_CERT?.trim();
+      if (!caCert) {
+        errors.push(
+          'DATABASE_CA_CERT is required: the managed database root CA as PEM text (sslrootcert file paths are not bundled on Vercel)',
+        );
+      } else {
+        try {
+          normalizeAndValidateCaCertificate(caCert);
+        } catch {
+          errors.push('DATABASE_CA_CERT must contain one or more valid X.509 CA certificates in PEM format');
+        }
       }
     } catch {
       errors.push('DATABASE_URL must be a valid PostgreSQL connection URL');

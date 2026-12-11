@@ -6,12 +6,11 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (PR #578 merge)
+- Reviewed main SHA: `7d4d7baa32d955c5f5e930d8f9cc8a5d637ca4ee` (PR #600 merge). CI, Runtime Lab, System Assurance, Code Quality and Linux Daemon Package passed on 2026-12-10; Docker Publish failed the fail-closed Trivy scan (46 HIGH, 0 CRITICAL), so no image was signed.
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
-- Latest merged slices: PR #575 (read-only Linux MPTCP readiness/endpoint observation), PR #576 (real shared-capacity evidence admission and fail-closed egress verification).
-- Current documentation reconciliation: branch `docs/canonical-product-goals-and-agent-handoff`.
+- Latest merged slices: PR #600 (production CA configuration and Docker scan diagnostics), PRs #594/#596 (daemon cloud command poller), PR #593 (effect advisory), PR #591 (durable device command queue, server-side), PR #590 (failback E2E decision race), PR #584 (Polkit DNS for `irp`), #585 (fail-closed capacity metering), #586 (route intent into `RoutingEngine`), #587 (probe-only gateway), PR #578 (IPv4 default-route uplink failover), PR #580 (opt-in controlled failback), PR #581 (packaged-daemon soak coverage for opt-in failback); PR #575/#576 remain the MPTCP-observation and strict-capacity-admission slices.
 - Open master/workstream trackers: #272, #323, #410, #411, #463.
 - Vercel checks are not part of the current Linux delivery priority; do not spend implementation time on them unless explicitly reprioritized.
 
@@ -19,7 +18,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 1. **Linux real usability and external validation (#323):** validate clean Debian 13 installation, daemon/systemd lifecycle, kernel/real-interface behavior, restart and interrupted-transaction recovery, operator revert, and a real runtime soak.
 2. **Real alternate egress (#463):** choose and integrate an actual authorized provider/partner/community capacity source; connect discovery, entitlement, reservation, tunnel lifecycle, real metering, destination verification and release through the canonical runtime.
-3. **Durable API persistence (#410/#411):** reconcile the production API stores with PostgreSQL and obtain external database evidence only with owner-approved infrastructure.
+3. **API durability and hosted database (#410/#411):** #410's PostgreSQL repository implementation and integration suites were validated by the exact-SHA `Validate repository` job on `73ce566`; reconcile the tracker against its acceptance criteria. #411 remains separate owner-approved production database, pooling, backup and restore work.
 4. Continue only with the smallest end-to-end work item that advances one of these outcomes.
 
 Do not create a new phase or broad refactor as a substitute for closing a concrete integration gap.
@@ -54,6 +53,6 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Branch `release/debian13-rc` (Linux implementation owner, slot A): Debian 13 release-candidate path.
-- Scope: `scripts/soak-linux-daemon.mjs` and the CI job *Packaged daemon runtime soak (namespace)*; a `draft-release` job in `.github/workflows/linux-daemon-package.yml` (owner-dispatched from a tag, never publishes); `docs/release/linux-release-candidate.md`; a lab option for the peer namespace lifetime.
-- Non-goals: new runtime behavior, egress provisioning, PostgreSQL, DNS, IPv6, tags or publishing.
+- Focused production CA X.509 validation and non-gating Docker scan diagnostics; database and release docs reconciled to verified main/runtime facts.
+- Read-only Supabase verification confirms 9/9 migrations and `DeviceCommand` with RLS/policy already present; do not reapply migrations or recreate tables. The `irp_runtime` role still needs an owner-set password. The connected Vercel account exposes no IRP project, so production variables/readiness remain unverified.
+- Physical-device acceptance and a real egress provider remain external tasks (see `PROJECT_STATE.md` section 4). Do not represent namespace or container evidence as hardware evidence.

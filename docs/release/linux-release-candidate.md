@@ -2,7 +2,7 @@
 
 **Status:** release candidate path for the first real Linux release. **Prerelease / developer preview; not production-certified.** Nothing here is tagged or published. Tagging, publishing and any production claim need the repository owner's explicit approval.
 
-Base: `main` at `12f17cf87d64323c1e9a7b58337d9bdb7fdb0676` (PR #578) plus the change that adds the runtime soak and the draft-release job (this document's PR). Re-check exact-SHA CI for any later head before relying on this page.
+Evidence base: `main` at `7d4d7baa32d955c5f5e930d8f9cc8a5d637ca4ee` (PR #600 merge). On 2026-12-10, exact-SHA `CI`, Runtime Lab, System Assurance, Code Quality and Linux Daemon Package all succeeded, including the Debian package build, clean install and packaged namespace soak. The separate Docker Publish workflow failed its fail-closed Trivy scan (46 HIGH, 0 CRITICAL Debian OS package findings); image signing was skipped. Do not cut a candidate from a head whose own CI is not green, and re-check the exact SHA of any later head.
 
 ## The artifact
 
@@ -34,18 +34,33 @@ Operation, configuration and uninstall details: [Linux end-user guide](../operat
 
 Evidence level is stated for each row. CI rows are exact-SHA GitHub Actions results and only prove the checks that ran.
 
+**Latest exact-SHA check (main `7d4d7baa32d955c5f5e930d8f9cc8a5d637ca4ee`, completed 2026-12-10):** `CI`, Runtime Lab, System Assurance, Code Quality and Linux Daemon Package all succeeded. The package build, clean Debian 13 systemd acceptance and packaged namespace soak passed. The separate Docker Publish run failed on the fail-closed Trivy scan (46 HIGH, 0 CRITICAL); no image signature was produced. [Docker Publish #48669576198](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/48669576198). These checks are distinct from physical-hardware acceptance and production certification.
+
+| Historical artifact (built from `73ce566`, not latest main) | Value |
+| --- | --- |
+| File | `irp-daemon_0.3.0~prerelease_amd64.deb` |
+| SHA-256 | `e349e83873b57cb3ba7bb4d93267dcdba8ca9ed9c32ba3fe80700491d512fccb` (CI rebuilt it from a second checkout path and required a byte-identical result) |
+| Soak report | 6 rounds, 6/6 verified failovers (max 53.197 s), 158 health samples, 0 scheduler failures, RSS 131252 to 135656 KB, open fds 96 to 97, opt-in failback 12/12 checks (returns after 146.962 s and 109.610 s) |
+
+This is namespace and container evidence only, not hardware. The SHA-256 above is for the CI build of this exact SHA; a later commit, including a documentation-only one that the package copies, produces a different artifact, so the checksum of the artifact you actually publish is the one in its own `SHA256SUMS.txt`. Runs: [CI #48453803262](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/48453803262) and [Linux Daemon Package #48453803439](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/48453803439).
+
 | Release requirement                                                                                                      | Evidence                                                                                                                              | Level                                                                                                              |
 | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | Package builds, is inspectable and reproducible                                                                          | _Build irp-daemon .deb_                                                                                                               | CI, Debian 13 container                                                                                            |
 | Clean install with no source checkout, dedicated account, enabled unit, healthy daemon, status via CLI                   | _Clean Debian 13 install under systemd_ (`scripts/accept-linux-daemon-deb.sh`, `IRP_ACCEPT_REQUIRE_SYSTEMD=1`)                        | CI, real systemd in a privileged container                                                                         |
 | systemd lifecycle: start, stop, restart, enable; no active service left after removal                                    | same job                                                                                                                              | CI, container                                                                                                      |
 | Crash recovery: `SIGKILL` under systemd, same gateway and kernel state recovered                                         | same job (gateway section)                                                                                                            | CI, namespace lab                                                                                                  |
-| Upgrade keeps `irp.env` and credential, restarts the daemon, gateway recovers; upgrade over the earlier symlinked layout | same job                                                                                                                              | CI, namespace lab                                                                                                  |
-| Removal and reinstall leave no broken paths and keep `irp.env`; purge completes                                          | same job (purge's effect on `/etc/irp` and state is not asserted by the job)                                                          | CI, container                                                                                                      |
+| Same-artifact package replacement/reinstall preserves `irp.env` and credentials, restarts the daemon, and replaces a simulated earlier symlinked layout | `scripts/accept-linux-daemon-deb.sh` in the clean systemd acceptance job | CI, disposable Debian 13 systemd container; not a distinct-version upgrade |
+| Removal and reinstall leave no broken paths and keep `irp.env`; purge removes `/etc/irp`, `/var/lib/irp` and the `irp` account (never `/etc/credstore`) | same job (purge assertions; package `postrm`, PR #588) | CI, container |
+| Optional cloud command channel (device polls the durable command queue; `report-status`, `refresh-probes`, `revert-gateway` only, through the daemon `ControlPort`) | `apps/daemon/src/cloud-commands.test.ts` (unit); server queue verified against real PostgreSQL in `device-command-api` tests; secret via systemd credential `irp-cloud-device-secret` | Unit/API integration only. Production schema read-only check on 2026-12-10 confirms 9/9 migrations and `DeviceCommand` with RLS and `irp_runtime_all`; hosted API readiness and a real hosted-device poll remain unverified because the connected Vercel account exposes no IRP project and `irp_runtime` has no password configured |
 | Kernel/network behavior: route, tunnel, destination verification, rollback, interrupted-transaction recovery             | _Linux network-namespace end-to-end chain_, _Linux gateway end-to-end (daemon, namespaces, required)_ with the required-test manifest | CI, disposable namespaces; WireGuard is kernel when the runner has the module, otherwise a labelled userspace shim |
-| Local uplink failover between two existing uplinks (default route), verified rollback, restart recovery                  | six daemon scenarios in `apps/daemon/src/gateway-e2e.test.ts`, listed in `infra/ci/gateway-e2e-required.json`                         | CI, namespaces only; IPv4; no failback                                                                             |
+| Local uplink failover between two existing uplinks (default route), verified rollback, restart recovery and opt-in controlled failback | required daemon scenarios in `apps/daemon/src/gateway-e2e.test.ts`, listed in `infra/ci/gateway-e2e-required.json`; opt-in failback added to the packaged soak by PR #581 | CI, isolated namespaces only; IPv4; no physical-uplink evidence |
 | Operator recovery (status, revert, resume)                                                                               | gateway operator tests and the acceptance job                                                                                         | CI                                                                                                                 |
-| **Sustained runtime soak of the packaged daemon**                                                                        | `scripts/soak-linux-daemon.mjs`, CI job _Packaged daemon runtime soak (namespace)_ (15 min, ≥3 rounds, uploads `soak-report.json`)    | CI, namespace                                                                                                      |
+| **Sustained runtime soak of the packaged daemon**                                                                        | `scripts/soak-linux-daemon.mjs`, CI job _Packaged daemon runtime soak (namespace)_; exact-SHA report: 6/6 failovers, 12/12 failback checks, 155 samples, zero scheduler failures/violations | CI, isolated namespace only; passed on `73ce566`, not physical hardware |
+
+### Docker image scan result (separate developer-preview artifact)
+
+The Docker Publish workflow for exact main SHA `7d4d7baa` built and pushed the image, then rejected it at the Trivy HIGH/CRITICAL gate. The report contained 46 HIGH and 0 CRITICAL findings, all in Debian OS packages from the Node 26 slim runtime base; Trivy listed no fixed version for the affected packages at scan time. The image was not signed because the scan failed. Do not waive these findings or treat a successful build/push as a verified image. A base-image change needs a compatible build, runtime and scan; it is not assumed by this document.
 
 ### Controlled failback scenario (opt-in, namespace)
 
@@ -75,8 +90,8 @@ This is **namespace evidence, not hardware**. The harness refuses to run outside
 ### Post-release capabilities (do not block a Linux prerelease)
 
 - Real authorized egress source and one-click provisioning (#463): no real provider, entitlement or byte metering exists; not claimed.
-- Durable PostgreSQL for the hosted API (#410) and its production infrastructure (#411): hosted API only, not the Linux daemon; needs owner-approved infrastructure.
-- DNS mutation under `User=irp` (requires root or an explicit polkit design); remains fail-closed.
+- API durability #410: PostgreSQL-backed repositories and integration-test coverage exist in source; the `Validate repository` job, including real-PostgreSQL migration/drift validation, passed on exact SHA `73ce566`. Reconcile #410's tracker against its acceptance criteria without duplicating implementation. Production hosted-API database provisioning and operational evidence remain separate under #411, require owner approval, and do not block the Linux daemon package itself.
+- Real-host verification of DNS mutation under `User=irp` (PR #584 ships the narrow Polkit rule and proves it in the Debian 13 systemd container; it has not been run on a physical host).
 - IPv6 for local uplink failover; active MPTCP; `arm64`.
 - Production certification.
 

@@ -6,6 +6,7 @@ import { loadConfig } from '@irp/config';
 import { ConnectivityManager } from '@irp/connectivity';
 import { HttpAvailabilityProbe } from '@irp/network';
 import { createLogger } from '@irp/logger';
+import { CloudCommandPoller, resolveCloudCommandConfig } from './cloud-commands.js';
 import {
   RoutingEngine,
   parseDestination,
@@ -58,6 +59,7 @@ import { authorizeHost, classifyAdapters, probeHostFacts, type HostAuthorization
 import { DnsRestoreJournal } from './dns-restore.js';
 import { ControlConflictError, ControlServer, type ControlPort } from './control-server.js';
 import { resolveControlSocketPath, resolveRuntimeMode, resolveStateDirectory } from './daemon-config.js';
+import { destinationWithRouteIntent } from './destination-route-intent.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -423,8 +425,13 @@ export class RuntimeDaemonHost {
       context.compiledIntent?.target.hostname ??
       configuredDestination?.hostname;
     if (!destinationValue) return undefined;
+    const destinationObservation = context.observationSnapshot?.observations.find(
+      (observation) => observation.metadata.destination === destinationValue,
+    );
+    const observedRouteIntent = destinationObservation?.metadata.routeIntent;
+    const routeIntent = context.compiledIntent?.constraints.routeIntent ?? observedRouteIntent;
     await this.connectivity.discoverResources();
-    const destination = parseDestination(destinationValue);
+    const destination = destinationWithRouteIntent(destinationValue, routeIntent);
     const decision = await this.routing.simulateRouting({
       destination,
       connectivitySources: this.connectivity.getAvailableSources(),
@@ -1275,6 +1282,27 @@ if (process.argv[1]?.endsWith('index.js')) {
   });
   for (const problem of host.provisioning?.problems ?? [])
     daemon.logger.error('gateway provisioning problem', { code: problem.code, message: problem.message });
+  // Optional cloud command channel: the daemon polls the control plane (never listens) and runs each
+  // allowlisted command through the same control port as the local socket.
+  const cloud = resolveCloudCommandConfig(process.env);
+  if (cloud.error) daemon.logger.error('cloud command channel disabled', { error: cloud.error });
+  const cloudPoller = cloud.enabled
+    ? new CloudCommandPoller({
+        config: cloud.config,
+        port: host.controlPort(),
+        log: daemon.logger,
+        ...(host.stateDirectory
+          ? { journalPath: join(host.stateDirectory, 'cloud-commands.json') }
+          : {}),
+      })
+    : undefined;
+  if (cloud.enabled) {
+    cloudPoller?.start();
+    daemon.logger.info('cloud command channel enabled', {
+      apiUrl: cloud.config.apiUrl,
+      pollIntervalMs: cloud.config.pollIntervalMs,
+    });
+  }
   // Issue #11 / Phase 78: when IRP_LOOP_* is set, the production entrypoint
   // drives the canonical bounded closed loop. It is cooperative: SIGTERM/SIGINT
   // aborts before the next cycle starts (BoundedClosedLoopController checks the
@@ -1303,6 +1331,7 @@ if (process.argv[1]?.endsWith('index.js')) {
   const shutdown = async (signal: NodeJS.Signals): Promise<void> => {
     daemon.logger.info('shutdown signal received', { signal });
     host.abortClosedLoop();
+    await cloudPoller?.stop();
     await host.stop();
     await daemon.stop();
     process.exit(0);

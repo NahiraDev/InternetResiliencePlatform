@@ -14,6 +14,7 @@
         "LOG_LEVEL",
         "TELEMETRY_ENABLED",
         "DATABASE_URL",
+        "DATABASE_CA_CERT",
         "JWT_SECRET",
         "REMOTE_CLIENT_CREDENTIAL_KEY",
         "REMOTE_CLIENT_REFRESH_KEY",

@@ -837,6 +837,18 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     const owned = JSON.stringify(ownedRoutes(defaultRoutes()));
     expect(owned).toContain(secondary.interfaceName);
 
+    // The kernel route is observable as soon as the executor applies it, while the runtime
+    // appends the successful decision immediately after the transaction completes. Wait for
+    // that durable evidence before SIGKILL; reading it in the same tick as the route change races
+    // the decision-store append and can intermittently return an empty list.
+    await first.until(
+      'the successful route-change decision to be recorded',
+      async () => {
+        const applied = await routeChangesApplied(first);
+        return applied.length > 0 ? applied : undefined;
+      },
+      15_000,
+    );
     const appliedBefore = (await routeChangesApplied(first)).length;
     expect(appliedBefore).toBeGreaterThan(0);
 
@@ -885,6 +897,13 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       'the default route to fail back to the recovered preferred uplink',
       async () => (preferredDev() === primary.interfaceName ? true : undefined),
       6 * CYCLE_WAIT_MS,
+    );
+    // The kernel route moves when the change is applied; its decision is recorded only after the
+    // change was verified. Wait for that record instead of racing it (a slow runner lost this race).
+    await daemon.until(
+      'both route changes to be recorded as verified decisions',
+      async () => ((await routeChangesApplied(daemon)).length >= 2 ? true : undefined),
+      CYCLE_WAIT_MS,
     );
 
     expect(defaultRoutes().find((route) => route.protocol === '250')).toMatchObject({

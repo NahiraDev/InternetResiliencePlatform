@@ -6,7 +6,7 @@
  *
  *   1. The operator asked for it: `IRP_RUNTIME_MODE=live` AND `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`.
  *   2. The host permits it: this process really holds CAP_NET_ADMIN (from /proc/self/status CapEff),
- *      the `ip` binary exists, and — for DNS — the process is root with `resolvectl` present.
+ *      the `ip` binary exists, and — for DNS — the process is root or the dedicated `irp` account with the exact root-owned Polkit rule and `resolvectl` present.
  *   3. The platform supports it: Linux only.
  *
  * Anything missing fails closed: the runtime is granted observe-only trust and the missing

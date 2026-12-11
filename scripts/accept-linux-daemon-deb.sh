@@ -48,8 +48,7 @@ echo "== package: $(basename "$DEB") $(sha256sum "$DEB" | cut -d' ' -f1)"
 echo '== package contents'
 dpkg-deb -c "$DEB" >"$WORK/contents"
 links="$(awk '$1 ~ /^l/' "$WORK/contents")"
-[ -z "$links" ] || fail "package contains symlinks:
-$(printf '%s\n' "$links" | head -20)"
+[ -z "$links" ] || fail "package contains symlinks:\n$(printf '%s\n' "$links" | head -20)"
 pass "no symlinks among $(wc -l <"$WORK/contents") package entries"
 
 check_installed_tree() {
@@ -200,6 +199,70 @@ if [ "$SYSTEMD" = 1 ]; then
   systemctl stop irp-daemon
   check_status down
   pass "systemd: start, 15s stability, user irp, irp status (exit $STATUS_RC), restart, stop"
+
+  echo '== real systemd-resolved DNS permission as User=irp'
+  # The package intentionally only Recommends systemd-resolved. Install it in this disposable
+  # acceptance machine so we can exercise the actual D-Bus/Polkit action, not just inspect files.
+  apt-get update -qq || fail 'apt metadata refresh for systemd-resolved failed'
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd-resolved || fail 'systemd-resolved install failed'
+  # Ensure D-Bus is running; polkit depends on it, and some container systemd setups need an explicit start.
+  systemctl start dbus.service || true
+  systemctl start polkit.service || {
+    journalctl -u polkit.service -n 50 --no-pager >&2 || true
+    fail 'polkit.service did not start'
+  }
+  systemctl start systemd-resolved.service || fail 'systemd-resolved.service did not start'
+  # Brief wait for activation in constrained container environments.
+  for _ in $(seq 1 10); do
+    if systemctl is-active --quiet polkit.service && systemctl is-active --quiet systemd-resolved.service; then
+      break
+    fi
+    sleep 1
+  done
+  systemctl is-active --quiet polkit.service || {
+    journalctl -u polkit.service -n 50 --no-pager >&2 || true
+    fail 'polkit.service is not active'
+  }
+  systemctl is-active --quiet systemd-resolved.service || fail 'systemd-resolved.service is not active'
+  (
+    set -euo pipefail
+    # systemd-resolved deliberately rejects SetLinkDNS for the loopback device.
+    # Select a real link in this disposable container and never touch the host network.
+    dns_link="$(ip -o link show | awk -F': ' '{ name=$2; sub(/@.*/, "", name); if (name != "" && name != "lo") { print name; exit } }')"
+    [ -n "$dns_link" ] || {
+      echo 'FAIL  no non-loopback network link is available for the DNS authorization test' >&2
+      exit 1
+    }
+    original_dns="$(resolvectl dns "$dns_link" | sed 's/^[^:]*:[[:space:]]*//')"
+    restore_link_dns() {
+      if [ -n "${original_dns//[[:space:]]/}" ]; then
+        # The value originates from resolvectl and consists only of DNS server addresses.
+        # shellcheck disable=SC2086
+        resolvectl dns "$dns_link" $original_dns
+      else
+        resolvectl dns "$dns_link" ""
+      fi
+    }
+    trap restore_link_dns EXIT
+
+    # Exact positive grant: SetLinkDNS is allowed for the dedicated daemon account.
+    runuser -u irp -- resolvectl dns "$dns_link" 127.0.0.1
+    resolvectl dns "$dns_link" | grep -Fq '127.0.0.1' || {
+      echo "FAIL  User=irp SetLinkDNS was not reflected on $dns_link by systemd-resolved" >&2
+      exit 1
+    }
+
+    # Negative grants: the same account must not configure domains or use broad RevertLink.
+    if runuser -u irp -- resolvectl domain "$dns_link" irp-acceptance.invalid >/dev/null 2>&1; then
+      echo 'FAIL  User=irp unexpectedly received SetLinkDomains permission' >&2
+      exit 1
+    fi
+    if runuser -u irp -- resolvectl revert "$dns_link" >/dev/null 2>&1; then
+      echo 'FAIL  User=irp unexpectedly received broad RevertLink permission' >&2
+      exit 1
+    fi
+    echo "PASS  User=irp can set per-link DNS servers on $dns_link, but cannot set domains or revert all link settings"
+  ) || fail 'real systemd-resolved / Polkit DNS authorization test failed'
 else
   install -d -o irp -g irp -m 0700 /run/irp
   runuser -u irp -- env IRP_STATE_DIR=/var/lib/irp IRP_CONTROL_SOCKET=/run/irp/irp.sock \
@@ -483,6 +546,14 @@ if [ "$SYSTEMD" = 1 ]; then
 fi
 pass 'remove and reinstall leave no broken paths'
 
-dpkg --purge irp-daemon
-rm -rf "$WORK"
-echo "ALL CHECKS PASSED (systemd verified: $([ "$SYSTEMD" = 1 ] && echo yes || echo NO))"
+
+echo '== purge'
+dpkg -P irp-daemon || fail 'dpkg -P failed'
+[ ! -e "$ENV_FILE" ] || fail 'irp.env still present after purge'
+[ ! -e /var/lib/irp ] || fail '/var/lib/irp still present after purge'
+[ ! -e /usr/lib/irp ] || fail '/usr/lib/irp still present after purge'
+getent passwd irp >/dev/null && fail 'irp user still present after purge'
+getent group irp >/dev/null && fail 'irp group still present after purge'
+pass 'purged; user, group, state and configuration removed'
+
+echo '== all acceptance checks passed'

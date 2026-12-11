@@ -103,6 +103,22 @@ Under the shipped unit (`User=irp`), DNS write is never granted and appears in `
 
 Mutation authority is exclusively `@irp/resilience-runtime` + `PrivilegedMutationBoundary`. The CLI and control socket can only request safe/simulation cycles; live mutation cannot be enabled from the socket.
 
+## Optional: cloud command channel
+
+Off by default. When enabled, the daemon **polls** the IRP control plane for commands queued by an administrator; it never opens a listening port for them. Each command becomes a call on the same control port as the local `irp` socket, so `ResilienceRuntime` stays the only authority and the daemon's own live-mutation and authorization settings still decide whether anything changes.
+
+Allowed commands: `report-status` (returns runtime health), `refresh-probes` (one safe-mode cycle) and `revert-gateway` (the operator revert for one gateway). Anything else is reported back as failed and is never run.
+
+1. An administrator enrolls the device with the `commands.pull` scope (`POST /api/v1/auth/remote/devices/enroll`). Devices enrolled without it cannot receive commands.
+2. Install the device secret as a root-only systemd credential, never in `irp.env`:
+   `sudo install -m 0600 /dev/stdin /etc/credstore/irp-cloud-device-secret` (paste the secret, then end input).
+3. Add to `/etc/irp/irp.env`: `IRP_CLOUD_API_URL=https://<api host>`, `IRP_CLOUD_CREDENTIAL_ID=<credential id>`, optional `IRP_CLOUD_POLL_INTERVAL_SECONDS` (10-300, default 30). `http` is accepted only for loopback.
+4. `sudo systemctl restart irp-daemon` and check `journalctl -u irp-daemon` for `cloud command channel enabled`. A configuration problem is logged as `cloud command channel disabled` and the daemon keeps running without it.
+
+Delivery behavior: the control plane delivers at least once, so the daemon makes execution happen once per command id. It records each outcome in `/var/lib/irp/cloud-commands.json` (mode 0600, last 64 commands or 24 hours) *before* acknowledging. A command that is delivered again after a lost acknowledgement, a dropped connection, a lease expiry or a daemon restart is acknowledged with the recorded outcome and is not run again. A command whose expiry has passed is never run and is reported as failed. An access token that stops working is renewed once; if the device secret itself is refused (for example the device was revoked), nothing runs and the daemon retries with a backoff of up to five minutes, logging `cloud command poll failed`. If the journal file is unreadable the daemon starts with an empty one and logs it.
+
+Evidence level: unit tests with a stand-in API for the failure cases, and a manual end-to-end run of the real API routes on real PostgreSQL against the real built daemon process (report-status and refresh-probes succeeded, revert-gateway was refused by the runtime with "gateway selection is not configured" and reported as failed, a `kill -9` restart was served by the new process, and a revoked device was refused and stopped). That run was not automated in CI. It has not run against the production API, a configured real gateway through this channel, or hardware.
+
 ## MPTCP readiness diagnostics
 
 The daemon's existing read-only `GET /v1/topology` response includes an `mptcp` object on Linux. It reports kernel support and enablement, the selected path manager and scheduler, configured endpoints, and kernel subflow/address limits. This evidence is also collected by the canonical runtime.
@@ -113,9 +129,9 @@ The MPTCP observer does not change sysctls or endpoint entries. It deliberately 
 
 - Linux MPTCP is currently observed, not automatically configured or enforced for all applications.
 - DNS write under `User=irp` is disabled by design.
-- No production soak evidence yet (Linux runtime soak #323).
-- PostgreSQL stores exist but production deployment evidence is incomplete (#410/#411).
-- exact-SHA CI / release-gate evidence is still pending for phases 94–150.
+- The packaged-daemon soak, including opt-in controlled failback, passed on main SHA `40df8cc` in isolated network namespaces (6/6 failovers and 12/12 failback checks); no physical-host or hardware soak has been recorded yet (#323).
+- PostgreSQL-backed API repositories and real-PostgreSQL integration tests exist in source (#410), and the exact-SHA `Validate repository` CI job passed with migrations/drift checks. Production database provisioning, backups and restore evidence remain separate infrastructure work (#411).
+- Re-check exact-SHA CI and physical-device acceptance for any later main commit before making a release claim.
 - This is a prerelease. Do not treat it as production-certified.
 
 ## Uninstall
@@ -145,9 +161,9 @@ The script is non-destructive. A successful exit means the systemd unit, host-au
 
 These are listed so an operator is not surprised:
 
-- Linux runtime soak / external validation evidence remains open (#323).
-- PostgreSQL production deployment evidence remains open (#410 / #411).
-- exact-SHA CI cleanliness for the full release gate is still pending.
+- Physical Debian 13 device acceptance and a real host soak remain open (#323); the automated package soak passed but is namespace-only.
+- #410's PostgreSQL repository implementation and integration-test path passed in exact-SHA CI. Production database infrastructure and restore evidence remain open separately under #411.
+- Exact-SHA Linux CI, repository validation and the Linux Daemon Package workflow all passed on main `40df8ccdd2f8545007a1049d3412df703cbeed70`; re-check a newer main before release.
 - DNS write remains intentionally disabled under the non-root `User=irp` unit (requires root or an explicit polkit path that is not shipped).
 - Full production certification / Phase 150 evidence is open.
 

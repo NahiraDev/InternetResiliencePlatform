@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   DEFAULT_REMOTE_CLIENT_SCOPES,
+  REMOTE_CLIENT_SCOPE_SET,
   validateRemoteClientScopes,
   JwtService,
   RbacAuthorization,
@@ -15,7 +16,7 @@ import {
 } from './remote-client-store.js';
 
 const devicePlatform = z.enum(['android', 'ios', 'linux', 'macos', 'windows', 'unknown']);
-const scopesSchema = z.array(z.string()).max(DEFAULT_REMOTE_CLIENT_SCOPES.length);
+const scopesSchema = z.array(z.string()).max(REMOTE_CLIENT_SCOPE_SET.size);
 
 const enrollmentSchema = z.object({
   deviceId: z.string().min(1).max(128).optional(),
