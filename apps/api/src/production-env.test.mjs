@@ -3,7 +3,8 @@ import { URL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { validateProductionApiEnvironment } from '../../../scripts/validate-production-api-env.mjs';
 
-const testCaPem = '-----BEGIN CERTIFICATE-----\nMIIBtestonlynotarealcertificate\n-----END CERTIFICATE-----';
+const testCaPem = readFileSync(new URL('../../../packages/database/src/fixtures/test-ca.pem', import.meta.url), 'utf8').trim();
+const testLeafPem = readFileSync(new URL('../../../packages/database/src/fixtures/test-leaf.pem', import.meta.url), 'utf8').trim();
 
 const productionEnv = {
   VERCEL: '1',
@@ -94,6 +95,20 @@ describe('Vercel production API environment preflight', () => {
       ...productionEnv,
       DATABASE_CA_CERT: 'not-a-certificate',
     })).toThrow(/DATABASE_CA_CERT must contain a PEM certificate/);
+  });
+
+  it('rejects malformed X.509 data even when PEM markers are present', () => {
+    expect(() => validateProductionApiEnvironment({
+      ...productionEnv,
+      DATABASE_CA_CERT: '-----BEGIN CERTIFICATE-----\\nnot-a-real-certificate\\n-----END CERTIFICATE-----',
+    })).toThrow(/valid X.509 CA certificates/);
+  });
+
+  it('rejects a valid X.509 leaf certificate that is not a CA', () => {
+    expect(() => validateProductionApiEnvironment({
+      ...productionEnv,
+      DATABASE_CA_CERT: testLeafPem,
+    })).toThrow(/valid X.509 CA certificates/);
   });
 
   it('accepts a PEM stored with escaped newlines', () => {

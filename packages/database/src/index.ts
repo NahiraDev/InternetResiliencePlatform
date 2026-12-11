@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { normalizeAndValidateCaCertificate } from './ca-certificate.mjs';
 
 export type DatabaseClient = {
   $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>;
@@ -74,11 +75,7 @@ export const resolvePostgresConnection = (
 ): PostgresConnectionConfig => {
   const rawCa = env.DATABASE_CA_CERT?.trim();
   if (!rawCa) return { connectionString: databaseUrl };
-  // Dashboards often store multi-line values with literal "\n" sequences.
-  const ca = rawCa.includes('\\n') ? rawCa.replace(/\\n/g, '\n') : rawCa;
-  if (!/-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(ca)) {
-    throw new Error('DATABASE_CA_CERT must contain a PEM certificate (-----BEGIN CERTIFICATE----- ...).');
-  }
+  const ca = normalizeAndValidateCaCertificate(rawCa);
   let url: URL;
   try {
     url = new URL(databaseUrl);

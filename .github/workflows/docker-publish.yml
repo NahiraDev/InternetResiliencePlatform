@@ -152,16 +152,20 @@ jobs:
           printf 'Scanned digest: %s\n' "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report Trivy findings
-        # Diagnostics only: the scan step above remains the fail-closed gate. Without this the
-        # HIGH/CRITICAL findings exist only inside the JSON artifact and the failing log shows none.
+        # Diagnostics only: a reporting/rendering failure must not mask a successful scan or
+        # prevent Cosign from signing. The scan step above remains the only fail-closed gate.
         if: always()
+        continue-on-error: true
         run: |
-          set -euo pipefail
+          set -uo pipefail
           if [ ! -s /tmp/trivy-scan.json ]; then
             echo 'No Trivy result to report.'
             exit 0
           fi
-          trivy convert --format table --severity HIGH,CRITICAL /tmp/trivy-scan.json | tee /tmp/trivy-scan.txt
+          if ! trivy convert --format table --severity HIGH,CRITICAL /tmp/trivy-scan.json | tee /tmp/trivy-scan.txt; then
+            echo 'Trivy report rendering failed; the JSON scan artifact is retained.'
+            exit 0
+          fi
           {
             echo '### Trivy HIGH/CRITICAL findings'
             echo '```'
