@@ -50,7 +50,10 @@ describe('Linux networking configuration', () => {
 
 describe('Linux gateway composition', () => {
   const compose = () => {
-    const networking = readLinuxNetworkingEnvironment({ ...tunnelEnvironment(), ...selectionEnvironment });
+    const networking = readLinuxNetworkingEnvironment({
+      ...tunnelEnvironment(),
+      ...selectionEnvironment,
+    });
     expect(networking.errors).toEqual([]);
     return createLinuxNetworkControlPlane({
       registerStarlink: false,
@@ -68,6 +71,28 @@ describe('Linux gateway composition', () => {
       'linux-gateway-egress',
     ]);
     expect(composed.mptcp.id).toBe('linux-mptcp');
+  });
+
+  it('enforces capacity admission when an evidence file is configured, and says why it refuses', async () => {
+    const networking = readLinuxNetworkingEnvironment({
+      ...tunnelEnvironment(),
+      ...selectionEnvironment,
+      IRP_GATEWAY_CAPACITY_EVIDENCE_FILE: join(temp(), 'missing-capacity.json'),
+    });
+    expect(networking.errors).toEqual([]);
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      wireGuard: networking.wireGuard!,
+      gatewaySelection: networking.gatewaySelection!,
+    });
+    const status = await composed.gatewayPlane!.status();
+    expect(status.capacityAdmission).toMatchObject({ enforced: true });
+  });
+
+  it('does not enforce capacity admission without an evidence file', async () => {
+    expect((await compose().gatewayPlane!.status()).capacityAdmission).toMatchObject({
+      enforced: false,
+    });
   });
 
   it('gives no second path to connect the tunnel gateway selection owns', async () => {
@@ -116,6 +141,8 @@ describe('a gateway record without gateway configuration', () => {
     const composed = createLinuxNetworkControlPlane({ registerStarlink: false, stateDirectory });
     const report = await composed.recover({ recoverRoutes: false, allowGatewayMutation: true });
     expect(report.gateway).toMatchObject({ outcome: 'pending', gatewayId: 'linux-host:eth0' });
-    expect(new FileGatewayTransactionStore(join(stateDirectory, 'gateway-transaction.json')).read()).toBeDefined();
+    expect(
+      new FileGatewayTransactionStore(join(stateDirectory, 'gateway-transaction.json')).read(),
+    ).toBeDefined();
   });
 });

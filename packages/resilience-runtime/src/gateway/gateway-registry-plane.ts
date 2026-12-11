@@ -1,7 +1,11 @@
 import type { ConnectivityHealth, ConnectivityManager, ConnectivitySource } from '@irp/connectivity';
 import {
+  evaluateGatewayCapacityAdmission,
   InMemoryGatewayRegistry,
   selectGateway,
+  type GatewayCapacityAdmission,
+  type GatewayCapacityRefusalCode,
+  type GatewayServiceCapacityProfile,
   type GatewayAddressFamily,
   type GatewayCapabilities,
   type GatewayCapacity,
@@ -93,8 +97,51 @@ export interface GatewayUnderlay {
   hostRouteInterface(address: string): Promise<string | undefined>;
 }
 
+/**
+ * What the evidence source says about one gateway right now: the profile the provider or operator
+ * published, or the exact reason none can be read. It is never a default.
+ */
+export type GatewayCapacityEvidence =
+  | { readonly profile: GatewayServiceCapacityProfile }
+  | { readonly unavailable: string };
+
+/**
+ * Where fresh service-capacity evidence comes from (a host-held feed written by the provider or
+ * operator). When configured, a gateway is a candidate and may be established only while this
+ * evidence is fresh and the canonical admission rule accepts it.
+ */
+export interface GatewayCapacityAdmissionOptions {
+  evidenceFor(gatewayId: string): GatewayCapacityEvidence;
+  maxEvidenceAgeMs?: number;
+  now?: () => Date;
+}
+
+/** One gateway's admission verdict, as reported in status. Never contains credential material. */
+export interface GatewayCapacityVerdict {
+  readonly gatewayId: string;
+  readonly admitted: boolean;
+  readonly code?: GatewayCapacityRefusalCode;
+  readonly reason?: string;
+  readonly offer?: {
+    readonly offerId: string;
+    readonly providerId: string;
+    readonly region: string;
+    readonly throughputClassMbps: number;
+    readonly quotaBytes: number;
+    readonly validatedAt: string;
+    readonly expiresAt: string;
+    readonly evidenceSource: string;
+    readonly termsRef: string;
+  };
+}
+
 export interface GatewayRegistrySelectionPlaneOptions {
   enabled?: boolean;
+  /**
+   * Requires fresh capacity evidence for every candidate and establishment. Without it, gateways
+   * are admitted on operator trust alone and status says so; nothing is inferred.
+   */
+  capacityAdmission?: GatewayCapacityAdmissionOptions;
   /**
    * With an underlay, the tunnel's own packets are pinned to the selected source, so that several
    * uplinks can reach one endpoint and a failed one can be left.
@@ -207,6 +254,13 @@ export interface GatewayPlaneStatus {
     readonly reason?: string;
   };
   readonly unaddressableSources: Readonly<Record<string, string>>;
+  /**
+   * Whether capacity evidence gates selection and establishment, and each gateway's verdict.
+   * Inventory and availability for the control surface; read-only.
+   */
+  readonly capacityAdmission?:
+    | { readonly enforced: false; readonly note: string }
+    | { readonly enforced: true; readonly gateways: readonly GatewayCapacityVerdict[] };
   /** Set by an operator revert. Nothing is established while set. */
   readonly held?: { readonly gatewayId: string; readonly state: 'reverting' | 'held' };
   /** A recorded gateway that could not be reconciled. Nothing new is established while set. */
@@ -404,6 +458,101 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     return this.registry.list({ lifecycle: 'active', trust: 'trusted' });
   }
 
+  /**
+   * The canonical admission verdict for a gateway, or `undefined` when no evidence source is
+   * configured. Read-only apart from recording the evidence on the shared registry record.
+   */
+  private admission(gateway: GatewayMetadata): GatewayCapacityAdmission | undefined {
+    const config = this.options.capacityAdmission;
+    if (!config) return undefined;
+    const fleetManager = this.options.fleetManager;
+    if (!fleetManager)
+      return {
+        admitted: false,
+        gatewayId: gateway.id,
+        code: 'not-in-fleet',
+        reason: 'capacity admission is configured but no fleet manager is available',
+      };
+    const evidence = config.evidenceFor(gateway.id);
+    if ('unavailable' in evidence)
+      return {
+        admitted: false,
+        gatewayId: gateway.id,
+        code: 'no-capacity-evidence',
+        reason: evidence.unavailable,
+      };
+    // One inventory: the evidence is recorded on the registry record, not in a second list.
+    if (gateway.serviceCapacity?.validatedAt !== evidence.profile.validatedAt) {
+      try {
+        this.registry.update(gateway.id, { serviceCapacity: evidence.profile });
+      } catch (error) {
+        return {
+          admitted: false,
+          gatewayId: gateway.id,
+          code: 'evidence-invalid',
+          reason: `capacity evidence was rejected by the registry: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    }
+    return evaluateGatewayCapacityAdmission(this.registry.get(gateway.id) ?? gateway, {
+      now: (config.now ?? (() => new Date()))(),
+      ...(config.maxEvidenceAgeMs === undefined ? {} : { maxEvidenceAgeMs: config.maxEvidenceAgeMs }),
+      fleetManager,
+      profile: evidence.profile,
+      ownReservedUnits: this.applications.has(gateway.id) ? 1 : 0,
+    });
+  }
+
+  /**
+   * Trusted gateways that may currently be candidates. The gateway this host already holds stays
+   * a candidate whatever its evidence says: expiry is reported in status, never a silent teardown.
+   */
+  private admittedGateways(): readonly GatewayMetadata[] {
+    return this.gateways().filter((gateway) => {
+      if (this.applications.has(gateway.id)) return true;
+      return this.admission(gateway)?.admitted !== false;
+    });
+  }
+
+  private capacityStatus(): NonNullable<GatewayPlaneStatus['capacityAdmission']> {
+    if (!this.options.capacityAdmission)
+      return {
+        enforced: false,
+        note: 'no capacity evidence source is configured; gateways are admitted on operator trust alone',
+      };
+    const verdicts: GatewayCapacityVerdict[] = [];
+    for (const gateway of this.registry.list()) {
+      const verdict = this.admission(gateway);
+      if (!verdict) continue;
+      if (verdict.admitted) {
+        const { offer } = verdict;
+        verdicts.push({
+          gatewayId: gateway.id,
+          admitted: true,
+          offer: {
+            offerId: offer.offerId,
+            providerId: offer.providerId,
+            region: offer.region,
+            throughputClassMbps: offer.throughputClassMbps,
+            quotaBytes: offer.quotaBytes,
+            validatedAt: offer.validatedAt,
+            expiresAt: offer.expiresAt,
+            evidenceSource: String(offer.providerMetadata.evidenceSource ?? ''),
+            termsRef: offer.termsRef,
+          },
+        });
+      } else {
+        verdicts.push({
+          gatewayId: gateway.id,
+          admitted: false,
+          code: verdict.code,
+          reason: verdict.reason,
+        });
+      }
+    }
+    return { enforced: true, gateways: verdicts };
+  }
+
   /** Sources that could not be registered because no real endpoint is known for them. */
   unaddressableSources(): Readonly<Record<string, string>> {
     return Object.fromEntries(this.unaddressable);
@@ -538,7 +687,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         candidates: [],
       };
     }
-    const gateways = this.gateways();
+    const gateways = this.admittedGateways();
     if (gateways.length === 0) {
       this.selectedGatewayId = undefined;
       return {
@@ -835,6 +984,16 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   }
 
   private noGatewayReason(): string {
+    const refused = this.gateways()
+      .map((gateway) => this.admission(gateway))
+      .filter((verdict): verdict is Extract<GatewayCapacityAdmission, { admitted: false }> =>
+        verdict?.admitted === false,
+      );
+    if (refused.length > 0)
+      return (
+        `${refused.length} trusted gateway(s) exist but capacity admission refused them: ` +
+        refused.map((verdict) => `${verdict.gatewayId}: ${verdict.reason}`).join('; ')
+      );
     const pending = this.registry.list({ trust: 'pending' });
     const unaddressable = this.unaddressable.size;
     if (pending.length > 0) {
@@ -1016,6 +1175,12 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         // If reuse failed, rollback the existing application (releases capacity once)
         await this.revertOlder(gatewayId, gatewayId);
       }
+      // Fail closed on capacity evidence before anything is reverted, reserved or changed.
+      const admission = this.admission(gateway);
+      if (admission && !admission.admitted)
+        throw new Error(
+          `Gateway ${gatewayId} cannot be established: capacity admission refused (${admission.code}): ${admission.reason}`,
+        );
       // There is one managed tunnel: another established gateway is reverted before this one
       // is built, and a failed revert stops here rather than stacking a second change on it.
       for (const otherId of [...this.applications.keys()]) {
@@ -2237,6 +2402,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       ...(application?.committed ? { committedGatewayId: application.gatewayId } : {}),
       ...(evidence ? { lastVerification: evidence } : {}),
       unaddressableSources: this.unaddressableSources(),
+      capacityAdmission: this.capacityStatus(),
       ...(this.unreconciled ? { unreconciled: this.unreconciled } : {}),
       ...this.holdStatus(),
     };

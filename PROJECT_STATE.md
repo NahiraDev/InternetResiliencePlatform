@@ -119,6 +119,8 @@ The following statements describe source and automated test/CI evidence present 
 
 Issue #463 remains OPEN. PR #576 removed synthetic shared-capacity behavior and established strict admission/verification boundaries; it did **not** deliver a real provider integration or a complete user-facing one-click provisioning flow. Its acceptance gates must remain open until actual source, runtime consumer and external outcome evidence exist.
 
+On branch `feat/capacity-admission-gateway-plane` (unmerged), the canonical gateway selection plane gained fail-closed capacity admission driven by host-held evidence (`IRP_GATEWAY_CAPACITY_EVIDENCE_FILE`), using one admission rule shared with `SharedInfrastructureAdapter`; the plane stays the only reserver. Still missing for #463: tenant entitlement/allocation on the device, throughput verification, real byte metering and a durable allocation ledger, automatic replacement on evidence expiry or quota exhaustion, and a real authorized provider supplying evidence with external egress verified on Debian 13. Tests use a real registry and fleet with test-double tunnel, routing and probe; no production egress is claimed.
+
 The historical roadmap's phase status labels must not override this table. Re-audit current code before changing any status.
 
 ## 5. Safe operating assumptions

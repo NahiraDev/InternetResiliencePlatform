@@ -13,7 +13,6 @@ import {
   assertCapacityOffer,
   assertEntitlement,
   canEntitlementSatisfy,
-  isCapacityOfferFresh,
   type AcquisitionAdapter,
   type AcquisitionResult,
   type Allocation,
@@ -24,20 +23,21 @@ import {
   type TunnelConfig,
   type VerificationResult,
 } from './capacity-contracts.js';
+import {
+  assertEvidenceAgeBounds,
+  buildGatewayCapacityOffer,
+  DEFAULT_MAX_CAPACITY_EVIDENCE_AGE_MS,
+  evaluateGatewayCapacityAdmission,
+  SUPPORTED_CAPACITY_TUNNEL_PROTOCOLS,
+} from './capacity-admission.js';
 import type {
   GatewayFleetManager,
   GatewayMetadata,
   GatewayRegistry,
 } from './index.js';
 
-const SUPPORTED_TUNNEL_PROTOCOLS = new Set<TunnelConfig['protocol']>([
-  'wireguard',
-  'openvpn',
-  'ipsec',
-  'custom',
-]);
-
-const DEFAULT_MAX_EVIDENCE_AGE_MS = 5 * 60 * 1000;
+const SUPPORTED_TUNNEL_PROTOCOLS = SUPPORTED_CAPACITY_TUNNEL_PROTOCOLS;
+const DEFAULT_MAX_EVIDENCE_AGE_MS = DEFAULT_MAX_CAPACITY_EVIDENCE_AGE_MS;
 
 export interface SharedInfrastructureVerificationContext {
   readonly acquisitionId: string;
@@ -96,67 +96,18 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
     this.adapterId = config.adapterId;
     this.authorizedGatewayIds = [...config.authorizedGatewayIds];
     this.maxEvidenceAgeMs = config.maxEvidenceAgeMs ?? DEFAULT_MAX_EVIDENCE_AGE_MS;
-    if (
-      !Number.isInteger(this.maxEvidenceAgeMs) ||
-      this.maxEvidenceAgeMs < 1_000 ||
-      this.maxEvidenceAgeMs > 24 * 60 * 60 * 1000
-    ) {
-      throw new RangeError('maxEvidenceAgeMs must be between 1000 and 86400000');
-    }
+    assertEvidenceAgeBounds(this.maxEvidenceAgeMs);
     this.now = config.now ?? (() => new Date());
   }
 
   /** Build a fresh offer from registry evidence without asserting spare capacity. */
   private offerFromGateway(gateway: GatewayMetadata, now: Date): CapacityOffer | undefined {
-    const providerId = gateway.providerId?.trim();
-    const profile = gateway.serviceCapacity;
-    const tunnel = gateway.tunnel;
-    if (!providerId || !profile || !tunnel?.credentialRef?.trim())
-      return undefined;
-    if (!SUPPORTED_TUNNEL_PROTOCOLS.has(tunnel.protocol as TunnelConfig['protocol']))
-      return undefined;
-
-    const nowMs = now.getTime();
-    const validatedAt = Date.parse(profile.validatedAt);
-    const expiresAt = Date.parse(profile.expiresAt);
-    if (
-      !Number.isFinite(validatedAt) ||
-      !Number.isFinite(expiresAt) ||
-      validatedAt > nowMs + 30_000 ||
-      nowMs - validatedAt > this.maxEvidenceAgeMs ||
-      expiresAt <= nowMs
-    ) return undefined;
-
-    const offer: CapacityOffer = {
-      offerId: `${gateway.id}:${profile.validatedAt}`,
-      providerId,
-      region: profile.region,
-      ...(gateway.countryCode ? { countryCode: gateway.countryCode } : {}),
+    const built = buildGatewayCapacityOffer(gateway, {
+      now,
+      maxEvidenceAgeMs: this.maxEvidenceAgeMs,
       model: this.model,
-      protocols: [tunnel.protocol],
-      throughputClassMbps: profile.throughputClassMbps,
-      ...(profile.burstThroughputMbps === undefined
-        ? {}
-        : { burstThroughputMbps: profile.burstThroughputMbps }),
-      quotaBytes: profile.quotaBytes,
-      expiresAt: profile.expiresAt,
-      termsRef: profile.termsRef,
-      trust: profile.trustScore,
-      failureDomain: profile.failureDomain,
-      entitlementScope: profile.entitlementScope,
-      validatedAt: profile.validatedAt,
-      providerMetadata: {
-        gatewayId: gateway.id,
-        evidenceRef: profile.evidenceRef,
-        evidenceSource: profile.evidenceSource,
-      },
-    };
-    try {
-      assertCapacityOffer(offer, now);
-    } catch {
-      return undefined;
-    }
-    return isCapacityOfferFresh(offer, now) ? offer : undefined;
+    });
+    return built.admitted ? built.offer : undefined;
   }
 
   /**
@@ -171,18 +122,16 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
     const offers: CapacityOffer[] = [];
     for (const gatewayId of this.authorizedGatewayIds) {
       const gateway = this.config.registry.get(gatewayId);
-      if (!gateway || gateway.lifecycle !== 'active' || gateway.trust !== 'trusted') continue;
-
-      const offer = this.offerFromGateway(gateway, now);
-      if (!offer || (region !== undefined && offer.region !== region)) continue;
-
-      const fleet = this.config.fleetManager.get(gatewayId);
-      if (
-        !fleet ||
-        fleet.desiredState !== 'active' ||
-        this.config.fleetManager.isUnderMaintenance(gatewayId, now) ||
-        fleet.capacity.limit <= fleet.capacity.allocated + fleet.capacity.reserved
-      ) continue;
+      if (!gateway) continue;
+      const admission = evaluateGatewayCapacityAdmission(gateway, {
+        now,
+        maxEvidenceAgeMs: this.maxEvidenceAgeMs,
+        model: this.model,
+        fleetManager: this.config.fleetManager,
+      });
+      if (!admission.admitted) continue;
+      const offer = admission.offer;
+      if (region !== undefined && offer.region !== region) continue;
 
       offers.push(offer);
     }

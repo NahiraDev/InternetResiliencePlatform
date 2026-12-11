@@ -24,7 +24,7 @@ import {
   LinuxUplinkFailover,
 } from './linux-uplink-failover.js';
 import { isIP } from 'node:net';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { ConnectivityManager } from '@irp/connectivity';
 import { InMemoryGatewayFleetManager, InMemoryGatewayRegistry } from '@irp/gateway-registry';
 import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
@@ -51,6 +51,7 @@ import {
   type LinuxWireGuardIntegrationDependencies,
 } from './linux-wireguard.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
+import { createFileCapacityEvidenceSource } from './linux-capacity-evidence.js';
 
 export interface LinuxGatewaySelectionOptions {
   /** The WireGuard integration that carries gateway traffic. */
@@ -71,6 +72,13 @@ export interface LinuxGatewaySelectionOptions {
   readonly destinationTimeoutMs?: number;
   /** Durable state root. With it, an establishment can be recovered after a restart. */
   readonly stateDirectory?: string;
+  /**
+   * Host-held capacity evidence published by the provider or operator. When set, a gateway is a
+   * candidate and may be established only while that evidence is fresh (see linux-capacity-evidence).
+   */
+  readonly capacityEvidenceFile?: string;
+  /** Freshness window for the evidence; the canonical default applies when unset. */
+  readonly capacityMaxEvidenceAgeMs?: number;
 }
 
 export const GATEWAY_TRANSACTION_FILE = 'gateway-transaction.json';
@@ -80,6 +88,8 @@ export interface LinuxGatewaySelectionEnvironment {
   readonly IRP_GATEWAY_TRUSTED_SOURCE_IDS?: string;
   readonly IRP_GATEWAY_DESTINATION_HOST?: string;
   readonly IRP_GATEWAY_DESTINATION_PORT?: string;
+  readonly IRP_GATEWAY_CAPACITY_EVIDENCE_FILE?: string;
+  readonly IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS?: string;
 }
 
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
@@ -195,6 +205,16 @@ export function createLinuxGatewaySelectionPlane(
         }
       : {}),
     endpointResolver: createLinuxGatewayEndpointResolver(configuration),
+    ...(options.capacityEvidenceFile
+      ? {
+          capacityAdmission: {
+            evidenceFor: createFileCapacityEvidenceSource(options.capacityEvidenceFile),
+            ...(options.capacityMaxEvidenceAgeMs === undefined
+              ? {}
+              : { maxEvidenceAgeMs: options.capacityMaxEvidenceAgeMs }),
+          },
+        }
+      : {}),
     trustedGatewayIds: [...trustedSourceIds],
     tunnelControlPlane: tunnel.controlPlane,
     ...(options.routing ? { routing: options.routing } : {}),
@@ -218,6 +238,8 @@ export function readLinuxGatewaySelectionEnvironment(
   readonly enabled: boolean;
   readonly trustedSourceIds: readonly string[];
   readonly destination: RoutingDestination | undefined;
+  readonly capacityEvidenceFile: string | undefined;
+  readonly capacityMaxEvidenceAgeMs: number | undefined;
 } {
   const enabled = TRUE_VALUES.has((env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase());
   const trustedSourceIds = (env.IRP_GATEWAY_TRUSTED_SOURCE_IDS ?? '')
@@ -228,7 +250,27 @@ export function readLinuxGatewaySelectionEnvironment(
     env.IRP_GATEWAY_DESTINATION_HOST,
     env.IRP_GATEWAY_DESTINATION_PORT,
   );
-  return { enabled, trustedSourceIds, destination };
+  const capacityEvidenceFile = env.IRP_GATEWAY_CAPACITY_EVIDENCE_FILE?.trim() || undefined;
+  if (capacityEvidenceFile !== undefined && !isAbsolute(capacityEvidenceFile))
+    throw new Error('IRP_GATEWAY_CAPACITY_EVIDENCE_FILE must be an absolute path');
+  const maxAgeSeconds = positiveInteger(
+    'IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS',
+    env.IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS,
+    86_400,
+  );
+  if (maxAgeSeconds !== undefined && maxAgeSeconds < 1)
+    throw new Error('IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS must be at least 1');
+  if (maxAgeSeconds !== undefined && capacityEvidenceFile === undefined)
+    throw new Error(
+      'IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS requires IRP_GATEWAY_CAPACITY_EVIDENCE_FILE',
+    );
+  return {
+    enabled,
+    trustedSourceIds,
+    destination,
+    capacityEvidenceFile,
+    capacityMaxEvidenceAgeMs: maxAgeSeconds === undefined ? undefined : maxAgeSeconds * 1000,
+  };
 }
 
 /** Operator configuration of local uplink failover; see `IRP_UPLINK_FAILOVER_*`. */
@@ -328,6 +370,8 @@ export interface LinuxNetworkingEnvironment {
   readonly gatewaySelection?: {
     readonly trustedSourceIds: readonly string[];
     readonly destination: RoutingDestination;
+    readonly capacityEvidenceFile?: string;
+    readonly capacityMaxEvidenceAgeMs?: number;
   };
   /** The operator asked for gateway selection, whether or not it could be configured. */
   readonly gatewaySelectionRequested?: boolean;
@@ -359,6 +403,10 @@ export function readLinuxNetworkingEnvironment(
   );
   try {
     const selection = readLinuxGatewaySelectionEnvironment(env);
+    if (!selection.enabled && selection.capacityEvidenceFile)
+      errors.push(
+        'gateway capacity evidence: IRP_GATEWAY_CAPACITY_EVIDENCE_FILE requires IRP_GATEWAY_SELECTION_ENABLED=1',
+      );
     if (selection.enabled) {
       const missing = [
         ...(wireGuard ? [] : ['a valid WireGuard configuration (IRP_TUNNEL_ENABLED=1)']),
@@ -372,6 +420,12 @@ export function readLinuxNetworkingEnvironment(
         gatewaySelection = {
           trustedSourceIds: selection.trustedSourceIds,
           destination: selection.destination!,
+          ...(selection.capacityEvidenceFile
+            ? { capacityEvidenceFile: selection.capacityEvidenceFile }
+            : {}),
+          ...(selection.capacityMaxEvidenceAgeMs === undefined
+            ? {}
+            : { capacityMaxEvidenceAgeMs: selection.capacityMaxEvidenceAgeMs }),
         };
     }
   } catch (error) {
