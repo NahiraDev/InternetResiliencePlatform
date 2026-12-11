@@ -94,7 +94,7 @@ describe('Vercel production API environment preflight', () => {
     expect(() => validateProductionApiEnvironment({
       ...productionEnv,
       DATABASE_CA_CERT: 'not-a-certificate',
-    })).toThrow(/DATABASE_CA_CERT must contain a PEM certificate/);
+    })).toThrow(/valid X.509 CA certificates/);
   });
 
   it('rejects malformed X.509 data even when PEM markers are present', () => {
