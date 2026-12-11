@@ -60,26 +60,26 @@ test('policy is enforced before pushing; provenance, SBOM, signing and digest re
     workflow.indexOf('Enforce developer-preview tag policy') <
       workflow.indexOf('Build and push Docker image'),
   );
-  assert.match(workflow, /node --test scripts\\/docker-publication-policy.test.mjs/);
-  assert.match(workflow, /node scripts\\/docker-publication-policy.mjs/);
+  assert.match(workflow, /node --test scripts\/docker-publication-policy.test.mjs/);
+  assert.match(workflow, /node scripts\/docker-publication-policy.mjs/);
   assert.match(workflow, /provenance: true/);
   assert.match(workflow, /sbom: true/);
-  assert.match(workflow, /cosign sign --yes "\\$\\{image_tag\\}@\\$\\{DIGEST\\}"/);
+  assert.match(workflow, /cosign sign --yes "\$\{image_tag\}@\$\{DIGEST\}"/);
   assert.match(workflow, /Signed image digest:/);
-  assert.match(workflow, /workflow_run\\.conclusion == 'success'/);
-  assert.match(workflow, /workflow_run\\.head_branch == 'main'/);
-  assert.match(workflow, /workflow_run\\.event == 'push'/);
+  assert.match(workflow, /workflow_run\.conclusion == 'success'/);
+  assert.match(workflow, /workflow_run\.head_branch == 'main'/);
+  assert.match(workflow, /workflow_run\.event == 'push'/);
 
   const scan = workflow
-    .split('      - name: Scan published image by immutable digest (fail-closed)\\n')[1]
-    .split('\\n      - name:')[0];
+    .split('      - name: Scan published image by immutable digest (fail-closed)\n')[1]
+    .split('\n      - name:')[0];
   const report = workflow
-    .split('      - name: Report Trivy findings\\n')[1]
-    .split('\\n      - name:')[0];
+    .split('      - name: Report Trivy findings\n')[1]
+    .split('\n      - name:')[0];
 
   assert.match(scan, /--exit-code 1/);
   assert.doesNotMatch(scan, /continue-on-error:/);
-  assert.match(report, /if: always\\(\\)/);
+  assert.match(report, /if: always\(\)/);
   assert.match(report, /continue-on-error: true/);
   assert.match(report, /Trivy report rendering failed/);
 });
