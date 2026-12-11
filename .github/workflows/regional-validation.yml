@@ -1,36 +1,41 @@
 name: Regional Validation
 
-# Intentionally isolated from the standard CI workflow.
-# This workflow must execute from a controlled regional vantage point.
-
+# Manual regional vantage probe. This is NOT part of the normal repository CI
+# gate: a missing external regional vantage point is an environmental validation
+# failure, not a source-code failure. The workflow never reports PASS without
+# explicit operator-supplied regional evidence and never silently falls back to
+# ubuntu-latest (which would falsely represent GitHub-hosted CI as a regional
+# vantage point).
 on:
   workflow_dispatch:
     inputs:
+      probe_url:
+        description: HTTPS regional probe endpoint URL
+        required: true
       expected_country:
-        description: Expected egress country code
+        description: Expected observed egress country code (default IR)
         required: false
         default: IR
-        type: string
-      probe_url:
-        description: HTTPS endpoint controlled by the operator that reports the runner egress IP and country
+      label:
+        description: Probe identity label for the evidence record
         required: false
-        default: ''
-        type: string
+        default: regional-vantage-probe
 
 permissions:
   contents: read
 
-env:
-  NODE_VERSION: '24'
-  PNPM_VERSION: '11.21.0'
+concurrency:
+  group: regional-validation
+  cancel-in-progress: false
 
 jobs:
-  regional-validation:
-    name: Regional evidence probe
-    # Never use GitHub-hosted ubuntu-latest for regional evidence.
-    # Configure an actual regional machine as a self-hosted runner with the `iran` label.
+  regional-vantage:
+    name: Regional vantage probe
+    # Self-hosted runner with the regional label so this job cannot silently
+    # fall back to ubuntu-latest (GitHub-hosted infrastructure would not be a
+    # regional vantage point).
     runs-on: [self-hosted, linux, iran]
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -38,45 +43,39 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: ${{ env.PNPM_VERSION }}
+          version: '11.21.0'
           run_install: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ env.NODE_VERSION }}
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
 
-      - name: Run regional probe
-        id: probe
+      - name: Run regional online test with explicit evidence
         env:
-          IRP_REGIONAL_PROBE_URL: ${{ inputs.probe_url || secrets.IRP_REGIONAL_PROBE_URL }}
-          IRP_EXPECTED_COUNTRY: ${{ inputs.expected_country }}
+          IRP_REGIONAL_PROBE_URL: ${{ github.event.inputs.probe_url }}
+          IRP_EXPECTED_COUNTRY: ${{ github.event.inputs.expected_country || 'IR' }}
+          IRP_REGIONAL_PROBE_LABEL: ${{ github.event.inputs.label }}
         run: |
-          set -o pipefail
-          node scripts/regional-online-test.mjs | tee regional-validation.json
-
-      - name: Publish regional result to step summary
-        if: always()
-        run: |
+          set -euo pipefail
+          node scripts/regional-online-test.mjs > /tmp/regional-result.json
+          rc=0
+          cat /tmp/regional-result.json
+          if ! grep -q '"status": "passed"' /tmp/regional-result.json; then
+            rc=2
+          fi
           {
-            echo '## Regional Validation Result'
-            echo
-            echo 'Runner: self-hosted regional vantage (`iran`)'
-            echo
-            echo '```json'
-            if [ -s regional-validation.json ]; then
-              cat regional-validation.json
-            else
-              echo '{"schemaVersion":1,"status":"no-result","error":"Regional probe produced no evidence file."}'
-            fi
-            echo '```'
+            printf '# Regional Validation Result\n\n'
+            printf '```\n%s\n```\n' "$(cat /tmp/regional-result.json)"
           } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
 
-      - name: Upload regional evidence
+      - name: Upload regional evidence artifact
         if: always()
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v4
         with:
-          name: regional-validation-${{ github.run_id }}
-          path: regional-validation.json
-          if-no-files-found: error
-          retention-days: 14
+          name: regional-validation-evidence
+          path: /tmp/regional-result.json
+          retention-days: 30

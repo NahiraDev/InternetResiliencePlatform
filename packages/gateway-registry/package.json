@@ -4,7 +4,23 @@
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "files": ["dist"],
+  "exports": {
+    ".": {
+      "vitest": {
+        "import": "./src/index.ts",
+        "types": "./src/index.ts"
+      },
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    },
+    "./src/*": {
+      "import": "./src/*",
+      "types": "./src/*"
+    }
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "pnpm -w exec tsc -p packages/gateway-registry/tsconfig.json",
     "lint": "pnpm -w exec eslint packages/gateway-registry",

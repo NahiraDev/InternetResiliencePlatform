@@ -175,7 +175,7 @@ export class DIContainer {
         d,
         scope,
       );
-    return d.factory(scope) as Promise<T>;
+    return (await d.factory(scope)) as T;
   }
   private async getOrCreate<T>(
     store: { get(k: string): unknown; set(k: string, v: unknown): void },
@@ -184,7 +184,7 @@ export class DIContainer {
     scope: ServiceScope,
   ): Promise<T> {
     const existing = store.get(key);
-    if (existing) return existing as T;
+    if (existing !== undefined) return existing as T;
     const created = await d.factory(scope);
     store.set(key, created);
     await d.onStart?.(created);
@@ -233,7 +233,6 @@ export class KernelRegistry {
 }
 
 export type EventPriority = 'low' | 'normal' | 'high' | 'critical';
-const priorityWeight: Record<EventPriority, number> = { low: 0, normal: 1, high: 2, critical: 3 };
 export interface KernelMessage<T = unknown> {
   id: string;
   type: 'command' | 'query' | 'event' | 'broadcast' | 'pipeline';
@@ -280,8 +279,7 @@ export class MessageBus {
     };
     if (full.persist) this.persisted.push(full);
     const handlers = [...(this.handlers.get(full.name) ?? []), ...(this.handlers.get('*') ?? [])];
-    const ordered = handlers.sort(() => priorityWeight[full.priority]);
-    return Promise.all(ordered.map((handler) => this.invoke(full, context, handler)));
+    return Promise.all(handlers.map((handler) => this.invoke(full, context, handler)));
   }
   async command<T, O>(
     name: string,
@@ -310,22 +308,25 @@ export class MessageBus {
     context: KernelContext,
     handler: MessageHandler,
   ): Promise<unknown> {
-    let i = -1;
-    const run = async (): Promise<unknown> => {
-      i += 1;
-      const mw = this.middleware[i];
-      return mw ? mw(message, run) : handler(message, context);
-    };
     while (message.attempts < message.maxAttempts) {
       if (message.cancelled || context.signal.aborted)
         throw new KernelError('MESSAGE_CANCELLED', `Message cancelled: ${message.name}`);
       try {
         message.attempts += 1;
+        let index = 0;
+        const run = async (): Promise<unknown> => {
+          const mw = this.middleware[index++];
+          return mw ? mw(message, run) : handler(message, context);
+        };
         return await run();
       } catch (error) {
         if (message.attempts >= message.maxAttempts) throw error;
       }
     }
+    throw new KernelError(
+      'MESSAGE_RETRY_EXHAUSTED',
+      `Message retry budget exhausted: ${message.name}`,
+    );
   }
 }
 
@@ -334,12 +335,19 @@ export class ResourceManager {
   private readonly tasks = new Map<string, AbortController>();
   limits = { maxWorkers: 4, maxTimers: 1000, maxMemoryBytes: 512 * 1024 * 1024 };
   timer(id: string, delayMs: number, fn: () => void): void {
+    this.cancelTimer(id);
     if (this.timers.size >= this.limits.maxTimers)
       throw new KernelError('RESOURCE_LIMIT', 'Timer limit exceeded');
-    this.cancelTimer(id);
-    this.timers.set(id, setTimeout(fn, delayMs));
+    this.timers.set(
+      id,
+      setTimeout(() => {
+        this.timers.delete(id);
+        fn();
+      }, delayMs),
+    );
   }
   task(id: string): AbortSignal {
+    this.tasks.get(id)?.abort();
     const controller = new AbortController();
     this.tasks.set(id, controller);
     return controller.signal;
@@ -421,8 +429,20 @@ export class ConfigurationStore {
   migrate(key: string, target: number): void {
     const cfg = this.versions.get(key);
     if (!cfg) throw new KernelError('CONFIG_NOT_FOUND', key);
+    if (!Number.isInteger(target) || target < cfg.schemaVersion)
+      throw new KernelError(
+        'CONFIG_MIGRATION_INVALID',
+        `Cannot migrate ${cfg.schemaVersion} -> ${target}`,
+      );
     let data: unknown = cfg.data;
-    for (let v = cfg.schemaVersion; v < target; v += 1) data = cfg.migrations[v]?.(data) ?? data;
+    for (let v = cfg.schemaVersion; v < target; v += 1) {
+      const migration = cfg.migrations[v];
+      if (!migration)
+        throw new KernelError('CONFIG_MIGRATION_MISSING', `Missing migration ${v} -> ${v + 1}`);
+      data = migration(data);
+    }
+    const errors = cfg.validate(data as never);
+    if (errors.length) throw new KernelError('CONFIG_INVALID', errors.join('; '));
     this.versions.set(key, { ...cfg, schemaVersion: target, data });
   }
   rollback(key: string, previous: VersionedConfiguration): void {
@@ -454,6 +474,36 @@ export interface WorkflowResult {
     durationMs: number;
   }[];
 }
+
+function createLinkedAbortController(
+  parent: AbortSignal,
+  timeoutMs?: number,
+  timeoutCode = 'TIMEOUT',
+): { controller: AbortController; cleanup: () => void; timedOut: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: NodeJS.Timeout | undefined;
+  const onAbort = () => controller.abort(parent.reason);
+  if (parent.aborted) controller.abort(parent.reason);
+  else parent.addEventListener('abort', onAbort, { once: true });
+  if (timeoutMs !== undefined) {
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0)
+      throw new KernelError('TIMEOUT_INVALID', `Invalid timeout: ${timeoutMs}`);
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new KernelError(timeoutCode, `Operation timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  }
+  return {
+    controller,
+    cleanup: () => {
+      parent.removeEventListener('abort', onAbort);
+      if (timer) clearTimeout(timer);
+    },
+    timedOut: () => timedOut,
+  };
+}
+
 export class WorkflowEngine {
   constructor(private readonly bus: MessageBus) {}
   async run(
@@ -462,23 +512,56 @@ export class WorkflowEngine {
     simulate = false,
   ): Promise<WorkflowResult> {
     const steps: WorkflowResult['steps'] = [];
-    for (const step of def.steps) {
-      const started = performance.now();
-      if (step.condition && !(await step.condition(context))) {
-        steps.push({ id: step.id, action: step.action, status: 'skipped', durationMs: 0 });
-        continue;
+    const linked = createLinkedAbortController(context.signal, def.timeoutMs, 'WORKFLOW_TIMEOUT');
+    const workflowContext = { ...context, signal: linked.controller.signal };
+    const execute = async (): Promise<WorkflowResult> => {
+      for (const step of def.steps) {
+        const started = performance.now();
+        if (workflowContext.signal.aborted)
+          throw new KernelError('WORKFLOW_CANCELLED', `Workflow cancelled: ${def.id}`);
+        if (step.condition && !(await step.condition(workflowContext))) {
+          steps.push({ id: step.id, action: step.action, status: 'skipped', durationMs: 0 });
+          continue;
+        }
+        workflowContext.capabilities.assert(workflowContext.principal, step.capability);
+        if (!simulate)
+          await this.bus.command(step.action, step.input, workflowContext, {
+            maxAttempts: step.retry ?? 1,
+          });
+        steps.push({
+          id: step.id,
+          action: step.action,
+          status: simulate ? 'predicted' : 'completed',
+          durationMs: performance.now() - started,
+        });
       }
-      context.capabilities.assert(context.principal, step.capability);
-      if (!simulate)
-        await this.bus.command(step.action, step.input, context, { maxAttempts: step.retry ?? 1 });
-      steps.push({
-        id: step.id,
-        action: step.action,
-        status: simulate ? 'predicted' : 'completed',
-        durationMs: performance.now() - started,
-      });
+      return { workflowId: def.id, simulated: simulate, steps };
+    };
+    const timeoutMs = def.timeoutMs;
+    let timeoutWatcher: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        execute(),
+        new Promise<WorkflowResult>((_, reject) => {
+          if (timeoutMs === undefined) return;
+          timeoutWatcher = setTimeout(
+            () => {
+              if (linked.timedOut())
+                reject(
+                  new KernelError('WORKFLOW_TIMEOUT', `Workflow timed out after ${timeoutMs}ms`, {
+                    workflowId: def.id,
+                    timeoutMs,
+                  }),
+                );
+            },
+            Math.max(1, timeoutMs),
+          );
+        }),
+      ]);
+    } finally {
+      if (timeoutWatcher) clearTimeout(timeoutWatcher);
+      linked.cleanup();
     }
-    return { workflowId: def.id, simulated: simulate, steps };
   }
 }
 
@@ -565,15 +648,30 @@ export class KernelRuntime {
     input: I,
     options: OperationOptions = {},
   ): Promise<O> {
+    const linked = createLinkedAbortController(this.abort.signal, options.timeoutMs);
     const messageOptions: Partial<KernelMessage> = { maxAttempts: 3 };
     if (options.priority) messageOptions.priority = options.priority;
     if (options.persist !== undefined) messageOptions.persist = options.persist;
-    return this.bus.command<I, O>(
-      `${namespace}.${operation}`,
-      input,
-      this.context(options.principal),
-      messageOptions,
-    );
+    const context = this.context(options.principal);
+    const operationContext = { ...context, signal: linked.controller.signal };
+    try {
+      return await this.bus.command<I, O>(
+        `${namespace}.${operation}`,
+        input,
+        operationContext,
+        messageOptions,
+      );
+    } catch (error) {
+      if (linked.timedOut())
+        throw new KernelError(
+          'OPERATION_TIMEOUT',
+          `Operation timed out after ${options.timeoutMs}ms`,
+          { namespace, operation, timeoutMs: options.timeoutMs },
+        );
+      throw error;
+    } finally {
+      linked.cleanup();
+    }
   }
   async start(): Promise<void> {
     if (this.state === 'running') return;

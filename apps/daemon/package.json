@@ -1,6 +1,6 @@
 {
   "name": "@irp/daemon",
-  "version": "0.1.0",
+  "version": "0.3.0-prerelease",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -12,14 +12,24 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
+    "@irp/auto-optimization": "workspace:*",
     "@irp/config": "workspace:*",
+    "@irp/connectivity": "workspace:*",
     "@irp/core": "workspace:*",
+    "@irp/linux-client": "workspace:*",
     "@irp/logger": "workspace:*",
-    "@irp/resilience-runtime": "workspace:*"
+    "@irp/network": "workspace:*",
+    "@irp/plugin-manager": "workspace:*",
+    "@irp/plugin-sdk": "workspace:*",
+    "@irp/resilience-runtime": "workspace:*",
+    "@irp/routing": "workspace:*",
+    "@irp/security": "workspace:*",
+    "@irp/tunnel": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "^26.3.0",
+    "@irp/plugin-samples": "workspace:*",
+    "@types/node": "^26.6.6",
     "typescript": "^6.0.3",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.11"
   }
 }

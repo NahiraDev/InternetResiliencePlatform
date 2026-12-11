@@ -5,7 +5,25 @@ import { Application } from '@irp/core';
 import { createLogger } from '@irp/logger';
 import { ConnectivityMonitor, NetworkMonitoringService } from '@irp/network';
 import { MetricsRegistry } from '@irp/telemetry';
-import { NetworkAutopilot, ResilienceRuntime } from '@irp/resilience-runtime';
+import {
+  ControlClientError,
+  controlRequest,
+  createCanonicalRuntime,
+  resolveControlSocketPath,
+} from '@irp/resilience-runtime';
+
+import { assessDaemon, EXIT, summarizeDecision } from './diagnostics.js';
+import { existsSync } from 'node:fs';
+
+export class CliError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: number = EXIT.error,
+  ) {
+    super(message);
+    this.name = 'CliError';
+  }
+}
 
 export const createRuntime = () => new Application(loadConfig(), createLogger('error'));
 export const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2));
@@ -17,10 +35,6 @@ export const createProgram = (): Command => {
     .command('version')
     .description('Show version information')
     .action(() => console.log('InternetResiliencePlatform 0.1.0'));
-  program
-    .command('status')
-    .description('Show platform status')
-    .action(() => printJson({ status: createRuntime().state }));
   program
     .command('config')
     .description('Print effective configuration')
@@ -49,10 +63,6 @@ export const createProgram = (): Command => {
     .command('events')
     .description('Print recent runtime events')
     .action(() => printJson(createRuntime().events.snapshot()));
-  program
-    .command('reload')
-    .description('Validate configuration reload')
-    .action(() => printJson({ reloaded: true, config: loadConfig() }));
   const network = program.command('network').description('Network intelligence commands');
   network
     .command('status')
@@ -72,122 +82,179 @@ export const createProgram = (): Command => {
         detectedIssues: snapshot.issues,
       });
     });
-  const runtime = program.command('runtime').description('Resilience runtime commands');
-  const runtimeInstance = () => new ResilienceRuntime();
+  const socketFor = (opts: { socket?: string }): string => {
+    const path = opts.socket ?? resolveControlSocketPath(process.env);
+    if (!path) throw new CliError('no control socket path could be resolved; pass --socket <path>');
+    return path;
+  };
+  const ask = async (
+    opts: { socket?: string },
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    timeoutMs?: number,
+  ): Promise<unknown> => {
+    try {
+      return await controlRequest(socketFor(opts), method, path, body, timeoutMs);
+    } catch (error) {
+      if (error instanceof ControlClientError && error.code === 'unreachable')
+        throw new CliError(
+          `${error.message}. Start the daemon (systemctl start irp-daemon) or pass --socket <path>.`,
+          EXIT.unreachable,
+        );
+      throw error;
+    }
+  };
+  const remote = (command: Command): Command =>
+    command.option('--socket <path>', 'daemon control socket (default: resolved from environment)');
+
+  const probe = async (opts: { socket?: string }) => {
+    const [health, snapshot, decisions] = await Promise.all([
+      ask(opts, 'GET', '/v1/health'),
+      ask(opts, 'GET', '/v1/snapshot'),
+      ask(opts, 'GET', '/v1/decisions'),
+    ]);
+    return { health, snapshot, decisions, assessment: assessDaemon({ health, snapshot, decisions }) };
+  };
+  remote(
+    program.command('status').description('One-screen daemon state: reachable, mode, health, last decision'),
+  ).action(async (opts: { socket?: string }) => {
+    const { assessment } = await probe(opts);
+    printJson({ reachable: true, state: assessment.state, ...assessment.summary, findings: assessment.findings });
+    process.exitCode = assessment.exitCode;
+  });
+  remote(program.command('reload').description('Ask the running daemon to reload its configuration')).action(
+    async (opts: { socket?: string }) => printJson(await ask(opts, 'POST', '/v1/reload')),
+  );
+
+  const gateway = program
+    .command('gateway')
+    .description('Inspect and revert the gateway the running daemon established');
+  remote(
+    gateway
+      .command('status')
+      .description('Show the recorded gateway and the interface and routes observed now'),
+  ).action(async (opts: { socket?: string }) => printJson(await ask(opts, 'GET', '/v1/gateway')));
+  remote(
+    gateway
+      .command('revert <gatewayId>')
+      .description('Remove the committed gateway, verify it is gone, and hold selection until resume')
+      .option('--revision <revision>', 'only revert this commit, as shown by gateway status'),
+  ).action(async (gatewayId: string, opts: { socket?: string; revision?: string }) => {
+    const result = (await ask(
+      opts,
+      'POST',
+      '/v1/gateway/revert',
+      { gatewayId, ...(opts.revision ? { revision: opts.revision } : {}) },
+      90_000,
+    )) as { outcome?: string };
+    printJson(result);
+    if (result.outcome !== 'reverted' && result.outcome !== 'already-reverted')
+      process.exitCode = EXIT.error;
+  });
+  remote(
+    gateway
+      .command('resume <gatewayId>')
+      .description('Release the hold left by a revert; the daemon may establish a gateway again'),
+  ).action(async (gatewayId: string, opts: { socket?: string }) =>
+    printJson(await ask(opts, 'POST', '/v1/gateway/resume', { gatewayId }, 60_000)),
+  );
+
+  const runtime = program
+    .command('runtime')
+    .description('Inspect and drive the running daemon runtime (talks to the daemon, not a copy)');
+  const view = (name: string, path: string, description: string) =>
+    remote(runtime.command(name).description(description)).action(async (opts: { socket?: string }) =>
+      printJson(await ask(opts, 'GET', path)),
+    );
+  view('status', '/v1/health', 'Show daemon runtime health');
+  view('snapshot', '/v1/snapshot', 'Show the daemon runtime snapshot');
+  remote(
+    runtime
+      .command('decisions')
+      .description('List recorded decisions: outcome, why blocked, executed vs verified')
+      .option('--raw', 'print the full decision records'),
+  ).action(async (opts: { socket?: string; raw?: boolean }) => {
+    const records = (await ask(opts, 'GET', '/v1/decisions')) as unknown[];
+    printJson(opts.raw ? records : records.map(summarizeDecision));
+  });
+  view('incidents', '/v1/incidents', 'List incidents recorded by the daemon');
+  view('capabilities', '/v1/capabilities', 'List adapter capabilities of the daemon runtime');
+  remote(
+    runtime
+      .command('cycle')
+      .description('Run one runtime cycle in the daemon (safe by default; never live)')
+      .option('--simulate', 'run the cycle in simulation mode')
+      .option('--live', 'refused: live mode is configured on the daemon, not requested by the CLI'),
+  ).action(async (opts: { socket?: string; simulate?: boolean; live?: boolean }) => {
+    if (opts.live)
+      throw new CliError(
+        'live cycles cannot be requested from the CLI; configure the daemon with IRP_RUNTIME_MODE=live and IRP_ENABLE_LIVE_ROUTE_MUTATION=true',
+      );
+    printJson(await ask(opts, 'POST', '/v1/cycle', { mode: opts.simulate ? 'simulation' : 'safe' }));
+  });
   runtime
-    .command('status')
-    .option('--json', 'print JSON output')
-    .description('Show resilience runtime status')
+    .command('local-simulation')
+    .description('SIMULATION ONLY: run a throwaway in-process runtime. Not the daemon; changes nothing.')
     .action(async () => {
-      const rt = runtimeInstance();
-      const snapshot = await rt.getRuntimeSnapshot();
+      const rt = (await createCanonicalRuntime({ executionMode: 'simulation' })).runtime;
       printJson({
-        runtimeId: rt.runtimeId,
-        instanceId: rt.instanceId,
-        state: snapshot.state,
-        mode: snapshot.mode,
-        health: snapshot.health,
+        notice: 'local in-process simulation; this is NOT the running daemon',
+        snapshot: await rt.getRuntimeSnapshot(),
       });
     });
-  runtime
-    .command('capabilities')
-    .option('--json', 'print JSON output')
-    .description('List resilience runtime capabilities')
-    .action(async () => printJson(runtimeInstance().capabilities()));
-  runtime
-    .command('snapshot')
-    .option('--json', 'print JSON output')
-    .description('Show resilience runtime snapshot')
-    .action(async () => printJson(await runtimeInstance().getRuntimeSnapshot()));
-  runtime
-    .command('decisions')
-    .option('--json', 'print JSON output')
-    .description('List resilience runtime decisions')
-    .action(async () => printJson(await runtimeInstance().decisions.list()));
-  runtime
-    .command('incidents')
-    .option('--json', 'print JSON output')
-    .description('List resilience runtime incidents')
-    .action(async () => printJson(await runtimeInstance().incidents.list()));
-  runtime
-    .command('cycle')
-    .description('Run a resilience runtime cycle')
-    .option('--simulate', 'force simulation mode')
-    .option('--safe', 'run safe mode')
-    .option(
-      '--live',
-      'request live mode; requires runtime authorization and is blocked by local CLI',
-    )
-    .option('--json', 'print JSON output')
-    .action(async (opts: { simulate?: boolean; safe?: boolean; live?: boolean }) => {
-      if (opts.live)
-        throw new Error(
-          'live runtime cycle requires API authorization and cannot be bypassed by CLI',
-        );
-      const rt = runtimeInstance();
-      const record = await rt.cycle({ mode: opts.safe ? 'safe' : 'simulation' });
-      printJson(record);
-    });
 
-  const autopilot = program.command('autopilot').description('Network Autopilot commands');
-  const autopilotInstance = () => new NetworkAutopilot();
-  autopilot
-    .command('status')
-    .description('Show autopilot status')
-    .action(() => printJson(autopilotInstance().status()));
-  autopilot
-    .command('runs')
-    .description('List autopilot runs')
-    .action(() => printJson(autopilotInstance().listRuns()));
-  autopilot
-    .command('run <id>')
-    .description('Show autopilot run by id')
-    .action((id: string) =>
-      printJson(autopilotInstance().getRun(id) ?? { error: 'not found', id }),
-    );
-  autopilot
-    .command('actions')
-    .description('List governed autopilot action catalog')
-    .action(() => printJson(autopilotInstance().actions()));
-  autopilot
-    .command('policy')
-    .description('Show autopilot policy')
-    .action(() => printJson(autopilotInstance().policies()));
-  autopilot
-    .command('approve <action>')
-    .description('Approve pending autopilot action through API workflow')
-    .action((action: string) =>
-      printJson({ action, status: 'approval must be submitted to authenticated API' }),
-    );
-  autopilot
-    .command('reject <action>')
-    .description('Reject pending autopilot action through API workflow')
-    .action((action: string) =>
-      printJson({ action, status: 'rejection must be submitted to authenticated API' }),
-    );
-  autopilot
-    .command('rollback <action>')
-    .description('Request governed rollback through API workflow')
-    .action((action: string) =>
-      printJson({ action, status: 'rollback must be submitted to authenticated API' }),
-    );
-  autopilot
-    .command('circuit-breaker')
-    .description('Show autopilot circuit breaker')
-    .action(() => printJson({ state: autopilotInstance().status().circuitBreaker }));
-
-  program
-    .command('doctor')
-    .option('--full', 'run full diagnostics')
-    .description('Run environment diagnostics')
-    .action(async (opts: { full?: boolean }) =>
-      printJson({
-        full: Boolean(opts.full),
-        network: await new ConnectivityMonitor().status(),
-        providers: createRuntime().providers.length,
-      }),
-    );
+  remote(
+    program
+      .command('doctor')
+      .option('--full', 'also run local network probes (read-only)')
+      .description('Diagnose installation, daemon reachability, authorization and recovery state (read-only)'),
+  ).action(async (opts: { socket?: string; full?: boolean }) => {
+    const socket = opts.socket ?? resolveControlSocketPath(process.env) ?? null;
+    const installed = {
+      systemdUnit: existsSync('/etc/systemd/system/irp-daemon.service') || existsSync('/lib/systemd/system/irp-daemon.service'),
+      installDirectory: existsSync('/opt/irp/daemon/dist/index.js'),
+    };
+    const report: Record<string, unknown> = { socket, installed };
+    try {
+      const { health, assessment } = await probe(opts);
+      const h = health as Record<string, unknown>;
+      report.running = true;
+      report.state = assessment.state;
+      report.summary = assessment.summary;
+      report.findings = assessment.findings;
+      report.authorization = h.authorization;
+      report.storage = h.storage;
+      report.recovery = h.recovery;
+      process.exitCode = assessment.exitCode;
+    } catch (error) {
+      if (!(error instanceof CliError) && !(error instanceof ControlClientError)) throw error;
+      report.running = false;
+      report.state = 'unreachable';
+      report.findings = [
+        {
+          level: 'error',
+          code: 'daemon-unreachable',
+          message: error.message,
+          hint:
+            installed.systemdUnit || installed.installDirectory
+              ? 'IRP is installed but not running: systemctl start irp-daemon (then journalctl -u irp-daemon)'
+              : 'IRP does not appear to be installed here: run scripts/install-linux.sh, or start apps/daemon manually',
+        },
+      ];
+      process.exitCode = EXIT.unreachable;
+    }
+    if (opts.full) report.localNetwork = await new ConnectivityMonitor().status();
+    printJson(report);
+  });
   return program;
 };
 
-if (import.meta.url === `file://${process.argv[1]}`) createProgram().parse();
+if (import.meta.url === `file://${process.argv[1]}`) {
+  createProgram()
+    .parseAsync()
+    .catch((error: unknown) => {
+      console.error(`irp: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = error instanceof CliError ? error.exitCode : EXIT.error;
+    });
+}

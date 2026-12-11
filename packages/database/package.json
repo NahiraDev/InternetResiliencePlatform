@@ -8,7 +8,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && cp src/ca-certificate.mjs src/ca-certificate.d.mts dist/",
     "lint": "eslint .",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -17,12 +17,13 @@
     "prisma:migrate:reset": "cd ../.. && PRISMA_GENERATE_SKIP_AUTOINSTALL=1 pnpm exec prisma migrate reset --schema packages/database/prisma/schema.prisma"
   },
   "devDependencies": {
-    "@types/node": "^26.3.0",
+    "@types/node": "^26.6.6",
     "@types/pg": "8.23.1",
     "typescript": "^6.0.3",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.11"
   },
   "dependencies": {
-    "pg": "8.23.0"
+    "@prisma/client": "7.10.1",
+    "pg": "8.23.1"
   }
 }

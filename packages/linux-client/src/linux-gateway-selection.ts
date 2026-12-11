@@ -1,0 +1,402 @@
+/**
+ * Linux gateway-selection composition.
+ *
+ * Wires the canonical gateway selection plane to the real Linux data plane:
+ *
+ * - the gateway endpoint comes from the configured WireGuard integration (a real host, a real
+ *   port and a real credential reference read from the environment), never from a provider id
+ *   or a default port;
+ * - the tunnel is established through the canonical tunnel control plane, which performs a real
+ *   WireGuard handshake;
+ * - the route to the verified destination is installed through the tunnel interface with the
+ *   canonical `RoutingEngine`;
+ * - the destination is verified with the real Linux TCP probe, from the same network namespace
+ *   the route is installed in.
+ *
+ * Trust is an explicit operator decision: a connectivity source only becomes a trusted gateway
+ * when its id is listed in `IRP_GATEWAY_TRUSTED_SOURCE_IDS`. Nothing is trusted because it was
+ * discovered.
+ */
+
+import {
+  DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS,
+  DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+  LinuxUplinkFailover,
+} from './linux-uplink-failover.js';
+import { isIP } from 'node:net';
+import { join } from 'node:path';
+import type { ConnectivityManager } from '@irp/connectivity';
+import { InMemoryGatewayFleetManager, InMemoryGatewayRegistry } from '@irp/gateway-registry';
+import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
+import {
+  createLinuxGatewayUnderlay,
+  createLinuxInterfaceRemovedCheck,
+  createLinuxRouteUsesInterfaceCheck,
+  LinuxUnderlayGatewayProbe,
+} from './linux-gateway-probe.js';
+import type {
+  CanonicalDestinationOutcome,
+  GatewayEndpointResolver,
+  GatewayRegistrySelectionPlane,
+  RuntimeContext,
+} from '@irp/resilience-runtime';
+import type { RoutingDestination, RoutingEngine } from '@irp/routing';
+import {
+  GatewayRegistrySelectionPlane as CanonicalGatewaySelectionPlane,
+} from '@irp/resilience-runtime';
+import {
+  createLinuxWireGuardIntegrationFromEnvironment,
+  type LinuxWireGuardConfiguration,
+  type LinuxWireGuardIntegration,
+  type LinuxWireGuardIntegrationDependencies,
+} from './linux-wireguard.js';
+import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
+
+export interface LinuxGatewaySelectionOptions {
+  /** The WireGuard integration that carries gateway traffic. */
+  readonly tunnel?: LinuxWireGuardIntegration;
+  /**
+   * Connectivity source ids an operator explicitly trusts to act as a gateway.
+   *
+   * A source that is not listed stays `pending` and is never selected.
+   */
+  readonly trustedSourceIds?: readonly string[];
+  /** The external destination that must be reached through the gateway. */
+  readonly destination?: RoutingDestination;
+  /** The canonical routing engine used to install the route through the tunnel. */
+  readonly routing?: RoutingEngine;
+  /** Network namespace the route and the probe operate in. */
+  readonly netns?: string;
+  /** Probe timeout for the external destination. */
+  readonly destinationTimeoutMs?: number;
+  /** Durable state root. With it, an establishment can be recovered after a restart. */
+  readonly stateDirectory?: string;
+}
+
+export const GATEWAY_TRANSACTION_FILE = 'gateway-transaction.json';
+
+export interface LinuxGatewaySelectionEnvironment {
+  readonly IRP_GATEWAY_SELECTION_ENABLED?: string;
+  readonly IRP_GATEWAY_TRUSTED_SOURCE_IDS?: string;
+  readonly IRP_GATEWAY_DESTINATION_HOST?: string;
+  readonly IRP_GATEWAY_DESTINATION_PORT?: string;
+}
+
+const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
+
+function parsePort(value: string, name: string): number {
+  if (!/^\d+$/.test(value)) throw new Error(`${name} must be an integer between 1 and 65535`);
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535)
+    throw new Error(`${name} must be an integer between 1 and 65535`);
+  return port;
+}
+
+/**
+ * Parses the external destination that must be reachable through the gateway.
+ *
+ * The Linux probe connects to an IP literal: resolving a hostname would depend on the very DNS
+ * state the runtime may be changing.
+ */
+export function parseGatewayDestination(
+  host: string | undefined,
+  port: string | undefined,
+): RoutingDestination | undefined {
+  if (!host?.trim() || !port?.trim()) return undefined;
+  const trimmed = host.trim();
+  if (isIP(trimmed) === 0)
+    throw new Error('IRP_GATEWAY_DESTINATION_HOST must be an IP literal');
+  const destinationPort = parsePort(port.trim(), 'IRP_GATEWAY_DESTINATION_PORT');
+  return {
+    kind: 'ip',
+    value: trimmed,
+    family: isIP(trimmed) === 6 ? 'ipv6' : 'ipv4',
+    port: destinationPort,
+  };
+}
+
+/**
+ * Builds the endpoint resolver for the Linux gateway composition.
+ *
+ * The resolver is the only source of a gateway's host, port and tunnel declaration. It derives
+ * them from the configured WireGuard integration, so a gateway can never be registered with a
+ * provider id as its host, a default port or an invented address family.
+ */
+export function createLinuxGatewayEndpointResolver(
+  configuration: LinuxWireGuardConfiguration,
+): GatewayEndpointResolver {
+  const family = isIP(configuration.endpointHost) === 6 ? 'ipv6' : 'ipv4';
+  return (source) => ({
+    host: configuration.endpointHost,
+    port: configuration.endpointPort,
+    family,
+    tunnel: {
+      protocol: 'wireguard',
+      credentialRef: configuration.credentialRef,
+      routingMode:
+        configuration.tunnel.routingMode === 'fullTunnel' ? 'fullTunnel' : 'splitTunnel',
+      addressCidr: configuration.addressCidr,
+      allowedDestinations: [...configuration.allowedIPs],
+      interfaceName: configuration.interfaceName,
+      keepaliveSeconds: configuration.keepaliveSeconds,
+    },
+    capabilities: {
+      transports: ['udp'],
+      addressFamilies: [family],
+      features: ['health-check'],
+    },
+    providerId: source.providerId,
+    name: `WireGuard ${configuration.endpointHost}:${configuration.endpointPort}`,
+    tags: ['wireguard'],
+  });
+}
+
+/**
+ * Builds the Linux gateway selection plane.
+ *
+ * Returns `undefined` when the composition is incomplete: without a tunnel integration, without
+ * an explicitly trusted source or without a destination to verify, the plane would either invent
+ * data or could not prove anything, so it is not created at all.
+ */
+export function createLinuxGatewaySelectionPlane(
+  connectivity: ConnectivityManager,
+  options: LinuxGatewaySelectionOptions,
+): GatewayRegistrySelectionPlane | undefined {
+  const tunnel = options.tunnel;
+  const destination = options.destination;
+  const trustedSourceIds = options.trustedSourceIds ?? [];
+  if (!tunnel || !destination || trustedSourceIds.length === 0) return undefined;
+
+  const configuration = tunnel.configuration;
+  const verifyDestination = createLinuxDestinationVerifier({
+    port: destination.port ?? 443,
+    ...(options.destinationTimeoutMs === undefined
+      ? {}
+      : { timeoutMs: options.destinationTimeoutMs }),
+    ...(options.netns ? { netns: options.netns } : {}),
+  });
+
+  // One registry, shared with the fleet manager that accounts for the single tunnel's capacity.
+  const registry = new InMemoryGatewayRegistry();
+  const underlay = createLinuxGatewayUnderlay(connectivity, options.netns);
+  return new CanonicalGatewaySelectionPlane(connectivity, {
+    underlay,
+    enabled: true,
+    registry,
+    fleetManager: new InMemoryGatewayFleetManager(registry),
+    probe: new LinuxUnderlayGatewayProbe(underlay, options.netns),
+    tunnelRemoved: createLinuxInterfaceRemovedCheck(options.netns),
+    routeUsesInterface: createLinuxRouteUsesInterfaceCheck(options.netns),
+    ...(options.stateDirectory
+      ? {
+          transactionStore: new FileGatewayTransactionStore(
+            join(options.stateDirectory, GATEWAY_TRANSACTION_FILE),
+          ),
+        }
+      : {}),
+    endpointResolver: createLinuxGatewayEndpointResolver(configuration),
+    trustedGatewayIds: [...trustedSourceIds],
+    tunnelControlPlane: tunnel.controlPlane,
+    ...(options.routing ? { routing: options.routing } : {}),
+    verifyDestination: verifyDestination as (
+      destination: RoutingDestination,
+      context: RuntimeContext,
+    ) => Promise<CanonicalDestinationOutcome>,
+    destination,
+  });
+}
+
+/**
+ * Reads the gateway-selection configuration from the environment.
+ *
+ * Every value is explicit: the operator enables the feature, names the trusted sources and
+ * names the destination that has to be reachable through the tunnel.
+ */
+export function readLinuxGatewaySelectionEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): {
+  readonly enabled: boolean;
+  readonly trustedSourceIds: readonly string[];
+  readonly destination: RoutingDestination | undefined;
+} {
+  const enabled = TRUE_VALUES.has((env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase());
+  const trustedSourceIds = (env.IRP_GATEWAY_TRUSTED_SOURCE_IDS ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const destination = parseGatewayDestination(
+    env.IRP_GATEWAY_DESTINATION_HOST,
+    env.IRP_GATEWAY_DESTINATION_PORT,
+  );
+  return { enabled, trustedSourceIds, destination };
+}
+
+/** Operator configuration of local uplink failover; see `IRP_UPLINK_FAILOVER_*`. */
+export interface LinuxUplinkFailoverEnvironment {
+  readonly uplinks: readonly string[];
+  readonly probeHost: string;
+  readonly probePort: number;
+  readonly probeTimeoutMs?: number;
+  readonly reservedMetric?: number;
+  readonly failureThreshold?: number;
+  readonly failback?: {
+    readonly successThreshold: number;
+    readonly minDwellMs: number;
+  };
+}
+
+const positiveInteger = (name: string, raw: string | undefined, max: number): number | undefined => {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    throw new Error(`${name} must be an integer between 1 and ${String(max)}`);
+  }
+  return value;
+};
+
+const nonNegativeInteger = (name: string, raw: string | undefined, max: number): number | undefined => {
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw.trim());
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    throw new Error(`${name} must be an integer between 0 and ${String(max)}`);
+  }
+  return value;
+};
+
+/**
+ * Reads uplink failover configuration. Every input is explicit: the operator enables the feature,
+ * names the uplink interfaces in order of preference and names the IPv4 target and port that each
+ * uplink must be able to reach. Nothing is guessed from the routing table.
+ */
+export function readLinuxUplinkFailoverEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): LinuxUplinkFailoverEnvironment | undefined {
+  if (!TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase())) return undefined;
+  const uplinks = (env.IRP_UPLINK_FAILOVER_INTERFACES ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const probeHost = (env.IRP_UPLINK_FAILOVER_PROBE_HOST ?? '').trim();
+  const probePort = positiveInteger('IRP_UPLINK_FAILOVER_PROBE_PORT', env.IRP_UPLINK_FAILOVER_PROBE_PORT, 65_535);
+  const missing = [
+    ...(uplinks.length >= 2 ? [] : ['IRP_UPLINK_FAILOVER_INTERFACES (at least two interfaces)']),
+    ...(probeHost ? [] : ['IRP_UPLINK_FAILOVER_PROBE_HOST']),
+    ...(probePort ? [] : ['IRP_UPLINK_FAILOVER_PROBE_PORT']),
+  ];
+  if (missing.length) throw new Error(`uplink failover: requires ${missing.join(', ')}`);
+  const timeout = positiveInteger('IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS', env.IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS, 30_000);
+  const metric = positiveInteger('IRP_UPLINK_FAILOVER_RESERVED_METRIC', env.IRP_UPLINK_FAILOVER_RESERVED_METRIC, 1_000_000);
+  const threshold = positiveInteger('IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD', env.IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD, 10);
+  const failbackEnabled = TRUE_VALUES.has((env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase());
+  const failback = failbackEnabled
+    ? {
+        successThreshold:
+          positiveInteger(
+            'IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD',
+            env.IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+            10,
+          ) ?? DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+        minDwellMs:
+          nonNegativeInteger(
+            'IRP_UPLINK_FAILBACK_MIN_DWELL_MS',
+            env.IRP_UPLINK_FAILBACK_MIN_DWELL_MS,
+            86_400_000,
+          ) ?? DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS,
+      }
+    : undefined;
+  // Validate the complete operator configuration with the implementation's own bounds.
+  new LinuxUplinkFailover({
+    uplinks,
+    probeHost,
+    probePort: probePort!,
+    ...(failback ? { failback } : {}),
+  });
+  return {
+    uplinks,
+    probeHost,
+    probePort: probePort!,
+    ...(timeout !== undefined ? { probeTimeoutMs: timeout } : {}),
+    ...(metric !== undefined ? { reservedMetric: metric } : {}),
+    ...(threshold !== undefined ? { failureThreshold: threshold } : {}),
+    ...(failback ? { failback } : {}),
+  };
+}
+
+export interface LinuxNetworkingEnvironment {
+  readonly wireGuard?: LinuxWireGuardIntegration;
+  /** Present only when gateway selection was enabled and every input it needs is valid. */
+  readonly gatewaySelection?: {
+    readonly trustedSourceIds: readonly string[];
+    readonly destination: RoutingDestination;
+  };
+  /** The operator asked for gateway selection, whether or not it could be configured. */
+  readonly gatewaySelectionRequested?: boolean;
+  /** Present only when uplink failover was enabled and every input it needs is valid. */
+  readonly uplinkFailover?: LinuxUplinkFailoverEnvironment;
+  /** Why something the operator asked for is not configured. Never contains key material. */
+  readonly errors: readonly string[];
+}
+
+/**
+ * The one reader of tunnel and gateway configuration for every Linux host. A mistake is returned
+ * as an error the host must surface; it is never silently treated as "not requested".
+ */
+export function readLinuxNetworkingEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  dependencies: LinuxWireGuardIntegrationDependencies = {},
+): LinuxNetworkingEnvironment {
+  const errors: string[] = [];
+  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  let wireGuard: LinuxWireGuardIntegration | undefined;
+  try {
+    wireGuard = createLinuxWireGuardIntegrationFromEnvironment(env, dependencies);
+  } catch (error) {
+    errors.push(`tunnel: ${message(error)}`);
+  }
+  let gatewaySelection: LinuxNetworkingEnvironment['gatewaySelection'];
+  const gatewaySelectionRequested = TRUE_VALUES.has(
+    (env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase(),
+  );
+  try {
+    const selection = readLinuxGatewaySelectionEnvironment(env);
+    if (selection.enabled) {
+      const missing = [
+        ...(wireGuard ? [] : ['a valid WireGuard configuration (IRP_TUNNEL_ENABLED=1)']),
+        ...(selection.trustedSourceIds.length ? [] : ['IRP_GATEWAY_TRUSTED_SOURCE_IDS']),
+        ...(selection.destination
+          ? []
+          : ['IRP_GATEWAY_DESTINATION_HOST and IRP_GATEWAY_DESTINATION_PORT']),
+      ];
+      if (missing.length) errors.push(`gateway selection: requires ${missing.join(', ')}`);
+      else
+        gatewaySelection = {
+          trustedSourceIds: selection.trustedSourceIds,
+          destination: selection.destination!,
+        };
+    }
+  } catch (error) {
+    errors.push(`gateway selection: ${message(error)}`);
+  }
+  let uplinkFailover: LinuxUplinkFailoverEnvironment | undefined;
+  try {
+    uplinkFailover = readLinuxUplinkFailoverEnvironment(env);
+    if (uplinkFailover && gatewaySelectionRequested) {
+      uplinkFailover = undefined;
+      errors.push('uplink failover: cannot be enabled together with gateway selection; both manage routes');
+    }
+  } catch (error) {
+    errors.push(message(error));
+  }
+  const failbackRequested = TRUE_VALUES.has((env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase());
+  const uplinkFailoverRequested = TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase());
+  if (failbackRequested && !uplinkFailoverRequested) {
+    errors.push('uplink failback: requires IRP_UPLINK_FAILOVER_ENABLED=1');
+  }
+  return {
+    ...(wireGuard ? { wireGuard } : {}),
+    ...(gatewaySelection ? { gatewaySelection } : {}),
+    ...(uplinkFailover ? { uplinkFailover } : {}),
+    gatewaySelectionRequested,
+    errors,
+  };
+}

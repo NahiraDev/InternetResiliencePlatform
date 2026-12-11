@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CapabilityError,
+  ConfigurationStore,
   DIContainer,
   FeatureFlags,
+  KernelError,
   KernelRuntime,
+  ResourceManager,
   StateMachine,
   createContract,
 } from './index.js';
@@ -41,7 +44,7 @@ describe('network kernel', () => {
     ).resolves.toMatchObject({ records: ['127.0.0.1'] });
   });
 
-  it('supports singleton, scoped, transient, factory, named and lazy DI services', async () => {
+  it('supports singleton and scoped DI services', async () => {
     const di = new DIContainer();
     di.register({
       token: 'clock',
@@ -67,6 +70,39 @@ describe('network kernel', () => {
     await expect(scope.resolve('request')).resolves.toBe(request);
   });
 
+  it('runs every middleware again on message retry', async () => {
+    const kernel = new KernelRuntime();
+    const middlewareCalls: string[] = [];
+    let attempts = 0;
+    kernel.bus.use(async (message, next) => {
+      middlewareCalls.push(`outer-${message.attempts}`);
+      return next();
+    });
+    kernel.bus.use(async (message, next) => {
+      middlewareCalls.push(`inner-${message.attempts}`);
+      return next();
+    });
+    kernel.bus.on('Retryable', () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('retry');
+      return 'ok';
+    });
+    await expect(
+      kernel.bus.publish(
+        {
+          type: 'event',
+          name: 'Retryable',
+          payload: null,
+          priority: 'normal',
+          maxAttempts: 2,
+          persist: false,
+        },
+        kernel.context(),
+      ),
+    ).resolves.toEqual(['ok']);
+    expect(middlewareCalls).toEqual(['outer-1', 'inner-1', 'outer-2', 'inner-2']);
+  });
+
   it('persists, retries and observes event pipeline messages', async () => {
     const kernel = new KernelRuntime();
     let attempts = 0;
@@ -89,7 +125,46 @@ describe('network kernel', () => {
       ),
     ).resolves.toEqual([true]);
     expect(kernel.bus.persistedMessages()).toHaveLength(1);
-    expect(kernel.metrics['message.PluginLoaded.count']).toBe(1);
+    expect(kernel.metrics['message.PluginLoaded.count']).toBe(2);
+  });
+
+  it('requires every configuration migration step', () => {
+    const config = new ConfigurationStore();
+    config.set('network', {
+      schemaVersion: 1,
+      data: { mode: 'safe' },
+      migrations: {},
+      compatibleWith: [1],
+      validate: (data) => (data.mode ? [] : ['mode required']),
+    });
+    expect(() => config.migrate('network', 2)).toThrowError(KernelError);
+    config.set('network', {
+      schemaVersion: 1,
+      data: { mode: 'safe' },
+      migrations: { 1: (data) => ({ ...(data as { mode: string }), timeoutMs: 5000 }) },
+      compatibleWith: [1],
+      validate: (data) => (data.mode ? [] : ['mode required']),
+    });
+    config.migrate('network', 2);
+    expect(config.get<{ mode: string; timeoutMs: number }>('network')?.data.timeoutMs).toBe(5000);
+  });
+
+  it('replaces an existing resource timer without tripping the limit', () => {
+    vi.useFakeTimers();
+    try {
+      const resources = new ResourceManager();
+      resources.limits.maxTimers = 1;
+      const first = vi.fn();
+      const second = vi.fn();
+      resources.timer('probe', 1000, first);
+      resources.timer('probe', 0, second);
+      vi.runAllTimers();
+      expect(first).not.toHaveBeenCalled();
+      expect(second).toHaveBeenCalledOnce();
+      resources.shutdown();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('runs workflows in simulation mode without executing actions', async () => {

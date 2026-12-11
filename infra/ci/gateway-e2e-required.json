@@ -1,0 +1,31 @@
+{
+  "suites": [
+    {
+      "file": "apps/daemon/src/gateway-e2e.test.ts",
+      "tests": [
+        "daemon gateway execution in a disposable network namespace establishes, verifies and commits a trusted gateway, and keeps it across a crash",
+        "daemon gateway execution in a disposable network namespace restores route and tunnel when the destination cannot be verified, and keeps cycling",
+        "daemon gateway execution in a disposable network namespace reverts a gateway that was established but never committed when the process died",
+        "daemon gateway execution in a disposable network namespace changes nothing on the host in simulation mode",
+        "daemon gateway execution in a disposable network namespace leaves a committed gateway alone in simulation and reverts it once trust is revoked",
+        "daemon gateway execution in a disposable network namespace lets an operator inspect and revert a committed gateway, across restarts",
+        "daemon gateway execution in a disposable network namespace refuses to remove an interface of the same name that it does not own",
+        "daemon gateway execution in a disposable network namespace moves to the other uplink when the preferred one fails upstream with its link still up",
+        "daemon gateway execution in a disposable network namespace leaves an uplink whose link goes down, although the kernel already dropped its routes",
+        "daemon uplink failover in a disposable network namespace moves the default route to the working uplink when the preferred one loses upstream",
+        "daemon uplink failover in a disposable network namespace rolls the default route back when the new path cannot be verified, and keeps cycling",
+        "daemon uplink failover in a disposable network namespace keeps the failed-over default route across a crash and does not fail back by itself",
+        "daemon uplink failover in a disposable network namespace returns to the preferred uplink only after opt-in failback stability gates pass",
+        "daemon uplink failover in a disposable network namespace rolls back a default-route change that was applied but never verified when the process died",
+        "daemon uplink failover in a disposable network namespace does not touch a default route it did not install, and says why",
+        "daemon uplink failover in a disposable network namespace adds no route when an uplink loses its link, because the kernel already moved the traffic"
+      ]
+    },
+    { "file": "packages/resilience-runtime/tests/gateway-operator-revert.test.ts", "minTests": 22 },
+    { "file": "packages/resilience-runtime/tests/gateway-ownership-and-rollback.test.ts", "minTests": 6 },
+    { "file": "packages/resilience-runtime/tests/gateway-registry-plane.test.ts", "minTests": 65 },
+    { "file": "packages/resilience-runtime/tests/gateway-restart-and-status.test.ts", "minTests": 4 },
+    { "file": "packages/resilience-runtime/tests/gateway-uplink-selection.test.ts", "minTests": 5 },
+    { "file": "packages/resilience-runtime/tests/phase-89-gateway-regression.test.ts", "minTests": 4 }
+  ]
+}

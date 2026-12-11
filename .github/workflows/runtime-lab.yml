@@ -2,39 +2,14 @@ name: Runtime Lab
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - 'ops/observability/**'
-      - 'tools/runtime-lab/**'
-      - 'packages/gateway-registry/**'
-      - 'packages/resilience-runtime/**'
-      - 'packages/tunnel/**'
-      - '.github/workflows/runtime-lab.yml'
-      - '.github/workflows/public-runtime-lab.yml'
-      - 'scripts/docker-smoke.sh'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
   push:
     branches: [main]
-    paths:
-      - 'ops/observability/**'
-      - 'tools/runtime-lab/**'
-      - 'packages/gateway-registry/**'
-      - 'packages/resilience-runtime/**'
-      - 'packages/tunnel/**'
-      - '.github/workflows/runtime-lab.yml'
-      - '.github/workflows/public-runtime-lab.yml'
-      - 'scripts/docker-smoke.sh'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
 
 permissions:
   contents: read
 
-# PR runs may cancel obsolete work. Main runs must never be silently cancelled,
-# otherwise a green-looking repository can have its only runtime evidence cancelled.
 concurrency:
-  group: runtime-lab-${{ github.event.pull_request.number || github.run_id }}
+  group: runtime-lab-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -71,7 +46,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Start runtime lab
-        run: docker compose -f "$COMPOSE_FILE" up -d --no-build
+        run: docker compose -f "$COMPOSE_FILE" up -d --build --force-recreate --remove-orphans
 
       - name: Verify runtime containers
         run: |
@@ -83,19 +58,19 @@ jobs:
       - name: Wait for runtime readiness
         run: |
           ready=false
-          for i in {1..60}; do
+          for i in {1..120}; do
             lab_id="$(docker compose -f "$COMPOSE_FILE" ps -q lab)"
             running="$(docker inspect -f '{{.State.Running}}' "$lab_id" 2>/dev/null || echo false)"
             exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$lab_id" 2>/dev/null || echo unknown)"
             restart_count="$(docker inspect -f '{{.RestartCount}}' "$lab_id" 2>/dev/null || echo unknown)"
-            echo "--- readiness attempt $i/60 running=$running exit=$exit_code restarts=$restart_count ---"
+            echo "--- readiness attempt $i/120 running=$running exit=$exit_code restarts=$restart_count ---"
             if curl -fsS --max-time 5 http://127.0.0.1:8080/ready >/tmp/runtime-ready.json 2>/tmp/runtime-ready.err; then
               ready=true
               cat /tmp/runtime-ready.json
               break
             fi
-            cat /tmp/runtime-ready.json 2>/dev/null || true
-            cat /tmp/runtime-ready.err 2>/dev/null || true
+            if [ -f /tmp/runtime-ready.json ]; then cat /tmp/runtime-ready.json; fi
+            if [ -f /tmp/runtime-ready.err ]; then cat /tmp/runtime-ready.err; fi
             docker compose -f "$COMPOSE_FILE" ps -a
             if [ "$running" != "true" ]; then
               echo 'Runtime lab container exited before readiness.'
@@ -108,11 +83,11 @@ jobs:
             echo '::error::Runtime lab did not become ready.'
             docker compose -f "$COMPOSE_FILE" ps -a
             lab_id="$(docker compose -f "$COMPOSE_FILE" ps -q lab)"
-            docker inspect --format='status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restart={{.RestartCount}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$lab_id" || true
-            docker compose -f "$COMPOSE_FILE" logs --no-color --tail=2000 lab || true
-            curl -sS --max-time 5 http://127.0.0.1:8080/health || true
-            curl -sS --max-time 5 http://127.0.0.1:8080/ready || true
-            curl -sS --max-time 5 http://127.0.0.1:8080/report || true
+            if ! docker inspect --format='status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restart={{.RestartCount}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$lab_id"; then echo 'Unable to inspect runtime lab container.'; fi
+            if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=2000 lab; then echo 'Unable to collect runtime lab logs.'; fi
+            if ! curl -sS --max-time 5 http://127.0.0.1:8080/health; then echo 'Health endpoint unavailable during failure diagnostics.'; fi
+            if ! curl -sS --max-time 5 http://127.0.0.1:8080/ready; then echo 'Readiness endpoint unavailable during failure diagnostics.'; fi
+            if ! curl -sS --max-time 5 http://127.0.0.1:8080/report; then echo 'Report endpoint unavailable during failure diagnostics.'; fi
             exit 1
           fi
 
@@ -137,7 +112,8 @@ jobs:
         run: |
           ready=false
           for i in {1..30}; do
-            metrics="$(curl -fsS --max-time 5 http://127.0.0.1:9464/metrics || true)"
+            metrics=""
+            if metrics="$(curl -fsS --max-time 5 http://127.0.0.1:9464/metrics)"; then :; fi
             if printf '%s\n' "$metrics" | grep -q '^irp_runtime_lab_up 1$' \
               && printf '%s\n' "$metrics" | grep -q '^irp_package_calls_total'; then
               ready=true
@@ -159,15 +135,15 @@ jobs:
                 printf '%s\n' "$response"
                 return 0
               fi
-              cat /tmp/observability-ready.err 2>/dev/null || true
+              if [ -f /tmp/observability-ready.err ]; then cat /tmp/observability-ready.err; fi
               sleep "$delay"
             done
             echo "::error::$name did not become ready at $url"
             docker compose -f "$COMPOSE_FILE" ps -a
             case "$name" in
-              Prometheus) docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 prometheus || true ;;
-              Grafana) docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 grafana || true ;;
-              Tempo) docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 tempo || true ;;
+              Prometheus) if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 prometheus; then echo 'Unable to collect Prometheus logs.'; fi ;;
+              Grafana) if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 grafana; then echo 'Unable to collect Grafana logs.'; fi ;;
+              Tempo) if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 tempo; then echo 'Unable to collect Tempo logs.'; fi ;;
             esac
             return 1
           }

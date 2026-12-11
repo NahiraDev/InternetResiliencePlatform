@@ -1,0 +1,1091 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "vitestIncludeGlobs": [
+    "packages/resilience-runtime/tests/**/*.test.ts",
+    "packages/resilience-runtime/tests/**/*.integration.test.ts"
+  ],
+  "orphanTests": [
+    "packages/resilience-runtime/src/adapters/adapters.test.ts",
+    "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/incidents/incidents.test.ts"
+  ],
+  "orphanModules": [
+    "packages/resilience-runtime/src/adapters/adapters.test.ts",
+    "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/incidents/incidents.test.ts",
+    "packages/resilience-runtime/src/platform/index.ts",
+    "packages/resilience-runtime/src/resilience/index.ts",
+    "packages/resilience-runtime/src/scenario-lab/golden-scenarios.ts"
+  ],
+  "orphanExports": [
+    {
+      "symbol": "ActionCatalog",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "ActionConflictError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "ActionValidationError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "AGENT_MESSAGE_TYPES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-security/agent-protocol.ts"
+    },
+    {
+      "symbol": "AI_CONTEXT_ALLOW_LIST",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/intelligence/ai-assistance.ts"
+    },
+    {
+      "symbol": "AutopilotDomainError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "autopilotTransitions",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "CapacityProvisioningService",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
+    },
+    {
+      "symbol": "CAUSAL_LAYERS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/telemetry-plane/correlation.ts"
+    },
+    {
+      "symbol": "checkLeastPrivilege",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/governance/governance-controls.ts"
+    },
+    {
+      "symbol": "CircuitBreakerOpenError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "ClassificationRuleError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/traffic/classification.ts"
+    },
+    {
+      "symbol": "CONGESTION_LEVELS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/traffic/congestion.ts"
+    },
+    {
+      "symbol": "CONTROL_CHANNEL_KINDS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-security/control-plane-security.ts"
+    },
+    {
+      "symbol": "DataPlaneValidationError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/abstraction.ts"
+    },
+    {
+      "symbol": "DEFAULT_ANOMALY_CONFIG",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/telemetry-plane/anomaly.ts"
+    },
+    {
+      "symbol": "DEFAULT_CHANNEL_REQUIREMENTS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-security/control-plane-security.ts"
+    },
+    {
+      "symbol": "DEFAULT_CONGESTION_CONFIG",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/traffic/congestion.ts"
+    },
+    {
+      "symbol": "DEFAULT_CORRELATION_CONFIG",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/telemetry-plane/correlation.ts"
+    },
+    {
+      "symbol": "DEFAULT_DETECTION_RULES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-security/security-monitoring.ts"
+    },
+    {
+      "symbol": "DEFAULT_FABRIC_MAX_AGE_MS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/fabric-lifecycle.ts"
+    },
+    {
+      "symbol": "DEFAULT_FLEET_SLO",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/fleet/fleet-health.ts"
+    },
+    {
+      "symbol": "DEFAULT_FLOW_TABLE_CONFIG",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/flow-lifecycle.ts"
+    },
+    {
+      "symbol": "DEFAULT_KEY_ROTATION_POLICY",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-security/key-lifecycle.ts"
+    },
+    {
+      "symbol": "DEFAULT_PREDICTIVE_FAILOVER_CONFIG",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/traffic/predictive-failover.ts"
+    },
+    {
+      "symbol": "DEFAULT_PROTECTED_FLOWS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/nat-firewall.ts"
+    },
+    {
+      "symbol": "DEFAULT_QOS_POLICIES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/qos.ts"
+    },
+    {
+      "symbol": "DEFAULT_REACHABILITY_CONFIG",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/traffic/reachability.ts"
+    },
+    {
+      "symbol": "DEFAULT_RELEASE_GATES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/intelligence/release-readiness.ts"
+    },
+    {
+      "symbol": "DEFAULT_RETENTION_TIERS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/telemetry-plane/time-series.ts"
+    },
+    {
+      "symbol": "DEFAULT_ROLLOUT_STAGES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/fleet/config-distribution.ts"
+    },
+    {
+      "symbol": "DEFAULT_ROUTE_OPTIMIZATION_CONFIG",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/traffic/route-optimization.ts"
+    },
+    {
+      "symbol": "defaultAutopilotPolicy",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "deriveIntentRoutingPreferences",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/fabric.ts"
+    },
+    {
+      "symbol": "diffRuleSets",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/nat-firewall.ts"
+    },
+    {
+      "symbol": "evidenceDigest",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/governance/compliance-evidence.ts"
+    },
+    {
+      "symbol": "FAILURE_LAYERS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/learning/adaptive-control.ts"
+    },
+    {
+      "symbol": "fingerprintPublicKey",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-security/device-identity.ts"
+    },
+    {
+      "symbol": "finiteOr",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/analytics/series.ts"
+    },
+    {
+      "symbol": "flowKeyString",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/flow-lifecycle.ts"
+    },
+    {
+      "symbol": "formatCidr",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/cidr.ts"
+    },
+    {
+      "symbol": "GATEWAY_REVERT_CAPABILITIES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts"
+    },
+    {
+      "symbol": "GENESIS_HASH",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/governance/immutable-history.ts"
+    },
+    {
+      "symbol": "InMemoryAllocationStore",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
+    },
+    {
+      "symbol": "InMemoryEntitlementStore",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
+    },
+    {
+      "symbol": "InMemoryProvisioningSessionStore",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
+    },
+    {
+      "symbol": "InMemoryUsageLedgerStore",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
+    },
+    {
+      "symbol": "lastWriterWins",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/scale/consistency.ts"
+    },
+    {
+      "symbol": "mergeVectors",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/scale/consistency.ts"
+    },
+    {
+      "symbol": "NETWORK_STATES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/intelligence/state-prediction.ts"
+    },
+    {
+      "symbol": "observationFromAssurance",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/telemetry-plane/closed-loop-assurance.ts"
+    },
+    {
+      "symbol": "PolicyDeniedError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "QosConfigError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/qos.ts"
+    },
+    {
+      "symbol": "requiredBump",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-api/compatibility.ts"
+    },
+    {
+      "symbol": "SafetyGateError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
+    },
+    {
+      "symbol": "scopeCovers",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-security/capability-grants.ts"
+    },
+    {
+      "symbol": "SINKS",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/security/secrets.ts"
+    },
+    {
+      "symbol": "TRAFFIC_CLASSES",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/traffic/classification.ts"
+    },
+    {
+      "symbol": "TwinChangeError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/intelligence/digital-twin.ts"
+    },
+    {
+      "symbol": "validateRule",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/dataplane/abstraction.ts"
+    }
+  ],
+  "duplicateContracts": [
+    {
+      "name": "AddressFamily",
+      "declaredIn": [
+        "packages/network-intelligence/src/identity/IdentityAssurance.ts",
+        "packages/routing/src/index.ts",
+        "packages/tunnel/src/index.ts"
+      ]
+    },
+    {
+      "name": "AgentRecommendation",
+      "declaredIn": [
+        "packages/internet-intelligence-agent/src/types.ts",
+        "packages/network-intelligence/src/decision/InternetIntelligenceBridge.ts"
+      ]
+    },
+    {
+      "name": "AllocResult",
+      "declaredIn": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ]
+    },
+    {
+      "name": "AssuranceStatus",
+      "declaredIn": [
+        "packages/network-intelligence/src/identity/IdentityAssurance.ts",
+        "packages/resilience-runtime/src/telemetry-plane/closed-loop-assurance.ts"
+      ]
+    },
+    {
+      "name": "CapabilityStatus",
+      "declaredIn": [
+        "packages/macos-client/src/index.ts",
+        "packages/macos-client/src/native/system-configuration.ts",
+        "packages/windows-client/src/index.ts"
+      ]
+    },
+    {
+      "name": "CircuitBreaker",
+      "declaredIn": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/scale/backpressure.ts"
+      ]
+    },
+    {
+      "name": "CircuitBreakerState",
+      "declaredIn": [
+        "packages/dns/src/index.ts",
+        "packages/resilience-runtime/src/autopilot/autopilot.ts"
+      ]
+    },
+    {
+      "name": "CommandResult",
+      "declaredIn": [
+        "packages/config/src/secure/keystore.ts",
+        "packages/tunnel/src/wireguard.ts"
+      ]
+    },
+    {
+      "name": "CommandRunner",
+      "declaredIn": [
+        "packages/config/src/secure/keystore.ts",
+        "packages/tunnel/src/wireguard.ts"
+      ]
+    },
+    {
+      "name": "compareVersions",
+      "declaredIn": [
+        "packages/plugin-loader/src/index.ts",
+        "packages/resilience-runtime/src/fleet/inventory.ts"
+      ]
+    },
+    {
+      "name": "createHttpControlPlaneClient",
+      "declaredIn": [
+        "packages/macos-client/src/http-control-plane-client.ts",
+        "packages/windows-client/src/http-control-plane-client.ts"
+      ]
+    },
+    {
+      "name": "CredentialReport",
+      "declaredIn": [
+        "packages/macos-client/src/native/credentials.ts",
+        "packages/windows-client/src/native/credentials.ts"
+      ]
+    },
+    {
+      "name": "DecisionEvaluator",
+      "declaredIn": [
+        "packages/network-intelligence/src/decision/DecisionEvaluator.ts",
+        "packages/network-intelligence/src/decision/NetworkDecisionEngine.ts"
+      ]
+    },
+    {
+      "name": "DEFAULT_TIMEOUT_MS",
+      "declaredIn": [
+        "packages/linux-client/src/linux-host-connectivity-provider.ts",
+        "packages/linux-client/src/linux-route-discovery.ts",
+        "packages/linux-client/src/linux-route-executor.ts"
+      ]
+    },
+    {
+      "name": "DependencyGraph",
+      "declaredIn": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/telemetry-plane/topology.ts"
+      ]
+    },
+    {
+      "name": "DeviceIdentity",
+      "declaredIn": [
+        "packages/resilience-runtime/src/control-security/device-identity.ts",
+        "packages/security/src/index.ts"
+      ]
+    },
+    {
+      "name": "DomainEvent",
+      "declaredIn": [
+        "packages/core/src/index.ts",
+        "packages/shared/src/index.ts"
+      ]
+    },
+    {
+      "name": "EndpointRegistry",
+      "declaredIn": [
+        "packages/security/src/index.ts",
+        "packages/telemetry/src/endpoint-registry.ts"
+      ]
+    },
+    {
+      "name": "escapeHtml",
+      "declaredIn": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ]
+    },
+    {
+      "name": "EventHandler",
+      "declaredIn": [
+        "packages/core/src/index.ts",
+        "packages/events/src/index.ts"
+      ]
+    },
+    {
+      "name": "FailureEvidence",
+      "declaredIn": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/resilience/failure-classifier.ts"
+      ]
+    },
+    {
+      "name": "ffiAvailable",
+      "declaredIn": [
+        "packages/macos-client/src/native/ffi.ts",
+        "packages/windows-client/src/native/ffi.ts"
+      ]
+    },
+    {
+      "name": "ffiLoadError",
+      "declaredIn": [
+        "packages/macos-client/src/native/ffi.ts",
+        "packages/windows-client/src/native/ffi.ts"
+      ]
+    },
+    {
+      "name": "FfiNapiModule",
+      "declaredIn": [
+        "packages/macos-client/src/native/ffi-napi.d.ts",
+        "packages/macos-client/src/native/ffi.ts",
+        "packages/macos-client/src/native/node-ffi-napi.d.ts",
+        "packages/windows-client/src/native/ffi-napi.d.ts",
+        "packages/windows-client/src/native/ffi.ts",
+        "packages/windows-client/src/native/node-ffi-napi.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayAddressFamily",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayArtifactAttestation",
+      "declaredIn": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayCapabilities",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayCapacity",
+      "declaredIn": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayCapacityState",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayEndpoint",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayEndpointResolution",
+      "declaredIn": [
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts",
+        "packages/resilience-runtime/src/gateway/gateway-registry-plane.ts"
+      ]
+    },
+    {
+      "name": "GatewayFilter",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayFleetDesiredState",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayFleetEvent",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayFleetEventType",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayFleetManager",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayFleetRecord",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayFleetTelemetry",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayHealth",
+      "declaredIn": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayHealthProbe",
+      "declaredIn": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayHealthSample",
+      "declaredIn": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayId",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayIdentityAttestation",
+      "declaredIn": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayIdentityAttestationPayload",
+      "declaredIn": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayLifecycle",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayMaintenanceWindow",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayMetadata",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayOwnership",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayPatch",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayProbeEvidence",
+      "declaredIn": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayProbeResult",
+      "declaredIn": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayProvisioningMetadata",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayRegistry",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayRegistrySelectionPlaneOptions",
+      "declaredIn": [
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts",
+        "packages/resilience-runtime/src/gateway/gateway-registry-plane.ts"
+      ]
+    },
+    {
+      "name": "GatewaySecurityVerifier",
+      "declaredIn": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewaySelectionCandidate",
+      "declaredIn": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewaySelectionPolicy",
+      "declaredIn": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewaySelectionRequest",
+      "declaredIn": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewaySelectionResult",
+      "declaredIn": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayTrust",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayTrustAttestation",
+      "declaredIn": [
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts",
+        "packages/resilience-runtime/src/gateway/gateway-registry-plane.ts"
+      ]
+    },
+    {
+      "name": "GatewayTunnelDeclaration",
+      "declaredIn": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayUpgradeState",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GatewayUpgradeStatus",
+      "declaredIn": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ]
+    },
+    {
+      "name": "GLOBAL_PROVIDER_METADATA",
+      "declaredIn": [
+        "packages/dns/src/provider-catalog.ts",
+        "packages/dns/src/provider-registry.ts"
+      ]
+    },
+    {
+      "name": "guardRequest",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "guardStateChange",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "GuardVerdict",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "HealthState",
+      "declaredIn": [
+        "packages/network-intelligence/src/decision/NetworkDecisionEngine.ts",
+        "packages/types/src/index.ts"
+      ]
+    },
+    {
+      "name": "HttpControlPlaneClient",
+      "declaredIn": [
+        "packages/macos-client/src/http-control-plane-client.ts",
+        "packages/windows-client/src/http-control-plane-client.ts"
+      ]
+    },
+    {
+      "name": "InternetEvidence",
+      "declaredIn": [
+        "packages/internet-intelligence-agent/src/types.ts",
+        "packages/network-intelligence/src/decision/InternetIntelligenceBridge.ts"
+      ]
+    },
+    {
+      "name": "IP_BINARY",
+      "declaredIn": [
+        "packages/linux-client/src/linux-host-connectivity-provider.ts",
+        "packages/linux-client/src/linux-route-discovery.ts",
+        "packages/linux-client/src/linux-route-executor.ts"
+      ]
+    },
+    {
+      "name": "IRANIAN_PROVIDER_METADATA",
+      "declaredIn": [
+        "packages/dns/src/provider-catalog.ts",
+        "packages/dns/src/provider-registry.ts"
+      ]
+    },
+    {
+      "name": "isAllowedHost",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "isLoopbackPeer",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "issueControlToken",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "isUnavailable",
+      "declaredIn": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ]
+    },
+    {
+      "name": "LifecycleState",
+      "declaredIn": [
+        "packages/kernel/src/index.ts",
+        "packages/resilience-runtime/src/fleet/device-lifecycle.ts"
+      ]
+    },
+    {
+      "name": "LOCAL_DASHBOARD_CSS",
+      "declaredIn": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ]
+    },
+    {
+      "name": "ManualOverrideMode",
+      "declaredIn": [
+        "packages/connectivity/src/index.ts",
+        "packages/failover/src/index.ts"
+      ]
+    },
+    {
+      "name": "MAX_CONTROL_BODY_BYTES",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "NetworkSnapshot",
+      "declaredIn": [
+        "packages/linux-client/src/index.ts",
+        "packages/network-intelligence/src/models/NetworkSnapshot.ts"
+      ]
+    },
+    {
+      "name": "nowIso",
+      "declaredIn": [
+        "packages/resilience-runtime/src/domain/ids.ts",
+        "packages/utils/src/index.ts"
+      ]
+    },
+    {
+      "name": "parseAutonomyRequest",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "PluginManifest",
+      "declaredIn": [
+        "packages/plugin-sdk/src/index.ts",
+        "packages/resilience-runtime/src/control-api/plugin-lifecycle.ts"
+      ]
+    },
+    {
+      "name": "PolicyConflict",
+      "declaredIn": [
+        "packages/resilience-runtime/src/dataplane/app-policy.ts",
+        "packages/resilience-runtime/src/intent/arbitration.ts"
+      ]
+    },
+    {
+      "name": "PolicySnapshot",
+      "declaredIn": [
+        "packages/resilience-runtime/src/domain/types.ts",
+        "packages/security/src/index.ts"
+      ]
+    },
+    {
+      "name": "Principal",
+      "declaredIn": [
+        "packages/auth/src/index.ts",
+        "packages/kernel/src/index.ts",
+        "packages/security/src/index.ts"
+      ]
+    },
+    {
+      "name": "PrivilegeLevel",
+      "declaredIn": [
+        "packages/macos-client/src/native/privilege.ts",
+        "packages/windows-client/src/native/privilege.ts"
+      ]
+    },
+    {
+      "name": "PrivilegeReport",
+      "declaredIn": [
+        "packages/macos-client/src/native/privilege.ts",
+        "packages/windows-client/src/native/privilege.ts"
+      ]
+    },
+    {
+      "name": "ProviderHealth",
+      "declaredIn": [
+        "packages/dns/src/index.ts",
+        "packages/tunnel/src/index.ts"
+      ]
+    },
+    {
+      "name": "readBoundedBody",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "RecoveryPlan",
+      "declaredIn": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/domain/types.ts"
+      ]
+    },
+    {
+      "name": "Ref",
+      "declaredIn": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ]
+    },
+    {
+      "name": "RefType",
+      "declaredIn": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ]
+    },
+    {
+      "name": "RegistryRecord",
+      "declaredIn": [
+        "packages/kernel/src/index.ts",
+        "packages/plugin-registry/src/index.ts"
+      ]
+    },
+    {
+      "name": "RoutingPolicyContext",
+      "declaredIn": [
+        "packages/resilience-runtime/src/traffic/policy-routing.ts",
+        "packages/routing/src/index.ts"
+      ]
+    },
+    {
+      "name": "RoutingPolicyDecision",
+      "declaredIn": [
+        "packages/resilience-runtime/src/traffic/policy-routing.ts",
+        "packages/routing/src/index.ts"
+      ]
+    },
+    {
+      "name": "RuntimeContext",
+      "declaredIn": [
+        "packages/core/src/index.ts",
+        "packages/resilience-runtime/src/domain/types.ts"
+      ]
+    },
+    {
+      "name": "RuntimeState",
+      "declaredIn": [
+        "packages/core/src/index.ts",
+        "packages/resilience-runtime/src/domain/types.ts"
+      ]
+    },
+    {
+      "name": "satisfies",
+      "declaredIn": [
+        "packages/plugin-loader/src/index.ts",
+        "packages/resilience-runtime/src/control-api/semver.ts"
+      ]
+    },
+    {
+      "name": "Scheduler",
+      "declaredIn": [
+        "packages/core/src/index.ts",
+        "packages/network-intelligence/src/core/Scheduler.ts"
+      ]
+    },
+    {
+      "name": "SecurityEvent",
+      "declaredIn": [
+        "packages/resilience-runtime/src/control-security/security-monitoring.ts",
+        "packages/security/src/index.ts"
+      ]
+    },
+    {
+      "name": "tokenMatches",
+      "declaredIn": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ]
+    },
+    {
+      "name": "Tone",
+      "declaredIn": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ]
+    },
+    {
+      "name": "Type",
+      "declaredIn": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ]
+    },
+    {
+      "name": "VerificationResult",
+      "declaredIn": [
+        "packages/gateway-registry/src/capacity-contracts.ts",
+        "packages/resilience-runtime/src/transactions/privileged-boundary.ts"
+      ]
+    }
+  ],
+  "persistenceModels": [],
+  "summary": {
+    "orphanTests": 3,
+    "orphanModules": 6,
+    "orphanExports": 60,
+    "duplicateContracts": 107,
+    "unreferencedPersistenceModels": 0
+  }
+}

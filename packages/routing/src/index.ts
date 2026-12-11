@@ -1,8 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import type { ConnectivitySource } from '@irp/connectivity';
-import type { EventBus } from '@irp/events';
 import type { KernelRuntime, Principal } from '@irp/kernel';
-import type { DomainEvent } from '@irp/shared';
 import { createId } from '@irp/shared';
 import type { MetricsRegistry } from '@irp/telemetry';
 
@@ -37,6 +35,7 @@ export type PathCapability =
   | string;
 export type RoutingActionType = 'noop' | 'apply-route' | 'rollback-route' | 'verify-route';
 export type CandidateDecision = 'eligible' | 'selected' | 'rejected';
+export type DestinationRouteIntent = 'direct' | 'vpn-required' | 'vpn-preferred' | 'unknown';
 export type CandidateRejectionReason =
   | 'interface-unavailable'
   | 'provider-unavailable'
@@ -52,7 +51,8 @@ export type CandidateRejectionReason =
   | 'invalid-configuration'
   | 'no-destination-match'
   | 'flapping-stabilization'
-  | 'unknown-path-type';
+  | 'unknown-path-type'
+  | 'destination-requires-vpn';
 
 export interface RoutingDestination {
   kind: 'ip' | 'cidr' | 'hostname' | 'service' | 'domain-profile' | 'network-segment' | 'default';
@@ -131,6 +131,183 @@ export interface NetworkPath {
   state: RouteState;
   metadata: Record<string, unknown>;
 }
+export type PathGraphNodeKind =
+  | 'path'
+  | 'interface'
+  | 'route'
+  | 'gateway'
+  | 'provider'
+  | 'tunnel'
+  | 'transport'
+  | 'egress'
+  | 'region'
+  | 'destination';
+export interface PathGraphNode {
+  readonly id: string;
+  readonly kind: PathGraphNodeKind;
+  readonly state: RouteState;
+  readonly metadata: Readonly<Record<string, unknown>>;
+}
+export type PathGraphEdgeKind =
+  | 'connected_to'
+  | 'routes_through'
+  | 'uses_gateway'
+  | 'uses_provider'
+  | 'uses_tunnel'
+  | 'uses_transport'
+  | 'egresses_through'
+  | 'reaches'
+  | 'depends_on';
+export interface PathGraphEdge {
+  readonly from: string;
+  readonly to: string;
+  readonly kind: PathGraphEdgeKind;
+}
+export interface PathGraphEvidence {
+  readonly latencyMs?: number;
+  readonly jitterMs?: number;
+  readonly packetLoss?: number;
+  readonly availability?: number;
+  readonly reliability?: number;
+  readonly confidence?: number;
+  readonly freshness?: string;
+  readonly security?: number;
+  readonly trust?: number;
+  readonly cost?: number;
+  readonly failureDomains: readonly string[];
+}
+export interface PathGraphEntry {
+  readonly path: NetworkPath;
+  readonly evidence: PathGraphEvidence;
+}
+/** Read-only graph projection used by routing decisions; it has no mutation authority. */
+export class NetworkPathGraph {
+  readonly nodes: readonly PathGraphNode[];
+  readonly edges: readonly PathGraphEdge[];
+  readonly entries: readonly PathGraphEntry[];
+  constructor(paths: readonly NetworkPath[], destination?: RoutingDestination) {
+    const entries = paths.map((path) => ({ path, evidence: pathEvidence(path) }));
+    const nodes = new Map<string, PathGraphNode>();
+    const edges: PathGraphEdge[] = [];
+    const addNode = (node: PathGraphNode) => nodes.set(node.id, node);
+    const addEdge = (from: string, to: string, kind: PathGraphEdgeKind) =>
+      edges.push({ from, to, kind });
+    for (const { path } of entries) {
+      const pathId = `path:${path.id}`;
+      addNode({ id: pathId, kind: 'path', state: path.state, metadata: path.metadata });
+      addNode({
+        id: `route:${path.route.id}`,
+        kind: 'route',
+        state: path.route.state,
+        metadata: path.route.metadata,
+      });
+      addEdge(pathId, `route:${path.route.id}`, 'routes_through');
+      if (path.route.interfaceName) {
+        addNode({
+          id: `interface:${path.route.interfaceName}`,
+          kind: 'interface',
+          state: path.state,
+          metadata: {},
+        });
+        addEdge(`route:${path.route.id}`, `interface:${path.route.interfaceName}`, 'connected_to');
+      }
+      if (path.route.gateway) {
+        addNode({
+          id: `gateway:${path.route.gateway}`,
+          kind: 'gateway',
+          state: path.state,
+          metadata: {},
+        });
+        addEdge(`route:${path.route.id}`, `gateway:${path.route.gateway}`, 'uses_gateway');
+      }
+      const provider = path.source?.providerId ?? path.provider?.split(':')[0];
+      if (provider) {
+        addNode({ id: `provider:${provider}`, kind: 'provider', state: path.state, metadata: {} });
+        addEdge(`route:${path.route.id}`, `provider:${provider}`, 'uses_provider');
+      }
+      const transport = path.metadata.transport;
+      if (typeof transport === 'string') {
+        addNode({
+          id: `transport:${transport}`,
+          kind: 'transport',
+          state: path.state,
+          metadata: {},
+        });
+        addEdge(pathId, `transport:${transport}`, 'uses_transport');
+      }
+      if (destination) {
+        const destinationId = `destination:${destination.kind}:${destination.value}`;
+        addNode({
+          id: destinationId,
+          kind: 'destination',
+          state: path.state,
+          metadata: destination.metadata ?? {},
+        });
+        addEdge(pathId, destinationId, 'reaches');
+      }
+    }
+    this.entries = entries;
+    this.nodes = [...nodes.values()];
+    this.edges = edges;
+  }
+  pathsFor(destination?: RoutingDestination): readonly NetworkPath[] {
+    return (
+      destination
+        ? this.entries.filter(({ path }) => routeMatchesDestination(path.route, destination))
+        : this.entries
+    ).map(({ path }) => path);
+  }
+  usablePaths(destination?: RoutingDestination): readonly NetworkPath[] {
+    return this.pathsFor(destination).filter(
+      (path) => !['failed', 'disabled', 'expired'].includes(path.state),
+    );
+  }
+  independentAlternatives(
+    pathId: string,
+    destination?: RoutingDestination,
+  ): readonly NetworkPath[] {
+    const selected = this.entries.find(({ path }) => path.id === pathId);
+    if (!selected) return [];
+    const domains = new Set(selected.evidence.failureDomains);
+    const usable = new Set(this.usablePaths(destination));
+    return this.entries
+      .filter(
+        ({ path, evidence }) =>
+          path.id !== pathId &&
+          usable.has(path) &&
+          evidence.failureDomains.some((domain) => !domains.has(domain)),
+      )
+      .map(({ path }) => path);
+  }
+}
+export const pathFailureDomains = (path: NetworkPath): readonly string[] => {
+  const declared = path.route.metadata.failureDomains;
+  if (Array.isArray(declared)) {
+    const values = declared.filter(
+      (value): value is string => typeof value === 'string' && value.length > 0,
+    );
+    if (values.length) return values;
+  }
+  const inferred = [
+    path.source?.providerId ?? path.provider?.split(':')[0],
+    path.route.gateway,
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  return inferred.length ? inferred : ['unknown'];
+};
+const pathEvidence = (path: NetworkPath): PathGraphEvidence => ({
+  ...(path.health?.latencyMs === undefined ? {} : { latencyMs: path.health.latencyMs }),
+  ...(path.health?.jitterMs === undefined ? {} : { jitterMs: path.health.jitterMs }),
+  ...(path.health?.packetLoss === undefined ? {} : { packetLoss: path.health.packetLoss }),
+  ...(path.health?.score === undefined
+    ? {}
+    : { availability: path.health.score / 100, reliability: path.health.score / 100 }),
+  ...(typeof path.metadata.confidence === 'number' ? { confidence: path.metadata.confidence } : {}),
+  ...(typeof path.metadata.freshness === 'string' ? { freshness: path.metadata.freshness } : {}),
+  ...(typeof path.metadata.security === 'number' ? { security: path.metadata.security } : {}),
+  ...(typeof path.metadata.trust === 'number' ? { trust: path.metadata.trust } : {}),
+  ...(typeof path.metadata.cost === 'number' ? { cost: path.metadata.cost } : {}),
+  failureDomains: pathFailureDomains(path),
+});
 export interface RouteCandidate {
   id: string;
   route: Route;
@@ -184,6 +361,17 @@ export interface RouteDiscoveryProvider {
   discoverRoutes(context: RoutingDecisionContext): Promise<DiscoveredRoute[]>;
   discoverPaths?(routes: Route[], context: RoutingDecisionContext): Promise<NetworkPath[]>;
   verify?(plan: RoutePlan): Promise<boolean>;
+  /**
+   * Confirms from observed system state that the plan's selected route is no longer installed
+   * (rollback took effect). Distinct from `verify`, which confirms the route IS installed.
+   */
+  verifyRolledBack?(plan: RoutePlan): Promise<boolean>;
+  /**
+   * Names the route the host is using for `destination` right now, as read from the system rather
+   * than remembered by this process. Consulted only when the caller names no current path, and it
+   * wins over the engine's in-memory record, which does not survive a restart.
+   */
+  currentRouteId?(destination: RoutingDestination): Promise<string | undefined>;
 }
 export interface RoutingPluginExtension {
   routeProviders?: RouteDiscoveryProvider[];
@@ -275,6 +463,7 @@ export interface RoutingDecision {
   plan: RoutePlan;
   candidates: RouteCandidate[];
   selected?: RouteCandidate | undefined;
+  graph: NetworkPathGraph;
   aiContext: Record<string, unknown>;
 }
 
@@ -306,6 +495,7 @@ export const DEFAULT_ROUTING_CONFIG: RoutingConfig = {
 };
 const PRECEDENCE = [
   'security validation',
+  'destination route intent',
   'manual deny/require',
   'policy deny',
   'address-family constraints',
@@ -380,7 +570,12 @@ export function normalizeRoute(input: DiscoveredRoute): Route {
   };
 }
 export function routeMatchesDestination(route: Route, dest: RoutingDestination): boolean {
-  if (dest.kind === 'default') return route.prefix === 0;
+  if (dest.kind === 'default') {
+    // A bare `default` is dual-stack; an explicit 0.0.0.0/0 or ::/0 is scoped to its own family.
+    if ((dest.family === 'ipv4' || dest.family === 'ipv6') && route.family !== dest.family)
+      return false;
+    return route.prefix === 0;
+  }
   if ((dest.family === 'ipv4' || dest.family === 'ipv6') && route.family !== dest.family)
     return false;
   if (dest.kind !== 'ip' && dest.kind !== 'cidr')
@@ -413,7 +608,6 @@ export class RoutingEngine {
   private history: { at: number; from?: string | undefined; to?: string | undefined }[] = [];
   constructor(
     private readonly options: {
-      events?: EventBus;
       kernel?: KernelRuntime;
       principal?: Principal;
       metrics?: MetricsRegistry;
@@ -462,20 +656,33 @@ export class RoutingEngine {
     const routes = discovered.map(normalizeRoute);
     const matched = longestPrefix(routes, context.destination);
     const paths = await this.paths(matched, context);
+    const graph = new NetworkPathGraph(paths, context.destination);
     const policyDecisions: RoutingPolicyDecision[] = [];
-    const candidates = await Promise.all(
-      paths.map((p) => this.candidate(p, context, policyDecisions, now)),
-    );
+    const candidateResults: { candidate: RouteCandidate; policies: RoutingPolicyDecision[] }[] = [];
+    for (const path of paths) {
+      const result = await this.candidate(path, context, now);
+      candidateResults.push(result);
+      policyDecisions.push(...result.policies);
+    }
+    const candidates = candidateResults.map((r) => r.candidate);
     const eligible = candidates.filter((c) => c.eligibility !== 'rejected');
     this.applyScores(eligible, context);
     eligible.sort(
       (a, b) =>
         b.totalScore - a.totalScore || a.metric - b.metric || a.route.id.localeCompare(b.route.id),
     );
-    const current = context.currentPathId
-      ? (paths.find((p) => p.id === context.currentPathId) ??
-        this.active.get(this.key(context.destination)))
-      : this.active.get(this.key(context.destination));
+    const observedRouteId = context.currentPathId
+      ? undefined
+      : await this.observedCurrentRouteId(context.destination);
+    const observedCurrent = observedRouteId
+      ? paths.find((p) => p.route.id === observedRouteId)
+      : undefined;
+    const current =
+      observedCurrent ??
+      (context.currentPathId
+        ? (paths.find((p) => p.id === context.currentPathId) ??
+          this.active.get(this.key(context.destination)))
+        : this.active.get(this.key(context.destination)));
     let selected = eligible[0];
     if (current && selected && current.id !== selected.path.id) {
       const currentCandidate = eligible.find((c) => c.path.id === current.id);
@@ -573,12 +780,14 @@ export class RoutingEngine {
       plan,
       candidates,
       selected,
+      graph,
       aiContext: {
         destination: context.destination,
         currentPath: current,
         candidatePaths: paths,
         policies: policyDecisions,
         transitionHistory: this.history.slice(-10),
+        pathGraph: graph,
       },
     };
   }
@@ -593,6 +802,81 @@ export class RoutingEngine {
     } finally {
       this.transitions.delete(key);
     }
+  }
+
+  /**
+   * Compensates a previously committed route transition using the plan's
+   * captured currentPath. The kernel owns the privileged rollback; the active
+   * path index is updated only after that operation succeeds.
+   */
+  async rollbackPlan(plan: RoutePlan): Promise<boolean> {
+    if (!plan.selectedPath || !this.options.kernel) return false;
+    try {
+      await this.options.kernel.execute('routing', 'rollbackRoutePlan', plan, {
+        ...(this.options.principal ? { principal: this.options.principal } : {}),
+        priority: 'critical',
+        persist: true,
+      });
+      const key = this.key(plan.destination);
+      if (plan.currentPath) this.active.set(key, plan.currentPath);
+      else this.active.delete(key);
+      await this.emit('routing.transition.rolled_back', {
+        planId: plan.id,
+        restoredPathId: plan.currentPath?.id,
+      });
+      this.metric('routing_path_switch_rollback_total', 1);
+      return true;
+    } catch (error) {
+      await this.emit('routing.transition.rollback_failed', {
+        planId: plan.id,
+        error: error instanceof Error ? error.message : 'unknown',
+      });
+      this.metric('routing_path_switch_rollback_failure_total', 1);
+      return false;
+    }
+  }
+  /**
+   * Tells the kernel's routing capability that an applied plan has been verified end to end, so
+   * its journal can stop treating it as interrupted. Returns false (never throws) when the kernel
+   * cannot confirm; the plan then stays journaled as unconfirmed and a restart reverts it, which
+   * is the safe direction.
+   */
+  async confirmPlan(plan: RoutePlan): Promise<boolean> {
+    if (!this.options.kernel) return false;
+    try {
+      // The kernel bus resolves `undefined` (it does not throw) when no handler is registered for
+      // an operation, so only an explicit acknowledgement counts as confirmation.
+      const acknowledgement = await this.options.kernel.execute<RoutePlan, { ok?: boolean } | undefined>(
+        'routing',
+        'confirmRoutePlan',
+        plan,
+        {
+          ...(this.options.principal ? { principal: this.options.principal } : {}),
+          priority: 'high',
+          persist: true,
+        },
+      );
+      return acknowledgement?.ok === true;
+    } catch {
+      return false;
+    }
+  }
+  /**
+   * Proves a rollback from observed state. Fails closed: with no provider able to observe the
+   * outcome, or if any provider errors or disagrees, the rollback is reported as unproven.
+   */
+  async verifyRollback(plan: RoutePlan): Promise<boolean> {
+    const observers = this.providers.filter((p) => typeof p.verifyRolledBack === 'function');
+    if (!observers.length) return false;
+    let proven = true;
+    for (const provider of observers) {
+      try {
+        proven = (await provider.verifyRolledBack!(plan)) && proven;
+      } catch {
+        proven = false;
+      }
+    }
+    return proven;
   }
   async failover(context: RoutingDecisionContext): Promise<RoutePlan> {
     await this.emit('routing.failover.started', { destination: context.destination });
@@ -610,7 +894,12 @@ export class RoutingEngine {
     await this.emit('routing.recovery.started', { destination: context.destination });
     const decision = await this.decide(context);
     const plan = await this.applyPlan(decision.plan);
-    await this.emit('routing.recovery.succeeded', { planId: plan.id });
+    await this.emit(
+      plan.verification.status === 'succeeded' || plan.actions[0]?.type === 'noop'
+        ? 'routing.recovery.succeeded'
+        : 'routing.recovery.failed',
+      { planId: plan.id },
+    );
     return plan;
   }
   setManualOverride(
@@ -622,6 +911,18 @@ export class RoutingEngine {
       override,
     });
     return { ...context, manualOverride: override.mode === 'clear' ? undefined : override };
+  }
+  private async observedCurrentRouteId(destination: RoutingDestination): Promise<string | undefined> {
+    for (const provider of this.providers) {
+      if (!provider.currentRouteId) continue;
+      try {
+        const id = await provider.currentRouteId(destination);
+        if (id) return id;
+      } catch {
+        // A provider that cannot tell leaves the engine's own record in charge.
+      }
+    }
+    return undefined;
   }
   private async discover(context: RoutingDecisionContext): Promise<DiscoveredRoute[]> {
     const all = (await Promise.all(this.providers.map((p) => p.discoverRoutes(context)))).flat();
@@ -651,9 +952,8 @@ export class RoutingEngine {
   private async candidate(
     path: NetworkPath,
     context: RoutingDecisionContext,
-    policyDecisions: RoutingPolicyDecision[],
     now: Date,
-  ): Promise<RouteCandidate> {
+  ): Promise<{ candidate: RouteCandidate; policies: RoutingPolicyDecision[] }> {
     const source = context.connectivitySources?.find(
       (s) =>
         s.sourceId === path.route.source ||
@@ -685,6 +985,12 @@ export class RoutingEngine {
       c.rejectionReason = r;
       c.explanation.push(e);
     };
+    const intent = context.destination.metadata?.routeIntent as DestinationRouteIntent | undefined;
+    if (intent === 'direct' && path.type !== 'direct')
+      reject('policy-prohibited', `destination requires a direct path but path type is ${path.type}`);
+    else if (intent === 'vpn-required' && path.type !== 'vpn')
+      reject('destination-requires-vpn', `destination requires VPN but path type is ${path.type}`);
+    else if (intent === 'vpn-preferred' && path.type !== 'vpn') c.policyScore -= 20;
     if (!this.config.allowedPathTypes.includes(path.type))
       reject('unknown-path-type', `path type ${path.type} is not enabled`);
     else if (path.route.state === 'disabled') reject('provider-disabled', 'route is disabled');
@@ -712,6 +1018,7 @@ export class RoutingEngine {
       reject('provider-disabled', 'connectivity provider is disabled');
     else if (path.route.gateway && health?.gatewayReachable === false)
       reject('gateway-unreachable', 'gateway is unreachable');
+    const policies: RoutingPolicyDecision[] = [];
     for (const policy of this.policies) {
       const policyContext: RoutingPolicyContext = {
         destination: context.destination,
@@ -722,7 +1029,7 @@ export class RoutingEngine {
         ...(context.manualOverride ? { manualOverride: context.manualOverride } : {}),
       };
       const decision = await policy.evaluate(policyContext);
-      policyDecisions.push(decision);
+      policies.push(decision);
       if (!decision.allowed) {
         reject('policy-prohibited', decision.reason ?? 'policy rejected route');
         await this.emit('routing.policy.rejected', {
@@ -733,7 +1040,8 @@ export class RoutingEngine {
       if (decision.scoreAdjustment) c.policyScore += decision.scoreAdjustment;
     }
     const o = context.manualOverride;
-    if (o && o.expiresAt && Date.parse(o.expiresAt) <= now.getTime()) return c;
+    if (o && o.expiresAt && Date.parse(o.expiresAt) <= now.getTime())
+      return { candidate: c, policies };
     if (o?.mode === 'deny-path' && o.target === path.id) reject('manual-override', o.reason);
     if (o?.mode === 'require-path' && o.target !== path.id) reject('manual-override', o.reason);
     if (o?.mode === 'prefer-path' && o.target === path.id) c.policyScore += 25;
@@ -746,7 +1054,7 @@ export class RoutingEngine {
       eligible: c.eligibility !== 'rejected',
       rejectionReason: c.rejectionReason,
     });
-    return c;
+    return { candidate: c, policies };
   }
   private applyScores(candidates: RouteCandidate[], context: RoutingDecisionContext): void {
     for (const c of candidates) {
@@ -790,18 +1098,29 @@ export class RoutingEngine {
   }
   private async commit(plan: RoutePlan, key: string): Promise<RoutePlan> {
     await this.emit('routing.transition.started', { planId: plan.id });
+    // True once the kernel has accepted the mutation. From then on any failure must compensate,
+    // because the system is no longer in its pre-mutation state.
+    let kernelApplied = false;
     try {
-      await this.options.kernel?.execute('routing', 'applyRoutePlan', plan, {
+      if (!this.options.kernel) throw new Error('Live route application requires a KernelRuntime');
+      await this.options.kernel.execute('routing', 'applyRoutePlan', plan, {
         ...(this.options.principal ? { principal: this.options.principal } : {}),
         priority: 'high',
         persist: true,
       });
+      kernelApplied = true;
+      // Bind each verifier to its provider: class-based providers read `this`, and a detached
+      // method call throws a TypeError that would otherwise surface as a failed transition.
+      const verifiers = this.providers
+        .filter((p) => typeof p.verify === 'function')
+        .map((p) => (routePlan: RoutePlan) => p.verify!(routePlan));
+      if (!verifiers.length)
+        throw new Error('Live route application requires at least one verification provider');
       let verified = true;
-      for (const verify of this.providers.map((p) => p.verify).filter(Boolean))
-        verified = verified && (await verify!(plan));
+      for (const verify of verifiers) verified = (await verify(plan)) && verified;
       if (!verified) {
         plan.verification.status = 'failed';
-        await this.options.kernel?.execute('routing', 'rollbackRoutePlan', plan, {
+        await this.options.kernel.execute('routing', 'rollbackRoutePlan', plan, {
           ...(this.options.principal ? { principal: this.options.principal } : {}),
           priority: 'critical',
           persist: true,
@@ -828,6 +1147,22 @@ export class RoutingEngine {
       return plan;
     } catch (error) {
       plan.verification.status = 'failed';
+      if (kernelApplied && this.options.kernel) {
+        // The route was already written. Undo it rather than leave an unverified mutation behind.
+        try {
+          await this.options.kernel.execute('routing', 'rollbackRoutePlan', plan, {
+            ...(this.options.principal ? { principal: this.options.principal } : {}),
+            priority: 'critical',
+            persist: true,
+          });
+        } catch (rollbackError) {
+          await this.emit('routing.transition.rollback_failed', {
+            planId: plan.id,
+            error: rollbackError instanceof Error ? rollbackError.message : 'unknown',
+          });
+          this.metric('routing_path_switch_rollback_failure_total', 1);
+        }
+      }
       await this.emit('routing.transition.failed', {
         planId: plan.id,
         error: error instanceof Error ? error.message : 'unknown',
@@ -842,15 +1177,8 @@ export class RoutingEngine {
       recent.length >= this.config.flappingThreshold && new Set(recent.map((h) => h.to)).size <= 2
     );
   }
-  private async emit(type: string, payload: unknown): Promise<void> {
-    const event: DomainEvent = {
-      id: createId('event'),
-      type,
-      aggregateId: 'routing',
-      occurredAt: new Date(),
-      payload,
-    };
-    await this.options.events?.publish(event);
+  private async emit(_type: string, _payload: unknown): Promise<void> {
+    // Events are handled by the canonical runtime; routing does not maintain its own event bus.
   }
   private metric(name: string, value: number): void {
     this.options.metrics?.record(name, value, { component: 'routing' });

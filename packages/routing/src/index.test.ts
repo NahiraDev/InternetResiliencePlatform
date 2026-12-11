@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { InMemoryEventBus } from '@irp/events';
 import { KernelRuntime, createContract } from '@irp/kernel';
 import {
   RoutingEngine,
@@ -64,18 +63,64 @@ describe('route normalization and destination matching', () => {
       ),
     ).toBe(true);
   });
+
+  it('keeps an explicit IPv4 default destination from matching an IPv6 default route', () => {
+    const destination = parseDestination('0.0.0.0/0');
+    const ipv4Default = normalizeRoute(route('v4-default', '0.0.0.0/0'));
+    const ipv6Default = normalizeRoute(route('v6-default', '::/0'));
+
+    expect(destination.family).toBe('ipv4');
+    expect(routeMatchesDestination(ipv4Default, destination)).toBe(true);
+    expect(routeMatchesDestination(ipv6Default, destination)).toBe(false);
+  });
 });
 
 describe('routing engine decisions', () => {
-  it('selects a single eligible route and emits explanation events in simulation mode without kernel calls', async () => {
+  it('projects destination paths into a queryable graph with correlated failure domains', async () => {
+    const engine = new RoutingEngine();
+    const decision = await engine.simulateRouting({
+      destination: parseDestination('8.8.8.8'),
+      routes: [
+        route('isp-a-gateway-a', '0.0.0.0/0', 10, 95, {
+          source: 'isp-a:link-a',
+          gateway: '10.0.0.1',
+          metadata: { pathType: 'direct', failureDomains: ['provider:isp-a', 'region:r1'] },
+        }),
+        route('isp-a-gateway-b', '0.0.0.0/0', 20, 90, {
+          source: 'isp-a:link-b',
+          gateway: '10.0.0.2',
+          metadata: { pathType: 'direct', failureDomains: ['provider:isp-a', 'region:r1'] },
+        }),
+        route('isp-b', '0.0.0.0/0', 30, 80, {
+          source: 'isp-b:link-a',
+          gateway: '10.1.0.1',
+          metadata: { pathType: 'tunnel', failureDomains: ['provider:isp-b', 'region:r2'] },
+        }),
+      ],
+    });
+
+    expect(decision.graph.nodes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'destination:ip:8.8.8.8', kind: 'destination' }),
+        expect.objectContaining({ id: 'provider:isp-a', kind: 'provider' }),
+      ]),
+    );
+    expect(decision.graph.pathsFor(parseDestination('8.8.8.8'))).toHaveLength(3);
+    expect(decision.graph.usablePaths(parseDestination('8.8.8.8'))).toHaveLength(3);
+    expect(
+      decision.graph.independentAlternatives('path:isp-a-gateway-a', parseDestination('8.8.8.8')),
+    ).toEqual([expect.objectContaining({ id: 'path:isp-b' })]);
+    expect(decision.graph.edges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ from: 'path:path:isp-a-gateway-a', kind: 'reaches' }),
+      ]),
+    );
+  });
+
+  it('selects a single eligible route in simulation mode without kernel calls', async () => {
     const kernel = new KernelRuntime();
     const execute = vi.spyOn(kernel, 'execute');
-    const events = new InMemoryEventBus();
-    const observed: string[] = [];
-    events.subscribe('routing.decision.created', (e) => {
-      observed.push(e.type);
-    });
-    const engine = new RoutingEngine({ kernel, events });
+    const engine = new RoutingEngine({ kernel });
     const decision = await engine.simulateRouting({
       destination: parseDestination('8.8.8.8'),
       routes: [route('eth', '0.0.0.0/0', 10, 95)],
@@ -84,7 +129,6 @@ describe('routing engine decisions', () => {
     expect(decision.plan.dryRun).toBe(true);
     expect(decision.plan.explanation.eligibleCandidateIds).toHaveLength(1);
     expect(execute).not.toHaveBeenCalled();
-    expect(observed).toContain('routing.decision.created');
   });
 
   it('rejects unhealthy and policy-denied candidates before scoring', async () => {
@@ -195,6 +239,182 @@ describe('routing engine decisions', () => {
     const plan = await engine.applyPlan(decision.plan);
     expect(plan.verification.status).toBe('failed');
     expect(applied).toEqual([`apply:${plan.id}`, `rollback:${plan.id}`]);
+  });
+
+  describe('transition integrity after the kernel has applied a route', () => {
+    const kernelWith = (log: string[], extra: Record<string, { capability: string; execute: (i: RoutePlan) => unknown }> = {}) => {
+      const kernel = new KernelRuntime(undefined, { id: 'operator', capabilities: ['network.route'] });
+      kernel.registerContract(
+        createContract({
+          namespace: 'routing',
+          version: '1.0.0',
+          operations: {
+            applyRoutePlan: {
+              capability: 'network.route',
+              execute: (input: RoutePlan) => {
+                log.push(`apply:${input.id}`);
+                return { ok: true };
+              },
+            },
+            rollbackRoutePlan: {
+              capability: 'network.route',
+              execute: (input: RoutePlan) => {
+                log.push(`rollback:${input.id}`);
+                return { ok: true };
+              },
+            },
+            ...extra,
+          },
+        }),
+      );
+      return kernel;
+    };
+    const engineFor = (kernel: KernelRuntime) =>
+      new RoutingEngine({ kernel, principal: { id: 'operator', capabilities: ['network.route'] } });
+
+    it('calls a class-based verifier with its own `this` instead of throwing on a detached method', async () => {
+      class StatefulVerifier {
+        readonly id = 'stateful';
+        private readonly accepted = true;
+        async discoverRoutes() {
+          return [];
+        }
+        async verify(): Promise<boolean> {
+          // Reads instance state: a detached call throws "Cannot read properties of undefined".
+          return this.accepted;
+        }
+      }
+      const log: string[] = [];
+      const engine = engineFor(kernelWith(log));
+      engine.registerProvider(new StaticRouteDiscoveryProvider('static', [route('eth', '0.0.0.0/0')]));
+      engine.registerProvider(new StatefulVerifier());
+      const decision = await engine.decide({ destination: parseDestination('8.8.8.8') });
+      const plan = await engine.applyPlan(decision.plan);
+      expect(plan.verification.status).toBe('succeeded');
+      expect(log).toEqual([`apply:${plan.id}`]);
+    });
+
+    it('rolls back a route the kernel already applied when verification throws', async () => {
+      const log: string[] = [];
+      const engine = engineFor(kernelWith(log));
+      engine.registerProvider(new StaticRouteDiscoveryProvider('static', [route('eth', '0.0.0.0/0')]));
+      engine.registerProvider({
+        id: 'throwing-verifier',
+        discoverRoutes: async () => [],
+        verify: async () => {
+          throw new Error('probe crashed');
+        },
+      });
+      const decision = await engine.decide({ destination: parseDestination('8.8.8.8') });
+      const plan = await engine.applyPlan(decision.plan);
+      expect(plan.verification.status).toBe('failed');
+      expect(log).toEqual([`apply:${plan.id}`, `rollback:${plan.id}`]);
+    });
+
+    it('does not attempt a rollback when the kernel never applied the route', async () => {
+      const log: string[] = [];
+      const kernel = new KernelRuntime(undefined, { id: 'operator', capabilities: ['network.route'] });
+      kernel.registerContract(
+        createContract({
+          namespace: 'routing',
+          version: '1.0.0',
+          operations: {
+            applyRoutePlan: {
+              capability: 'network.route',
+              execute: (input: RoutePlan) => {
+                log.push(`apply:${input.id}`);
+                throw new Error('ip refused');
+              },
+            },
+            rollbackRoutePlan: {
+              capability: 'network.route',
+              execute: (input: RoutePlan) => {
+                log.push(`rollback:${input.id}`);
+                return { ok: true };
+              },
+            },
+          },
+        }),
+      );
+      const engine = engineFor(kernel);
+      engine.registerProvider(new StaticRouteDiscoveryProvider('static', [route('eth', '0.0.0.0/0')]));
+      engine.registerProvider({ id: 'v', discoverRoutes: async () => [], verify: async () => true });
+      const decision = await engine.decide({ destination: parseDestination('8.8.8.8') });
+      const plan = await engine.applyPlan(decision.plan);
+      expect(plan.verification.status).toBe('failed');
+      // The kernel bus retries a failing operation; what matters is that nothing is rolled back,
+      // because nothing was ever applied.
+      expect(log.length).toBeGreaterThan(0);
+      expect(log.every((entry) => entry === `apply:${plan.id}`)).toBe(true);
+    });
+
+    it('proves a rollback only from a provider that can observe it, and fails closed otherwise', async () => {
+      const engine = engineFor(kernelWith([]));
+      const plan = (await engine.decide({ destination: parseDestination('8.8.8.8'), routes: [route('eth', '0.0.0.0/0')] })).plan;
+      expect(await engine.verifyRollback(plan)).toBe(false); // nobody can observe it
+
+      engine.registerProvider({ id: 'yes', discoverRoutes: async () => [], verifyRolledBack: async () => true });
+      expect(await engine.verifyRollback(plan)).toBe(true);
+
+      engine.registerProvider({ id: 'no', discoverRoutes: async () => [], verifyRolledBack: async () => false });
+      expect(await engine.verifyRollback(plan)).toBe(false); // any dissent means unproven
+
+      const thrown = engineFor(kernelWith([]));
+      thrown.registerProvider({
+        id: 'broken',
+        discoverRoutes: async () => [],
+        verifyRolledBack: async () => {
+          throw new Error('cannot read routing table');
+        },
+      });
+      expect(await thrown.verifyRollback(plan)).toBe(false);
+    });
+
+    it('confirms a plan through the kernel, and reports false instead of throwing when it cannot', async () => {
+      const confirmed: string[] = [];
+      const withConfirm = engineFor(
+        kernelWith([], {
+          confirmRoutePlan: {
+            capability: 'network.route',
+            execute: (input: RoutePlan) => {
+              confirmed.push(input.id);
+              return { ok: true };
+            },
+          },
+        }),
+      );
+      const plan = (await withConfirm.decide({ destination: parseDestination('8.8.8.8'), routes: [route('eth', '0.0.0.0/0')] })).plan;
+      expect(await withConfirm.confirmPlan(plan)).toBe(true);
+      expect(confirmed).toEqual([plan.id]);
+
+      // A kernel whose routing contract has no confirm operation, and an engine with no kernel.
+      expect(await engineFor(kernelWith([])).confirmPlan(plan)).toBe(false);
+      expect(await new RoutingEngine().confirmPlan(plan)).toBe(false);
+    });
+  });
+
+  it('does not report a live route application as successful without a kernel runtime', async () => {
+    const engine = new RoutingEngine();
+    const decision = await engine.decide({
+      destination: parseDestination('8.8.8.8'),
+      routes: [route('eth', '0.0.0.0/0')],
+    });
+    const plan = await engine.applyPlan(decision.plan);
+    expect(plan.verification.status).toBe('failed');
+  });
+
+  it('does not report failover or recovery as successful when no path is executable', async () => {
+    const engine = new RoutingEngine();
+    const failover = await engine.failover({
+      destination: parseDestination('8.8.8.8'),
+      routes: [route('bad', '0.0.0.0/0', 1, 10)],
+    });
+    const recovery = await engine.recover({
+      destination: parseDestination('8.8.8.8'),
+      routes: [route('bad', '0.0.0.0/0', 1, 10)],
+    });
+    expect(failover.selectedPath).toBeUndefined();
+    expect(recovery.selectedPath).toBeUndefined();
   });
 
   it('is idempotent for concurrent route change requests', async () => {

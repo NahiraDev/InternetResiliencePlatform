@@ -1,0 +1,485 @@
+/**
+ * Linux network control plane composition.
+ *
+ * Wires the concrete Linux data-plane components into the
+ * {@link CanonicalNetworkControlPlane} contract consumed by
+ * {@link ResilienceRuntime} via {@link CanonicalNetworkRuntimeAdapter}.
+ *
+ * This is the production composition for Linux: it creates a
+ * {@link KernelRuntime} with the production routing contract registered, a
+ * {@link RoutingEngine} with a real Linux route discovery/verification
+ * provider, and a {@link ConnectivityManager} with configured connectivity
+ * providers (including Starlink when reachable).
+ *
+ * This composition does NOT introduce a second control plane, policy engine,
+ * safety engine, or transaction executor. It is the concrete data-plane wiring
+ * behind the canonical {@link ResilienceRuntime}.
+ */
+
+import {
+  KernelRuntime,
+  type Principal,
+} from '@irp/kernel';
+import {
+  ConnectivityManager,
+  type ConnectivityProvider,
+} from '@irp/connectivity';
+import { StarlinkProvider } from '@irp/connectivity/starlink';
+import {
+  RoutingEngine,
+  type RouteDiscoveryProvider,
+  type RoutingDestination,
+} from '@irp/routing';
+import { MetricsRegistry } from '@irp/telemetry';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { createLinuxRoutingContract } from './linux-routing-contract.js';
+import type { LinuxRouteExecutor } from './linux-route-executor.js';
+import { FileRouteJournal } from './route-journal.js';
+import { LinuxRouteDiscoveryProvider, type LinuxRouteInterfaceMonitor } from './linux-route-discovery.js';
+import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
+import { LinuxUplinkFailover, type LinuxUplinkFailoverOptions } from './linux-uplink-failover.js';
+import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
+import { createLinuxGatewaySelectionPlane, GATEWAY_TRANSACTION_FILE } from './linux-gateway-selection.js';
+import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
+import { LinuxGatewayEgressObservationProvider } from './linux-gateway-egress-observation-provider.js';
+import { LinuxMptcpObservationProvider } from './linux-mptcp.js';
+import { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
+import type { RouteRecoveryReport } from './linux-route-executor.js';
+import type { LinuxWireGuardIntegration } from './linux-wireguard.js';
+import type {
+  CanonicalNetworkControlPlane,
+  CanonicalTunnelControlPlane,
+  GatewayRecoveryReport,
+  GatewayRegistrySelectionPlane,
+  ObservationProvider,
+} from '@irp/resilience-runtime';
+
+export type LinuxCanonicalNetworkExtensions = Partial<
+  Omit<CanonicalNetworkControlPlane, 'connectivity' | 'routing'>
+>;
+
+export interface LinuxNetworkControlPlaneOptions {
+  /**
+   * If true, enables live route mutation via the kernel. If false (default),
+   * the routing engine operates in observation/decision mode without applying
+   * mutations — the runtime remains in simulation for the mutation step.
+   */
+  readonly enableLiveRouteMutation?: boolean;
+  /** Network namespace for isolated execution (testing). */
+  readonly netns?: string;
+  /** Additional connectivity providers to register. */
+  readonly connectivityProviders?: readonly ConnectivityProvider[];
+  /**
+   * Whether to register the Linux host connectivity provider. Default: true.
+   * This discovers real network interfaces via `ip -j addr show` and exposes
+   * them as canonical ConnectivityResource[] in the ConnectivityManager.
+   */
+  readonly registerHostConnectivity?: boolean;
+  /** Whether to register the Starlink dish provider. Default: true. */
+  readonly registerStarlink?: boolean;
+  /**
+   * Include read-only Linux MPTCP capability, endpoint and path-manager observations.
+   * Defaults to true on Linux. This never changes sysctls or MPTCP endpoint configuration.
+   */
+  readonly registerMptcp?: boolean;
+  /** Starlink provider options (target, grpcurl, etc.) */
+  readonly starlinkOptions?: {
+    readonly target?: string;
+    readonly grpcurlCommand?: string;
+  };
+  /** Existing canonical DNS, tunnel, gateway and destination ports. */
+  readonly canonicalExtensions?: LinuxCanonicalNetworkExtensions;
+  /** Enable the existing gateway selector. Disabled unless explicitly enabled. */
+  readonly enableGatewaySelection?: boolean;
+  /** Custom primary route discovery provider (for testing). */
+  readonly routeDiscoveryProvider?: RouteDiscoveryProvider;
+  /** Additional route discovery providers, such as authenticated VPN tunnel routes. */
+  readonly routeDiscoveryProviders?: readonly RouteDiscoveryProvider[];
+  /** Dynamic health monitors for managed interfaces already visible in the kernel route table. */
+  readonly routeInterfaceMonitors?: readonly LinuxRouteInterfaceMonitor[];
+  /**
+   * Directory for durable state. When set, route mutations are journaled to
+   * `<stateDirectory>/route-journal` before the kernel is touched so an interrupted mutation
+   * can be rolled back after a crash. Without it the journal is in-memory only.
+   */
+  readonly stateDirectory?: string;
+  /**
+   * Enables real destination-reachability verification after a route mutation by wiring a TCP
+   * probe into the canonical `verifyDestination` hook. The probe connects to the destination on
+   * `port` from the same network namespace the executor mutates (`netns`, or the host).
+   *
+   * Without it no `verifyDestination` is provided, and the canonical adapter fails live mutations
+   * closed rather than accepting a route that merely exists in the kernel table.
+   */
+  readonly destinationProbe?: {
+    readonly port: number;
+    readonly timeoutMs?: number;
+  };
+  /**
+   * Local uplink failover between existing uplinks: moves the host's IPv4 default route from an
+   * uplink that stopped reaching the probe target to one that still does. The composition adds the
+   * measurement, the candidate routes and the observation; the change itself is made by the
+   * canonical runtime through the existing route executor. Mutually exclusive with gateway
+   * selection, which owns routing for its own destination.
+   */
+  readonly uplinkFailover?: Omit<LinuxUplinkFailoverOptions, 'netns'>;
+  /**
+   * The configured tunnel. Its control plane, route discovery, interface monitor and handshake
+   * observation are all wired from this one object.
+   */
+  readonly wireGuard?: LinuxWireGuardIntegration;
+  /**
+   * Gateway selection composition.
+   *
+   * The gateway plane is only created when the operator has configured a real tunnel, named the
+   * trusted connectivity sources and named the external destination that has to be reached
+   * through the tunnel. Without those, the plane is not created and gateway selection stays
+   * inert instead of inventing endpoints, credentials or trust.
+   */
+  readonly gatewaySelection?: {
+    /** The tunnel integration that carries gateway traffic. */
+    readonly tunnel?: LinuxWireGuardIntegration;
+    /** Connectivity source ids an operator explicitly trusts to act as a gateway. */
+    readonly trustedSourceIds?: readonly string[];
+    /** The external destination that must be reached through the gateway. */
+    readonly destination?: RoutingDestination;
+  };
+}
+
+export interface LinuxNetworkControlPlane {
+  readonly kernel: KernelRuntime;
+  readonly routing: RoutingEngine;
+  readonly connectivity: ConnectivityManager;
+  readonly controlPlane: CanonicalNetworkControlPlane;
+  /** Concrete route executor. Hosts recover through {@link recover}. */
+  readonly routeExecutor: LinuxRouteExecutor;
+  /** The configured tunnel integration, if any. */
+  readonly wireGuard?: LinuxWireGuardIntegration;
+  /** Uplink failover, when configured. */
+  readonly uplinkFailover?: LinuxUplinkFailover;
+  /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
+  readonly gatewayPlane?: GatewayRegistrySelectionPlane;
+  /** Read-only MPTCP kernel and endpoint diagnostics for the host network namespace. */
+  readonly mptcp: LinuxMptcpObservationProvider;
+  /** Observation providers this composition needs the runtime to collect from. */
+  readonly observationProviders: readonly ObservationProvider[];
+  /** Reconciles interrupted and committed state once at startup, before any cycle. */
+  recover(options: LinuxRecoveryOptions): Promise<LinuxRecoveryReport>;
+  /** The principal authorized for network.route capability. */
+  readonly principal: Principal;
+}
+
+export interface LinuxRecoveryOptions {
+  /** False in simulation: nothing on the host may change. */
+  readonly recoverRoutes: boolean;
+  /** Reverting an unfinished gateway needs the same live authority as creating it. */
+  readonly allowGatewayMutation: boolean;
+}
+
+export interface LinuxRecoveryReport {
+  /** Absent when route recovery was not allowed to run. */
+  readonly routes?: RouteRecoveryReport;
+  readonly gateway?: GatewayRecoveryReport;
+}
+
+/**
+ * The tunnel as seen by everything except gateway selection when gateway selection owns it: it can
+ * be observed and verified, never connected or torn down through a second path.
+ */
+const gatewayOwnedTunnel = (
+  tunnel: LinuxWireGuardIntegration['controlPlane'],
+): CanonicalTunnelControlPlane => {
+  const refuse = async (): Promise<never> => {
+    throw new Error('the tunnel lifecycle is owned by gateway selection');
+  };
+  return {
+    get configured() {
+      return tunnel.configured;
+    },
+    get activeTunnel() {
+      return tunnel.activeTunnel;
+    },
+    get managedTunnel() {
+      return tunnel.managedTunnel;
+    },
+    connect: refuse,
+    reconnect: refuse,
+    verify: (tunnelId) => tunnel.verify(tunnelId),
+    // Nothing was established through this view, so there is nothing for it to undo.
+    rollback: async () => true,
+  };
+};
+
+const NETWORK_ROUTE_PRINCIPAL: Principal = {
+  id: 'linux-route-operator',
+  capabilities: ['network.route', 'network.inspect'],
+  metadata: { source: 'linux-network-control-plane' },
+};
+
+/**
+ * Creates the production Linux network control plane.
+ *
+ * The control plane is returned as a {@link CanonicalNetworkControlPlane}
+ * suitable for injection into {@link createCanonicalRuntime} via the
+ * `networkControlPlane` option.
+ */
+export function createLinuxNetworkControlPlane(
+  options: LinuxNetworkControlPlaneOptions = {},
+  metrics?: MetricsRegistry,
+): LinuxNetworkControlPlane {
+  const { enableLiveRouteMutation = false, netns, connectivityProviders = [] } = options;
+  const mptcp = new LinuxMptcpObservationProvider();
+
+  // 1. Create the kernel and register the production routing contract.
+  const kernel = new KernelRuntime(undefined, NETWORK_ROUTE_PRINCIPAL);
+  const { contract: routingContract, executor: routeExecutor } = createLinuxRoutingContract({
+    ...(netns ? { netns } : {}),
+    ...(options.stateDirectory
+      ? { journal: new FileRouteJournal(join(options.stateDirectory, 'route-journal')) }
+      : {}),
+  });
+  kernel.registerContract(routingContract);
+
+  // 2. Create the routing engine with the kernel (if live mutation enabled)
+  //    and a real Linux route discovery provider.
+  const routing = new RoutingEngine({
+    ...(enableLiveRouteMutation ? { kernel } : {}),
+    principal: NETWORK_ROUTE_PRINCIPAL,
+    ...(metrics ? { metrics } : {}),
+  });
+
+  if (options.uplinkFailover && (options.gatewaySelection || options.enableGatewaySelection)) {
+    throw new Error(
+      'uplink failover and gateway selection both manage routes and cannot be enabled together',
+    );
+  }
+  const uplinkFailover = options.uplinkFailover
+    ? new LinuxUplinkFailover({ ...options.uplinkFailover, ...(netns ? { netns } : {}) })
+    : undefined;
+
+  const wireGuard = options.wireGuard ?? options.gatewaySelection?.tunnel;
+  const interfaceMonitors = [
+    ...(options.routeInterfaceMonitors ?? []),
+    ...(wireGuard ? [wireGuard.routeDiscoveryProvider.interfaceMonitor] : []),
+  ];
+  const discoveryProvider =
+    options.routeDiscoveryProvider ??
+    new LinuxRouteDiscoveryProvider({
+      ...(netns ? { netns } : {}),
+      ...(interfaceMonitors.length ? { interfaceMonitors } : {}),
+      ...(uplinkFailover ? { excludeRoute: uplinkFailover.excludesFromGeneralDiscovery } : {}),
+    });
+  routing.registerProvider(discoveryProvider);
+  if (uplinkFailover) {
+    routing.registerProvider(uplinkFailover.routeProvider);
+    if (options.uplinkFailover?.failback) {
+      routing.registerPolicy(uplinkFailover.failbackPolicyProvider);
+    }
+  }
+  for (const provider of [
+    ...(options.routeDiscoveryProviders ?? []),
+    ...(wireGuard ? [wireGuard.routeDiscoveryProvider] : []),
+  ]) {
+    if (provider.id === discoveryProvider.id) {
+      throw new Error('route discovery provider IDs must be unique');
+    }
+    routing.registerProvider(provider);
+  }
+
+  // 3. Create the connectivity manager and register providers.
+  const connectivity = new ConnectivityManager({});
+
+  const providers: ConnectivityProvider[] = [...connectivityProviders];
+
+  // Register Linux host connectivity provider (real network interfaces).
+  if (options.registerHostConnectivity !== false) {
+    const hostProvider = new LinuxHostConnectivityProvider({
+      ...(netns ? { netns } : {}),
+      ...(uplinkFailover
+        ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
+        : {}),
+    });
+    providers.push(hostProvider);
+  }
+
+  // Register Starlink dish provider (monitor/health-check only).
+  if (options.registerStarlink !== false) {
+    const starlink = new StarlinkProvider({
+      ...(options.starlinkOptions?.target
+        ? { target: options.starlinkOptions.target }
+        : {}),
+      ...(options.starlinkOptions?.grpcurlCommand
+        ? { grpcurlCommand: options.starlinkOptions.grpcurlCommand }
+        : {}),
+    });
+    providers.push(starlink);
+  }
+
+  for (const provider of providers) {
+    // registerProvider is async but we can fire-and-forget at composition time;
+    // the runtime will discover resources when it runs a cycle.
+    void connectivity.registerProvider(provider);
+  }
+
+  // 4. Compose extensions into the single canonical control plane.
+  const generalVerifyDestination =
+    options.canonicalExtensions?.verifyDestination ??
+    (options.destinationProbe
+      ? createLinuxDestinationVerifier({
+          port: options.destinationProbe.port,
+          ...(options.destinationProbe.timeoutMs !== undefined
+            ? { timeoutMs: options.destinationProbe.timeoutMs }
+            : {}),
+          ...(netns ? { netns } : {}),
+        })
+      : undefined);
+  // The default route is verified against the uplink probe target; every other destination keeps
+  // the verifier it already had, and without one it still fails closed.
+  const verifyDestination: CanonicalNetworkControlPlane['verifyDestination'] = uplinkFailover
+    ? async (destination, context) =>
+        (await uplinkFailover.verifyDefaultRoute(destination)) ??
+        (generalVerifyDestination
+          ? generalVerifyDestination(destination, context)
+          : { status: 'unknown' as const, reason: 'no destination verifier is configured' })
+    : generalVerifyDestination;
+  if (options.enableGatewaySelection === true && !options.gatewaySelection) {
+    throw new Error(
+      'enableGatewaySelection requires a gatewaySelection configuration with a real tunnel, ' +
+        'the explicitly trusted connectivity source ids and the external destination to verify. ' +
+        'Gateway selection is never created from source discovery alone.',
+    );
+  }
+  const gatewayPlane =
+    options.canonicalExtensions?.gatewaySelection === undefined && options.gatewaySelection
+      ? createLinuxGatewaySelectionPlane(connectivity, {
+          ...(wireGuard ? { tunnel: wireGuard } : {}),
+          ...(options.gatewaySelection.trustedSourceIds
+            ? { trustedSourceIds: options.gatewaySelection.trustedSourceIds }
+            : {}),
+          ...(options.gatewaySelection.destination
+            ? { destination: options.gatewaySelection.destination }
+            : {}),
+          routing,
+          ...(netns ? { netns } : {}),
+          ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),
+        })
+      : undefined;
+  const gatewaySelection = options.canonicalExtensions?.gatewaySelection ?? gatewayPlane;
+  const tunnel =
+    options.canonicalExtensions?.tunnel ??
+    (wireGuard
+      ? gatewayPlane
+        ? gatewayOwnedTunnel(wireGuard.controlPlane)
+        : wireGuard.controlPlane
+      : undefined);
+  const controlPlane: CanonicalNetworkControlPlane = {
+    ...options.canonicalExtensions,
+    connectivity,
+    routing,
+    ...(tunnel ? { tunnel } : {}),
+    ...(gatewaySelection ? { gatewaySelection } : {}),
+    ...(verifyDestination ? { verifyDestination } : {}),
+  };
+
+  // One owner of the tunnel lifecycle: the gateway when it exists, otherwise the handshake observer.
+  const observationProviders: ObservationProvider[] =
+    (options.registerMptcp ?? process.platform === 'linux') ? [mptcp] : [];
+  if (uplinkFailover) observationProviders.push(uplinkFailover.observationProvider);
+  const gatewayDestination = options.gatewaySelection?.destination;
+  if (gatewayPlane && gatewayDestination) {
+    const probeDestination = createLinuxDestinationVerifier({
+      port: gatewayDestination.port ?? 443,
+      ...(netns ? { netns } : {}),
+    });
+    observationProviders.push(
+      new LinuxGatewayEgressObservationProvider(gatewayDestination, async (destination, context) => {
+        await gatewayPlane.reconcilePending();
+        const outcome = await probeDestination(destination, context);
+        return gatewayPlane.observeDestination(outcome);
+      }),
+    );
+  } else if (wireGuard) {
+    observationProviders.push(
+      new LinuxWireGuardObservationProvider({
+        controlPlane: wireGuard.controlPlane,
+        autoConnect: wireGuard.configuration.autoConnect,
+        maxRecoveryAttempts: 2,
+      }),
+    );
+  }
+
+  const recover = async (recovery: LinuxRecoveryOptions): Promise<LinuxRecoveryReport> => {
+    let retain: readonly string[] = [];
+    // A record left behind while gateway selection is no longer configured is reported and its
+    // route is kept; nothing can be verified or reverted safely without the configuration.
+    let abandoned: GatewayRecoveryReport | undefined;
+    const recordFile = options.stateDirectory
+      ? join(options.stateDirectory, GATEWAY_TRANSACTION_FILE)
+      : undefined;
+    try {
+      if (gatewayPlane) retain = gatewayPlane.committedRoutePlanIds();
+      else if (recordFile && existsSync(recordFile)) {
+        const record = new FileGatewayTransactionStore(recordFile).read();
+        if (record) {
+          if (record.state === 'committed' || record.state === 'reverting')
+            retain = [record.routePlan?.id, record.underlayPlan?.id].filter((id) => id !== undefined);
+          abandoned = {
+            outcome: 'pending',
+            gatewayId: record.gatewayId,
+            reason: `a gateway record exists but gateway selection is not configured; interface ${record.interfaceName} and its route were left unchanged`,
+          };
+        }
+      }
+    } catch {
+      if (!gatewayPlane)
+        abandoned = { outcome: 'pending', reason: 'an unreadable gateway record exists; nothing was changed' };
+      // An unreadable record is reported by the gateway recovery below.
+    }
+    // Routes first: an unverified route is undone before the interface under it is touched.
+    const routes = recovery.recoverRoutes
+      ? await routeExecutor.recoverInterrupted(Date.now, new Set(retain))
+      : undefined;
+    const gateway =
+      gatewayPlane && wireGuard
+        ? await gatewayPlane.recover({
+            allowMutation: recovery.allowGatewayMutation && enableLiveRouteMutation,
+            adopt: () => wireGuard.controlPlane.adopt(),
+            discardOrphan: () => wireGuard.controlPlane.discardOrphan(),
+          })
+        : abandoned;
+    return { ...(routes ? { routes } : {}), ...(gateway ? { gateway } : {}) };
+  };
+
+  return {
+    kernel,
+    routing,
+    connectivity,
+    controlPlane,
+    routeExecutor,
+    principal: NETWORK_ROUTE_PRINCIPAL,
+    ...(wireGuard ? { wireGuard } : {}),
+    ...(uplinkFailover ? { uplinkFailover } : {}),
+    ...(gatewayPlane ? { gatewayPlane } : {}),
+    mptcp,
+    observationProviders,
+    recover,
+  };
+}
+
+/**
+ * Type guard for {@link CanonicalNetworkControlPlane} to satisfy the
+ * `networkControlPlane` option of {@link createCanonicalRuntime}.
+ */
+export function isLinuxNetworkControlPlane(
+  value: unknown,
+): value is LinuxNetworkControlPlane {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'kernel' in value &&
+    'routing' in value &&
+    'connectivity' in value &&
+    'controlPlane' in value
+  );
+}

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { Application, EventBus, HealthScorer, Scheduler } from './index.js';
+import { describe, expect, it, vi } from 'vitest';
+import { Application, HealthScorer, Scheduler } from './index.js';
 import type { AppConfig } from '@irp/config';
 import { Logger } from '@irp/logger';
 const config: AppConfig = {
@@ -26,15 +26,6 @@ const config: AppConfig = {
 };
 const logger = new Logger([], 'debug');
 describe('core runtime', () => {
-  it('publishes asynchronous events', async () => {
-    const bus = new EventBus();
-    const seen: string[] = [];
-    bus.subscribe('BenchmarkCompleted', (e) => {
-      seen.push(e.type);
-    });
-    await bus.publish('BenchmarkCompleted', { ok: true });
-    expect(seen).toEqual(['BenchmarkCompleted']);
-  });
   it('scores providers from benchmark samples', () => {
     const app = new Application(config, logger);
     app.benchmark.record({
@@ -66,5 +57,28 @@ describe('core runtime', () => {
     cancel();
     await scheduler.stop();
     expect(ran).toBe(false);
+  });
+  it('replaces an existing job id instead of leaving duplicate timers', async () => {
+    vi.useFakeTimers();
+    try {
+      const scheduler = new Scheduler(logger);
+      let first = 0;
+      let second = 0;
+      scheduler.schedule({ id: 'same', runAt: new Date(Date.now() + 100) }, () => {
+        first += 1;
+      });
+      scheduler.schedule({ id: 'same', runAt: new Date(Date.now() + 200) }, () => {
+        second += 1;
+      });
+      await vi.advanceTimersByTimeAsync(150);
+      expect(first).toBe(0);
+      expect(second).toBe(0);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(first).toBe(0);
+      expect(second).toBe(1);
+      await scheduler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

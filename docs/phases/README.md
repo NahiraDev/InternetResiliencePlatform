@@ -4,67 +4,58 @@ Phase records are implementation and audit evidence. They are **not** the produc
 
 ## Canonical planning
 
-- [`../../ROADMAP.md`](../../ROADMAP.md) — concise roadmap authority.
-- [`../architecture/product-roadmap-70-phases.md`](../architecture/product-roadmap-70-phases.md) — detailed 70-phase execution contract.
-- [`../../PROJECT_STATE.md`](../../PROJECT_STATE.md) — current implementation truth.
-- [`../audits/phase-history-evidence-matrix.md`](../audits/phase-history-evidence-matrix.md) — historical implementation evidence for Phase 00–44 and numbering reconciliation.
+- [`../roadmap/MASTER_ROADMAP_V2.md`](../roadmap/MASTER_ROADMAP_V2.md) — current post-70 roadmap and dependency contract.
+- [`../../PROJECT_STATE.md`](../../PROJECT_STATE.md) — current implementation gate and handoff truth.
+- [`../audits/control-plane-execution-baseline-2026-09-03.md`](../audits/control-plane-execution-baseline-2026-09-03.md) — current control-plane architecture/gap baseline.
+- [`../audits/phase-history-evidence-matrix.md`](../audits/phase-history-evidence-matrix.md) — historical implementation evidence and numbering reconciliation for the 0–70 baseline.
+- [`../architecture/product-roadmap-70-phases.md`](../architecture/product-roadmap-70-phases.md) — historical/v1 detailed 0–70 phase contract.
 
-## Current boundary
+## Current implementation gate
 
-- **Roadmap:** 70 phases (0–70).
-- **Current phase:** Phase 56 — Unified Product API (**implementation complete; final verification required**).
-- **Phase 55:** Gateway Security & Supply-Chain Hardening is implemented; final verification status is tracked by its phase record and CI evidence.
-- **Phase 52:** Automated Tunnel Lifecycle is implementation-complete but remains pending final repository/runtime verification.
-- **Phase 51:** Automatic Gateway Selection is complete and verified by repository CI.
-- **Phase 49:** WireGuard provider implementation is complete after CI and Linux runtime verification.
-- **Phase 50:** OpenVPN provider implementation is complete after repository/runtime verification.
+- **Gate:** Phase 71 — Cross-Platform Distribution & GitHub Releases.
+- **Status:** implementation complete; external release-certification evidence remains pending.
+- **Next architecture track:** Phase 72 — Control-Plane Architecture Completion. It may be prepared while Phase 71 evidence is pending, but it must not be declared complete in a way that implies Phase 71 certification.
 
-## Canonical records with current verification status
+## Current records
 
-| Phase | Area | Status | Record |
-| ---: | --- | --- | --- |
-| 00 | Bootstrap | Historical baseline | [`phase-00.md`](phase-00.md) |
-| 39 | Device identity / remote client security | Implemented / verification as documented | [`phase-39.md`](phase-39.md) |
-| 40 | End-to-end resilience validation | Merged / verification evidence required | [`phase-40.md`](phase-40.md) |
-| 40 | Validation evidence | Evidence record | [`phase-40-evidence.md`](phase-40-evidence.md) |
-| 41 | External regional validation | Tooling present / independent validation required | [`phase-41.md`](phase-41.md) |
-| 42 | Remote client API integration | Implemented / verify current state | [`phase-42.md`](phase-42.md) |
-| 43 | Distributed probe federation | Implemented / final CI-runtime gate required | [`phase-43.md`](phase-43.md) |
-| 44 | Data analytics & decision intelligence | Implemented / final CI-runtime gate required | [`phase-44.md`](phase-44.md) |
-| 45 | Network identity & destination policy assurance | Implementation started / verification required | [`phase-45.md`](phase-45.md) |
-| 49 | WireGuard provider | Complete / verified | [`phase-49.md`](phase-49.md) |
-| 50 | Additional tunnel providers | Complete / verified | [`phase-50.md`](phase-50.md) |
-| 51 | Automatic Gateway Selection | **Complete / verified** | [`phase-51.md`](phase-51.md) |
-| 52 | Automated Tunnel Lifecycle | **Implementation complete / verification in progress** | [`phase-52.md`](phase-52.md) |
-| 53 | Multi-Gateway Failover | **Implementation started / verification required** | [`phase-53.md`](phase-53.md) |
-| 55 | Gateway Security & Supply-Chain Hardening | **Implementation complete / verification in progress** | [`phase-55.md`](phase-55.md) |
-| 56 | Unified Product API | **Implementation complete / verification in progress** | [`phase-56.md`](phase-56.md) |
+| Phase | Area                                          | Status                                                      | Record                       |
+| ----: | --------------------------------------------- | ----------------------------------------------------------- | ---------------------------- |
+|    39 | Device Identity & Remote Client Security      | recorded / verification pending                             | [`phase-39.md`](phase-39.md) |
+|    40 | End-to-End Resilience Validation              | recorded / verification pending                             | [`phase-40.md`](phase-40.md) |
+|    41 | External Regional Validation                  | recorded / external validation pending                      | [`phase-41.md`](phase-41.md) |
+|    42 | Remote Client API Integration                 | recorded / verification pending                             | [`phase-42.md`](phase-42.md) |
+|    43 | Distributed Probe Federation                  | recorded / verification pending                             | [`phase-43.md`](phase-43.md) |
+|    44 | Data Analytics & Decision Intelligence        | recorded / verification pending                             | [`phase-44.md`](phase-44.md) |
+| 45–70 | Historical/v1 product phases                  | See state/evidence records                                  | Historical baseline          |
+|    71 | Cross-Platform Distribution & GitHub Releases | implementation complete / external release evidence pending | [`phase-71.md`](phase-71.md) |
+|    72 | Control-Plane Architecture Completion         | architecture preparation / Phase 71 gate pending            | [`phase-72.md`](phase-72.md) |
 
 ## Historical phases 01–38
 
-Canonical records for Phase 01–38 are intentionally **not** being generated mechanically. Git history proves that substantial implementation work occurred, but historical phase numbering drift means old phase numbers do not map one-to-one to the current 70-phase product contract.
+Canonical records for Phase 01–38 are intentionally **not** generated mechanically. Git history proves that substantial implementation work occurred, but historical phase numbering drift means old phase numbers do not map one-to-one to the current product contract.
 
-Use the [Historical Phase Evidence Matrix](../audits/phase-history-evidence-matrix.md) to see:
+Use the [Historical Phase Evidence Matrix](../audits/phase-history-evidence-matrix.md) to see historical implementation evidence, numbering drift, commit anchors and remaining reconciliation work.
 
-- the current roadmap contract;
-- historical implementation evidence;
-- known numbering drift;
-- commit/merge anchors;
-- which phases still require code/test/ADR/runtime reconciliation.
+A historical evidence entry is not a completion claim. A phase becomes a canonical completed record only after its capability cluster is mapped to the applicable product contract and its acceptance evidence is sufficiently reconstructed.
 
-A historical evidence entry is not a completion claim. A phase becomes a canonical completed record only after the historical capability cluster is mapped to the current contract and its acceptance evidence is sufficiently reconstructed.
+## Phase records 94–150
 
-## Future phase records
+Phases 94–150 have implementation records (`phase-94.md`…`phase-150.md`) written against local implementation and tests; all remain PARTIAL pending exact-SHA CI evidence. Do not create speculative reports for phases that have not started.
 
-Do not create speculative implementation reports for phases that have not started. Planned scope remains in the canonical 70-phase plan until implementation begins.
-
-| Range | Product track |
-| ---: | --- |
-| 46–55 | Gateway, tunnel and multi-path platform |
-| 56–60 | Unified control plane, Web Control Center and self-hosting |
-| 61–63 | Linux, macOS and Windows Full Clients |
-| 64–68 | Shared mobile core, iOS and Android Full Clients + native networking |
-| 69–70 | Cross-platform production hardening and v1.0 certification |
+|   Range | Product track                          |
+| ------: | -------------------------------------- |
+|   72–78 | Unified Control Plane                  |
+|   79–85 | Intent & Policy                        |
+|   86–92 | Connectivity Fabric                    |
+|   93–99 | Advanced Routing & Recovery            |
+| 100–106 | Telemetry & Network Intelligence       |
+| 107–113 | Security & Trust                       |
+| 114–120 | Fleet & Distributed Control            |
+| 121–127 | Intelligence, Simulation & Production  |
+| 128–134 | Data Plane & Traffic Engineering       |
+| 135–140 | Platform APIs & Extensibility          |
+| 141–145 | Privacy, Governance & Compliance       |
+| 146–150 | Reliability, Scale & Disaster Recovery |
 
 ## Phase-record rules
 

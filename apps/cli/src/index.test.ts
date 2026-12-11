@@ -1,28 +1,124 @@
-import { describe, expect, it, vi } from 'vitest';
-import { createProgram, printJson } from './index.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CliError, createProgram, printJson } from './index.js';
+
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+  while (cleanup.length) cleanup.pop()!();
+  vi.restoreAllMocks();
+  process.exitCode = undefined;
+});
+
+const serve = async (handler: (url: string, method: string, body: string) => unknown): Promise<string> => {
+  const dir = mkdtempSync(join(tmpdir(), 'irp-cli-'));
+  const path = join(dir, 'irp.sock');
+  const server: Server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const out = handler(req.url ?? '', req.method ?? '', body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(out));
+    });
+  });
+  await new Promise<void>((r) => server.listen(path, r));
+  cleanup.push(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  return path;
+};
+
+const run = async (...args: string[]): Promise<string> => {
+  const lines: string[] = [];
+  vi.spyOn(console, 'log').mockImplementation((m: unknown) => void lines.push(String(m)));
+  await createProgram().parseAsync(['node', 'irp', ...args]);
+  return lines.join('\n');
+};
 
 describe('CLI command registration', () => {
   it('registers core commands without parsing process argv at import time', () => {
     const commands = createProgram().commands.map((command) => command.name());
     expect(commands).toEqual(
-      expect.arrayContaining([
-        'version',
-        'status',
-        'config',
-        'providers',
-        'benchmark',
-        'metrics',
-        'events',
-        'reload',
-        'network',
-        'doctor',
-      ]),
+      expect.arrayContaining(['version', 'status', 'config', 'providers', 'benchmark', 'metrics', 'events', 'reload', 'network', 'runtime', 'doctor']),
     );
+  });
+  it('no longer ships commands that only pretended to act', () => {
+    const commands = createProgram().commands.map((command) => command.name());
+    expect(commands).not.toContain('autopilot');
+    const runtime = createProgram().commands.find((c) => c.name() === 'runtime')!;
+    expect(runtime.commands.map((c) => c.name())).not.toContain('conflicts');
   });
   it('serializes command output as stable pretty JSON', () => {
     const spy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     printJson({ status: 'created' });
     expect(spy).toHaveBeenCalledWith('{\n  "status": "created"\n}');
-    spy.mockRestore();
+  });
+});
+
+describe('CLI talks to the running daemon', () => {
+  it('status/decisions read from the daemon socket', async () => {
+    const socket = await serve((url) => {
+      if (url === '/v1/health') return { lifecycle: 'running', authorization: { requestedMode: 'safe', effectiveMode: 'safe', liveActive: false, blockers: [] }, storage: { persistent: true }, scheduler: { enabled: true } };
+      if (url === '/v1/snapshot') return { health: { status: 'healthy' } };
+      return [{ decisionId: 'd1', outcome: 'noop' }];
+    });
+    const status = JSON.parse(await run('status', '--socket', socket));
+    expect(status).toMatchObject({ reachable: true, state: 'healthy', effectiveMode: 'safe', storage: 'persistent' });
+    expect(process.exitCode).toBe(0);
+    expect(JSON.parse(await run('runtime', 'decisions', '--socket', socket))).toEqual([expect.objectContaining({ decisionId: 'd1', outcome: 'noop', execution: 'none', executedAndVerified: false })]);
+  });
+
+  it('cycle posts safe by default, simulation on request', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url, method, body) => { seen.push(`${method} ${url} ${body}`); return { ok: true }; });
+    await run('runtime', 'cycle', '--socket', socket);
+    await run('runtime', 'cycle', '--simulate', '--socket', socket);
+    expect(seen).toEqual(['POST /v1/cycle {"mode":"safe"}', 'POST /v1/cycle {"mode":"simulation"}']);
+  });
+
+  it('refuses a live cycle without contacting the daemon', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url) => { seen.push(url); return {}; });
+    await expect(run('runtime', 'cycle', '--live', '--socket', socket)).rejects.toThrow(CliError);
+    expect(seen).toEqual([]);
+  });
+
+  it('fails loudly (not with fake output) when no daemon is running', async () => {
+    const socket = join(tmpdir(), 'irp-cli-missing', 'none.sock');
+    await expect(run('status', '--socket', socket)).rejects.toThrow(/no daemon is listening/);
+  });
+
+  it('doctor reports unreachable daemon and exits non-zero', async () => {
+    const socket = join(tmpdir(), 'irp-cli-missing', 'none.sock');
+    const out = JSON.parse(await run('doctor', '--socket', socket)) as { running: boolean; state: string };
+    expect(out.running).toBe(false);
+    expect(out.state).toBe('unreachable');
+    expect(process.exitCode).toBe(3);
+  });
+});
+
+describe('irp gateway', () => {
+  it('inspects, reverts and resumes through the daemon', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url, method, body) => {
+      seen.push(`${method} ${url} ${body}`);
+      return url.endsWith('/revert') ? { outcome: 'reverted' } : { ok: true };
+    });
+    await run('gateway', 'status', '--socket', socket);
+    await run('gateway', 'revert', 'gw', '--revision', 'r1', '--socket', socket);
+    await run('gateway', 'resume', 'gw', '--socket', socket);
+    expect(seen).toEqual([
+      'GET /v1/gateway ',
+      'POST /v1/gateway/revert {"gatewayId":"gw","revision":"r1"}',
+      'POST /v1/gateway/resume {"gatewayId":"gw"}',
+    ]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('exits non-zero when the revert is incomplete', async () => {
+    const socket = await serve(() => ({ outcome: 'incomplete', remaining: ['interface'] }));
+    expect(await run('gateway', 'revert', 'gw', '--socket', socket)).toContain('incomplete');
+    expect(process.exitCode).toBe(1);
   });
 });

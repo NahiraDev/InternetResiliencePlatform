@@ -1,5 +1,6 @@
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { connect as tlsConnect } from 'node:tls';
 import { performance } from 'node:perf_hooks';
 import { connect as tlsConnect } from 'node:tls';
 import { URL } from 'node:url';
@@ -40,60 +41,46 @@ export class NodeHTTPProvider implements HTTPProvider {
   async tlsHandshake(url: string, signal: AbortSignal): Promise<TLSResult> {
     signal.throwIfAborted();
     const u = new URL(url);
-    if (u.protocol !== 'https:') {
-      throw new Error('TLS handshake requires an https URL');
-    }
+    if (u.protocol !== 'https:') throw new Error('TLS handshake requires an https URL');
 
     const start = performance.now();
-
-    return new Promise<TLSResult>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       let settled = false;
-
       const socket = tlsConnect({
         host: u.hostname,
         port: Number(u.port) || 443,
         servername: u.hostname,
-        rejectUnauthorized: false,
+        rejectUnauthorized: true,
       });
 
-      const cleanup = () => {
+      const cleanup = (): void => {
         signal.removeEventListener('abort', onAbort);
-        socket.removeListener('secureConnect', onSecureConnect);
-        socket.removeListener('error', onError);
+        socket.removeAllListeners();
       };
 
-      const finish = (callback: () => void) => {
+      const fail = (error: unknown): void => {
         if (settled) return;
         settled = true;
         cleanup();
-        callback();
-      };
-
-      const onSecureConnect = () => {
-        finish(() =>
-          resolve({
-            handshakeMs: performance.now() - start,
-            authorized: socket.authorized,
-          }),
-        );
-        socket.end();
-      };
-
-      const onError = (error: Error) => {
-        finish(() => reject(error));
-      };
-
-      const onAbort = () => {
-        const reason = signal.reason ?? new Error('TLS handshake aborted');
-        finish(() => reject(reason));
         socket.destroy();
+        reject(error);
       };
 
-      socket.once('secureConnect', onSecureConnect);
-      socket.once('error', onError);
-      signal.addEventListener('abort', onAbort, { once: true });
+      const onAbort = (): void => {
+        fail(signal.reason ?? new Error('TLS handshake aborted'));
+      };
 
-      if (signal.aborted) onAbort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      socket.once('secureConnect', () => {
+        if (settled) return;
+        settled = true;
+        const handshakeMs = performance.now() - start;
+        const authorized = socket.authorized;
+        cleanup();
+        socket.destroy();
+        resolve({ handshakeMs, authorized });
+      });
+      socket.once('error', fail);
     });
   }
 
@@ -123,13 +110,13 @@ const fetchLike = async (url: string, signal: AbortSignal): Promise<HTTPResult> 
         res.on('data', (chunk: Buffer) => {
           bytes += chunk.length;
         });
-        res.on('end', () =>
+        res.on('end', () => {
           resolve({
             responseMs: performance.now() - start,
             statusCode: res.statusCode ?? 0,
             bytes,
-          }),
-        );
+          });
+        });
       },
     );
     req.on('error', reject);

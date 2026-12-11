@@ -6,6 +6,12 @@ import type {
   RuntimeContext,
 } from './domain/types.js';
 import { deepFreeze, nextId, nowIso } from './domain/ids.js';
+import {
+  CanonicalNetworkRuntimeAdapter,
+  type CanonicalNetworkControlPlane,
+} from './canonical-network-adapter.js';
+import { CanonicalTunnelRuntimeAdapter } from './canonical-tunnel-adapter.js';
+
 export type RuntimeSubsystem =
   | 'network-intelligence'
   | 'connectivity'
@@ -38,6 +44,17 @@ export interface RuntimeAdapter {
     context: RuntimeContext,
   ): Promise<ActionVerification>;
   rollback?(plan: ActionPlan, context: RuntimeContext): Promise<ActionExecution>;
+  /**
+   * Proves from observed state that `rollback` took effect. When absent, the boundary falls back
+   * to re-running `verify`, which checks the post-mutation postconditions and so cannot confirm a
+   * rollback of a mutation that failed verification.
+   */
+  verifyRollback?(plan: ActionPlan, context: RuntimeContext): Promise<ActionVerification>;
+  /**
+   * Makes a verified mutation durable. Called by the privileged boundary in its commit phase,
+   * only after `verify` succeeded; a throw is a failed commit and the mutation is compensated.
+   */
+  commit?(plan: ActionPlan, context: RuntimeContext): Promise<void>;
 }
 export class RuntimeAdapterRegistry {
   private readonly adapters = new Map<string, RuntimeAdapter>();
@@ -114,7 +131,9 @@ export class DeterministicRuntimeAdapter implements RuntimeAdapter {
     return createAdapterExecution(plan, context, context.mode !== 'live', 'success');
   }
 }
-export const createDefaultRuntimeAdapterRegistry = () => {
+export const createDefaultRuntimeAdapterRegistry = (
+  networkControlPlane?: CanonicalNetworkControlPlane,
+) => {
   const r = new RuntimeAdapterRegistry();
   const defs: RuntimeAdapterDescriptor[] = [
     ['network-intelligence', 'network-intelligence', ['network.observe'], ['health_reprobe']],
@@ -139,6 +158,14 @@ export const createDefaultRuntimeAdapterRegistry = () => {
     verificationSupport: true,
     recoverySupport: subsystem === 'failover',
   }));
+  // `findForAction` returns the first registered match, so the canonical adapters must be
+  // registered BEFORE the deterministic placeholders. Registered after them, the placeholder for
+  // the same action (supportsLive: false) always won, and every live route/failover/DNS action was
+  // rejected at validation with "adapter ... does not support live execution" without ever
+  // reaching the kernel executor.
+  if (networkControlPlane) r.register(new CanonicalNetworkRuntimeAdapter(networkControlPlane));
+  if (networkControlPlane?.tunnel)
+    r.register(new CanonicalTunnelRuntimeAdapter(networkControlPlane.tunnel));
   for (const d of defs) r.register(new DeterministicRuntimeAdapter(d));
   return r;
 };

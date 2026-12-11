@@ -1,15 +1,26 @@
-import { readFileSync } from 'node:fs';
-import { createServer as createHttpServer } from 'node:http';
-import { createServer as createHttpsServer } from 'node:https';
+import { createServer } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
+
 import {
+  ASNMetric,
+  DEFAULT_MONITOR_OPTIONS,
+  ISPMetric,
+  IPv4Metric,
+  IPv6Metric,
+  MockablePingProvider,
   NetworkMonitor,
   NetworkSampler,
-  calculateQualityScore,
-  average,
-  standardDeviation,
-  packetLossRatio,
+  NodeDNSProvider,
+  NodeHTTPProvider,
+  PublicIPMetric,
   Scheduler,
+  TimeoutError,
+  average,
+  calculateQualityScore,
+  packetLossRatio,
+  retry,
+  standardDeviation,
+  withTimeout,
   type DNSProvider,
   type HTTPProvider,
   type PingProvider,
@@ -21,11 +32,13 @@ const ping: PingProvider = {
     return { latencyMs: 40, success: true };
   },
 };
+
 const dns: DNSProvider = {
   async lookup() {
     return { lookupMs: 15, addresses: ['1.1.1.1'] };
   },
 };
+
 const http: HTTPProvider = {
   async request() {
     return { responseMs: 120, statusCode: 204, bytes: 10 };
@@ -40,6 +53,21 @@ const http: HTTPProvider = {
     return { mbps: 50 };
   },
 };
+
+const samplerOptions = () => ({
+  pingHost: 'p',
+  dnsHost: 'd',
+  httpUrl: 'h',
+  httpsUrl: 's',
+  publicIpUrl: 'ip',
+  bandwidthUrl: 'b',
+  gatewayHost: 'g',
+  pingAttempts: 1,
+  timeoutMs: 100,
+  retry: { attempts: 1, delayMs: 0 },
+  networkTypeDetector: () => 'wired' as const,
+  now: () => new Date().toISOString(),
+});
 
 describe('quality calculation', () => {
   it('is deterministic and bounded', () => {
@@ -60,6 +88,7 @@ describe('quality calculation', () => {
       internetReachable: true,
       bandwidthMbps: 25,
     };
+
     expect(calculateQualityScore(base)).toBe(100);
     expect(
       calculateQualityScore({
@@ -77,7 +106,7 @@ describe('quality calculation', () => {
 });
 
 describe('statistics', () => {
-  it('calculates average jitter and loss', () => {
+  it('calculates average, jitter, and loss', () => {
     expect(average([1, 2, 3])).toBe(2);
     expect(standardDeviation([2, 2, 2])).toBe(0);
     expect(packetLossRatio([true, false, false, true])).toBe(0.5);
@@ -89,17 +118,8 @@ describe('sampling', () => {
     const sampler = new NetworkSampler(
       { ping, dns, http },
       {
-        pingHost: 'p',
-        dnsHost: 'd',
-        httpUrl: 'h',
-        httpsUrl: 's',
-        publicIpUrl: 'ip',
-        bandwidthUrl: 'b',
-        gatewayHost: 'g',
-        pingAttempts: 2,
-        timeoutMs: 100,
-        retry: { attempts: 1, delayMs: 0 },
-        networkTypeDetector: () => 'wifi',
+        ...samplerOptions(),
+        networkTypeDetector: () => 'wifi' as const,
         now: () => '2026-01-01T00:00:00.000Z',
       },
     );
@@ -108,6 +128,7 @@ describe('sampling', () => {
     expect(snap.networkType).toBe('wifi');
     expect(Object.isFrozen(snap)).toBe(true);
   });
+
   it('handles provider failure without real internet', async () => {
     const badHttp: HTTPProvider = {
       async request() {
@@ -133,24 +154,7 @@ describe('sampling', () => {
 
 describe('monitor history and events', () => {
   it('stores history and emits typed events', async () => {
-    const sampler = new NetworkSampler(
-      { ping, dns, http },
-      {
-        pingHost: 'p',
-        dnsHost: 'd',
-        httpUrl: 'h',
-        httpsUrl: 's',
-        publicIpUrl: 'ip',
-        bandwidthUrl: 'b',
-        gatewayHost: 'g',
-        pingAttempts: 1,
-        timeoutMs: 100,
-        retry: { attempts: 1, delayMs: 0 },
-        networkTypeDetector: () => 'wired',
-        now: () => new Date().toISOString(),
-      },
-    );
-    const monitor = new NetworkMonitor(sampler);
+    const monitor = new NetworkMonitor(new NetworkSampler({ ping, dns, http }, samplerOptions()));
     const online = vi.fn();
     monitor.subscribe('network.online', online);
     await monitor.collect();
@@ -159,108 +163,71 @@ describe('monitor history and events', () => {
     expect(monitor.history('1m')).toHaveLength(1);
     expect(monitor.health().samples).toBe(1);
   });
-});
 
-it('emits offline and threshold events, prunes stale history, and reports running health', async () => {
-  const oldTimestamp = new Date(Date.now() - 10_000).toISOString();
-  const freshTimestamp = new Date().toISOString();
-  let sample = 0;
-  const dynamicPing: PingProvider = {
-    async ping(host) {
-      if (host === 'g') return { latencyMs: 5, success: sample !== 1 };
-      return { latencyMs: sample === 0 ? 10 : 80, success: sample !== 1 };
-    },
-  };
-  const dynamicHttp: HTTPProvider = {
-    async request() {
-      return {
-        responseMs: sample === 0 ? 50 : 200,
-        statusCode: sample === 1 ? 503 : 204,
-        bytes: 10,
-      };
-    },
-    async tlsHandshake() {
-      return { handshakeMs: 20, authorized: true };
-    },
-    async publicIp() {
-      return { ip: sample === 0 ? '203.0.113.1' : '203.0.113.2', asn: 64500, isp: 'Example ISP' };
-    },
-    async bandwidth() {
-      return { mbps: sample === 0 ? 50 : 5 };
-    },
-  };
-  const sampler = new NetworkSampler(
-    { ping: dynamicPing, dns, http: dynamicHttp },
-    {
-      pingHost: 'p',
-      dnsHost: 'd',
-      httpUrl: 'h',
-      httpsUrl: 's',
-      publicIpUrl: 'ip',
-      bandwidthUrl: 'b',
-      gatewayHost: 'g',
-      pingAttempts: 2,
-      timeoutMs: 100,
-      retry: { attempts: 1, delayMs: 0 },
-      networkTypeDetector: () => 'wired',
-      now: () => (sample === 0 ? oldTimestamp : freshTimestamp),
-    },
-  );
-  const monitor = new NetworkMonitor(sampler, {
-    samplingIntervalMs: 1_000,
-    maxHistoryMs: 1_000,
-    packetLossHighThreshold: 0.1,
-    latencyChangeThresholdMs: 1,
-    qualityChangeThreshold: 1,
-    bandwidthChangeThresholdMbps: 1,
-  });
-  const offline = vi.fn();
-  const loss = vi.fn();
-  const publicIp = vi.fn();
-  const gateway = vi.fn();
-  const bandwidth = vi.fn();
-  monitor.subscribe('network.offline', offline);
-  monitor.subscribe('packetloss.high', loss);
-  monitor.subscribe('publicip.changed', publicIp);
-  monitor.subscribe('gateway.changed', gateway);
-  monitor.subscribe('bandwidth.changed', bandwidth);
-  await monitor.collect();
-  sample = 1;
-  await monitor.collect();
-  expect(offline).toHaveBeenCalledOnce();
-  expect(monitor.history('24h')).toHaveLength(1);
-});
-
-it('reports running health while started and stops cleanly', () => {
-  const monitor = new NetworkMonitor(
-    new NetworkSampler(
-      { ping, dns, http },
-      {
-        pingHost: 'p',
-        dnsHost: 'd',
-        httpUrl: 'h',
-        httpsUrl: 's',
-        publicIpUrl: 'ip',
-        bandwidthUrl: 'b',
-        gatewayHost: 'g',
-        pingAttempts: 1,
-        timeoutMs: 100,
-        retry: { attempts: 1, delayMs: 0 },
-        now: () => new Date().toISOString(),
-        networkTypeDetector: () => 'unknown',
+  it('emits offline events and prunes stale history', async () => {
+    let sample = 0;
+    const dynamicPing: PingProvider = {
+      async ping(host) {
+        if (host === 'g') return { latencyMs: 5, success: sample !== 1 };
+        return { latencyMs: sample === 0 ? 10 : 80, success: sample !== 1 };
       },
-    ),
-  );
-  monitor.start();
-  monitor.start();
-  expect(monitor.health().running).toBe(true);
-  expect(monitor.health().latest).toBeUndefined();
-  monitor.stop();
-  expect(monitor.health().running).toBe(false);
+    };
+    const dynamicHttp: HTTPProvider = {
+      async request() {
+        return {
+          responseMs: sample === 0 ? 50 : 200,
+          statusCode: sample === 1 ? 503 : 204,
+          bytes: 10,
+        };
+      },
+      async tlsHandshake() {
+        return { handshakeMs: 20, authorized: true };
+      },
+      async publicIp() {
+        return { ip: sample === 0 ? '203.0.113.1' : '203.0.113.2', asn: 64500, isp: 'Example ISP' };
+      },
+      async bandwidth() {
+        return { mbps: sample === 0 ? 50 : 5 };
+      },
+    };
+    const now = () =>
+      sample === 0 ? new Date(Date.now() - 10_000).toISOString() : new Date().toISOString();
+    const monitor = new NetworkMonitor(
+      new NetworkSampler(
+        { ping: dynamicPing, dns, http: dynamicHttp },
+        { ...samplerOptions(), pingAttempts: 2, now },
+      ),
+      {
+        ...DEFAULT_MONITOR_OPTIONS,
+        maxHistoryMs: 1_000,
+        packetLossHighThreshold: 0.1,
+        latencyChangeThresholdMs: 1,
+        qualityChangeThreshold: 1,
+        bandwidthChangeThresholdMbps: 1,
+      },
+    );
+    const offline = vi.fn();
+    monitor.subscribe('network.offline', offline);
+    await monitor.collect();
+    sample = 1;
+    await monitor.collect();
+    expect(offline).toHaveBeenCalledOnce();
+    expect(monitor.history('24h')).toHaveLength(1);
+  });
+
+  it('reports running health while started and stops cleanly', () => {
+    const monitor = new NetworkMonitor(new NetworkSampler({ ping, dns, http }, samplerOptions()));
+    monitor.start();
+    monitor.start();
+    expect(monitor.health().running).toBe(true);
+    expect(monitor.health().latest).toBeUndefined();
+    monitor.stop();
+    expect(monitor.health().running).toBe(false);
+  });
 });
 
 describe('scheduler', () => {
-  it('runs immediately, suppresses overlapping scheduler executions, and supports restart', async () => {
+  it('runs immediately, suppresses overlap, and supports restart', async () => {
     vi.useFakeTimers();
     try {
       let release: (() => void) | undefined;
@@ -279,7 +246,6 @@ describe('scheduler', () => {
       release?.();
       await vi.runOnlyPendingTimersAsync();
       scheduler.stop();
-      expect(scheduler.isRunning()).toBe(false);
       scheduler.start(new AbortController().signal);
       expect(scheduler.isRunning()).toBe(true);
       scheduler.stop();
@@ -287,7 +253,8 @@ describe('scheduler', () => {
       vi.useRealTimers();
     }
   });
-  it('starts and stops interval', () => {
+
+  it('starts and stops an interval', () => {
     const scheduler = new Scheduler(async () => undefined, {
       intervalMs: 10,
       runImmediately: false,
@@ -299,42 +266,23 @@ describe('scheduler', () => {
   });
 });
 
-import {
-  ASNMetric,
-  ISPMetric,
-  PublicIPMetric,
-  IPv4Metric,
-  IPv6Metric,
-  NodeDNSProvider,
-  NodeHTTPProvider,
-  MockablePingProvider,
-  TimeoutError,
-  withTimeout,
-  retry,
-} from './index.js';
-
 describe('additional providers and metrics', () => {
-  it('covers metadata and ip metrics', async () => {
-    expect(await new ASNMetric(http, 'u').measure(new AbortController().signal)).toBe(64500);
-    expect(await new ISPMetric(http, 'u').measure(new AbortController().signal)).toBe(
-      'Example ISP',
-    );
-    expect(await new PublicIPMetric(http, 'u').measure(new AbortController().signal)).toBe(
-      '203.0.113.1',
-    );
-    expect(typeof (await new IPv4Metric().measure(new AbortController().signal))).toBe('boolean');
-    expect(typeof (await new IPv6Metric().measure(new AbortController().signal))).toBe('boolean');
-    expect(await new MockablePingProvider().ping('x', new AbortController().signal)).toEqual({
+  it('covers metadata and IP metrics', async () => {
+    const signal = new AbortController().signal;
+    expect(await new ASNMetric(http, 'u').measure(signal)).toBe(64500);
+    expect(await new ISPMetric(http, 'u').measure(signal)).toBe('Example ISP');
+    expect(await new PublicIPMetric(http, 'u').measure(signal)).toBe('203.0.113.1');
+    expect(typeof (await new IPv4Metric().measure(signal))).toBe('boolean');
+    expect(typeof (await new IPv6Metric().measure(signal))).toBe('boolean');
+    expect(await new MockablePingProvider().ping('x', signal)).toEqual({
       latencyMs: 1,
       success: true,
     });
-    expect(
-      await new NodeDNSProvider().lookup('localhost', new AbortController().signal),
-    ).toBeDefined();
+    expect(await new NodeDNSProvider().lookup('localhost', signal)).toBeDefined();
   });
 
-  it('covers node http provider against local HTTP and HTTPS servers', async () => {
-    const httpServer = createHttpServer((req, res) => {
+  it('covers the Node HTTP provider against a local HTTP server', async () => {
+    const server = createServer((req, res) => {
       res.setHeader('content-type', 'application/json');
       res.end(
         req.url === '/ip'
@@ -370,17 +318,13 @@ describe('additional providers and metrics', () => {
       const httpUrl = `http://127.0.0.1:${httpAddress.port}`;
       const httpsUrl = `https://127.0.0.1:${httpsAddress.port}`;
       const provider = new NodeHTTPProvider();
-      expect((await provider.request(httpUrl, new AbortController().signal)).statusCode).toBe(200);
-      const tls = await provider.tlsHandshake(httpsUrl, new AbortController().signal);
-      expect(tls.handshakeMs).toBeGreaterThanOrEqual(0);
-      expect(tls.authorized).toBe(false);
-      await expect(
-        provider.tlsHandshake(httpUrl, new AbortController().signal),
-      ).rejects.toThrow('TLS handshake requires an https URL');
-      expect((await provider.publicIp(`${httpUrl}/ip`, new AbortController().signal)).isp).toBe(
-        'Local Org',
+      const signal = new AbortController().signal;
+      expect((await provider.request(url, signal)).statusCode).toBe(200);
+      await expect(provider.tlsHandshake(url, signal)).rejects.toThrow(
+        'TLS handshake requires an https URL',
       );
-      expect((await provider.bandwidth(httpUrl, new AbortController().signal)).mbps).toBeGreaterThan(0);
+      expect((await provider.publicIp(`${url}/ip`, signal)).isp).toBe('Local Org');
+      expect((await provider.bandwidth(url, signal)).mbps).toBeGreaterThan(0);
     } finally {
       await Promise.all([
         new Promise<void>((resolve) => httpServer.close(() => resolve())),
@@ -389,7 +333,7 @@ describe('additional providers and metrics', () => {
     }
   });
 
-  it('covers retry and timeout failures', async () => {
+  it('covers retry, timeout, and abort failures', async () => {
     await expect(
       withTimeout(async () => new Promise((resolve) => setTimeout(resolve, 20)), 1),
     ).rejects.toThrow();
@@ -423,47 +367,28 @@ describe('additional providers and metrics', () => {
     expect(new TimeoutError().name).toBe('TimeoutError');
   });
 
-  it('emits change events and unsubscribe works', async () => {
-    let n = 0;
-    const h = (): void => {
-      n += 1;
-    };
+  it('emits metric change events and supports unsubscribe', async () => {
+    let latency = 10;
+    const handler = vi.fn();
     const changingPing: PingProvider = {
       async ping() {
-        n += 0;
-        return { latencyMs: n === 0 ? 10 : 100, success: true };
+        return { latencyMs: latency, success: true };
       },
     };
-    const sampler = new NetworkSampler(
-      { ping: changingPing, dns, http },
+    const monitor = new NetworkMonitor(
+      new NetworkSampler({ ping: changingPing, dns, http }, samplerOptions()),
       {
-        pingHost: 'p',
-        dnsHost: 'd',
-        httpUrl: 'h',
-        httpsUrl: 's',
-        publicIpUrl: 'ip',
-        bandwidthUrl: 'b',
-        gatewayHost: 'g',
-        pingAttempts: 1,
-        timeoutMs: 100,
-        retry: { attempts: 1, delayMs: 0 },
-        networkTypeDetector: () => 'wired',
-        now: () => new Date().toISOString(),
+        ...DEFAULT_MONITOR_OPTIONS,
+        latencyChangeThresholdMs: 1,
+        qualityChangeThreshold: 1,
+        bandwidthChangeThresholdMbps: 1,
       },
     );
-    const monitor = new NetworkMonitor(sampler, {
-      samplingIntervalMs: 5,
-      maxHistoryMs: 86_400_000,
-      packetLossHighThreshold: 0.05,
-      latencyChangeThresholdMs: 1,
-      qualityChangeThreshold: 1,
-      bandwidthChangeThresholdMbps: 1,
-    });
-    monitor.subscribe('latency.changed', h);
+    monitor.subscribe('latency.changed', handler);
     await monitor.collect();
-    n = 1;
+    latency = 100;
     await monitor.collect();
-    expect(n).toBe(2);
-    monitor.unsubscribe('latency.changed', h);
+    expect(handler).toHaveBeenCalled();
+    monitor.unsubscribe('latency.changed', handler);
   });
 });

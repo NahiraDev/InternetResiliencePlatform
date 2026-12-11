@@ -1,0 +1,709 @@
+/**
+ * Legacy capacity-provisioning slice.
+ *
+ * This class is not wired to a production consumer and is not the canonical runtime transaction
+ * authority. It must not be used as evidence of production provisioning, route execution or
+ * restart recovery. It now fails closed without an existing plan entitlement and a real cumulative
+ * usage-counter reader; synthetic quota and usage are deliberately unsupported.
+ */
+
+import {
+  CapacityOffer,
+  Entitlement,
+  Allocation,
+  AcquisitionAdapter,
+  AcquisitionResult,
+  VerificationResult,
+  UsageLedgerEntry,
+  canEntitlementSatisfy,
+  assertAllocation,
+  assertEntitlement,
+  assertUsageLedgerEntry,
+  TunnelConfig,
+} from '@irp/gateway-registry';
+import { randomUUID } from 'node:crypto';
+
+/**
+ * Conservative upper-bound reservation: the requested throughput sustained for the requested
+ * duration. This value is used only for admission/reservation, never as measured usage.
+ */
+export function estimateProvisioningBytes(request: ProvisioningRequest): number {
+  if (!Number.isFinite(request.targetThroughputMbps) || request.targetThroughputMbps <= 0)
+    throw new RangeError('targetThroughputMbps must be positive and finite');
+  if (!Number.isSafeInteger(request.durationDays) || request.durationDays < 1)
+    throw new RangeError('durationDays must be a positive safe integer');
+  const bytes = Math.ceil(request.targetThroughputMbps * 125_000 * request.durationDays * 86_400);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0)
+    throw new RangeError('requested reservation byte estimate exceeds the safe integer range');
+  return bytes;
+}
+
+/**
+ * Validates an actual cumulative counter snapshot. Values are bytes, not Mbps estimates.
+ */
+export function assertUsageCounterSnapshot(snapshot: UsageCounterSnapshot): UsageCounterSnapshot {
+  if (!Number.isSafeInteger(snapshot.bytesIn) || snapshot.bytesIn < 0)
+    throw new Error('usage counter bytesIn must be a non-negative safe integer');
+  if (!Number.isSafeInteger(snapshot.bytesOut) || snapshot.bytesOut < 0)
+    throw new Error('usage counter bytesOut must be a non-negative safe integer');
+  if (!Number.isFinite(Date.parse(snapshot.measuredAt)))
+    throw new Error('usage counter measuredAt must be a valid timestamp');
+  if (!['tunnel-counter', 'flow-accounting', 'provider-report'].includes(snapshot.source))
+    throw new Error('usage counter source is invalid');
+  return snapshot;
+}
+
+/**
+ * Converts two cumulative measurements into one real usage-ledger window.
+ * Counter resets, source changes, stale ordering and invalid windows fail closed.
+ * Zero-byte windows produce no ledger entry.
+ */
+export function usageLedgerEntryFromCounterSnapshots(
+  allocationId: string,
+  previousInput: UsageCounterSnapshot,
+  currentInput: UsageCounterSnapshot,
+): UsageLedgerEntry | undefined {
+  const previous = assertUsageCounterSnapshot(previousInput);
+  const current = assertUsageCounterSnapshot(currentInput);
+  const previousAt = Date.parse(previous.measuredAt);
+  const currentAt = Date.parse(current.measuredAt);
+  if (currentAt <= previousAt) throw new Error('usage counter measurement time did not advance');
+  if (current.source !== previous.source) throw new Error('usage counter source changed during an allocation');
+  if (current.bytesIn < previous.bytesIn || current.bytesOut < previous.bytesOut)
+    throw new Error('usage counter reset or regressed; byte usage cannot be inferred safely');
+  const bytesIn = current.bytesIn - previous.bytesIn;
+  const bytesOut = current.bytesOut - previous.bytesOut;
+  if (bytesIn === 0 && bytesOut === 0) return undefined;
+  const entry: UsageLedgerEntry = {
+    entryId: `usage-${randomUUID()}`,
+    allocationId,
+    timestamp: current.measuredAt,
+    bytesIn,
+    bytesOut,
+    windowMs: currentAt - previousAt,
+    source: current.source,
+  };
+  assertUsageLedgerEntry(entry);
+  return entry;
+}
+
+export type ProvisioningState =
+  | 'REQUESTED'
+  | 'AUTHORIZED'
+  | 'RESERVED'
+  | 'ACQUIRING'
+  | 'PROVISIONED'
+  | 'VERIFIED'
+  | 'ACTIVE'
+  | 'DEGRADED'
+  | 'DRAINING'
+  | 'RELEASED'
+  | 'EXPIRED'
+  | 'REVOKED'
+  | 'FAILED';
+
+export interface UsageCounterSnapshot {
+  /** Cumulative bytes received by the provisioned tunnel interface/provider. */
+  readonly bytesIn: number;
+  /** Cumulative bytes sent by the provisioned tunnel interface/provider. */
+  readonly bytesOut: number;
+  /** Time at which the counter values were actually sampled. */
+  readonly measuredAt: string;
+  /** Provenance of the real counter source, never inferred from the tunnel type. */
+  readonly source: UsageLedgerEntry['source'];
+}
+
+export interface UsageCounterReader {
+  /** Returns cumulative counters for this real, established tunnel. */
+  read(tunnelId: string): Promise<UsageCounterSnapshot>;
+}
+
+export interface ProvisioningSession {
+  sessionId: string;
+  tenantId: string;
+  planId: string;
+  state: ProvisioningState;
+  offer?: CapacityOffer;
+  entitlement?: Entitlement;
+  allocation?: Allocation;
+  acquisitionResult?: AcquisitionResult;
+  tunnelConfig?: TunnelConfig;
+  verificationResult?: VerificationResult;
+  adapterId?: string;
+  tunnelId?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  failureReason?: string;
+  decisionEpoch: number;
+  correlationId: string;
+}
+
+export interface ProvisioningRequest {
+  tenantId: string;
+  planId: string;
+  targetThroughputMbps: number;
+  durationDays: number;
+  region?: string;
+  correlationId?: string;
+}
+
+export interface EntitlementStore {
+  get(entitlementId: string): Promise<Entitlement | undefined>;
+  getByTenantAndScope(tenantId: string, scope: string): Promise<Entitlement | undefined>;
+  put(entitlement: Entitlement): Promise<void>;
+  updateUsage(entitlementId: string, bytesUsed: number): Promise<void>;
+}
+
+export interface AllocationStore {
+  get(allocationId: string): Promise<Allocation | undefined>;
+  put(allocation: Allocation): Promise<void>;
+  release(allocationId: string): Promise<void>;
+}
+
+export interface UsageLedgerStore {
+  append(entry: UsageLedgerEntry): Promise<void>;
+  getByAllocation(allocationId: string): Promise<UsageLedgerEntry[]>;
+  getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }>;
+}
+
+export interface ProvisioningSessionStore {
+  get(sessionId: string): Promise<ProvisioningSession | undefined>;
+  put(session: ProvisioningSession): Promise<void>;
+}
+
+export interface CapacityProvisioningDependencies {
+  entitlementStore: EntitlementStore;
+  allocationStore: AllocationStore;
+  usageLedgerStore: UsageLedgerStore;
+  sessionStore: ProvisioningSessionStore;
+  adapters: Map<string, AcquisitionAdapter>;
+  // Tunnel establishment function (provided by tunnel subsystem)
+  establishTunnel: (config: TunnelConfig) => Promise<{ success: boolean; tunnelId: string }>;
+  // Route installation function (provided by routing subsystem)
+  installRoute: (tunnelId: string, destinationPrefix: string) => Promise<boolean>;
+  // External destination verification (provided by connectivity subsystem)
+  verifyEgress: (tunnelId: string, destination: string) => Promise<VerificationResult>;
+  // Must read cumulative byte counters from the actual provisioned tunnel/provider.
+  // Provisioning fails closed if no real meter is available.
+  usageCounterReader: UsageCounterReader;
+  // Decision epoch provider
+  getDecisionEpoch: () => number;
+  // Fencing token generator
+  generateFencingToken: () => string;
+}
+
+export class CapacityProvisioningService {
+  private readonly deps: CapacityProvisioningDependencies;
+  private readonly activeSessions = new Map<string, ProvisioningSession>();
+  private readonly usageBaselines = new Map<string, UsageCounterSnapshot>();
+  private readonly usageTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly usageInFlight = new Map<string, Promise<void>>();
+  private readonly usageStopped = new Set<string>();
+
+  constructor(deps: CapacityProvisioningDependencies) {
+    this.deps = deps;
+  }
+
+  /**
+   * Start a new capacity provisioning session
+   */
+  async provision(request: ProvisioningRequest): Promise<ProvisioningSession> {
+    estimateProvisioningBytes(request);
+    const sessionId = `prov-${randomUUID()}`;
+    const correlationId = request.correlationId ?? `cap-${randomUUID()}`;
+    const decisionEpoch = this.deps.getDecisionEpoch();
+    const fencingToken = this.deps.generateFencingToken();
+
+    const session: ProvisioningSession = {
+      sessionId,
+      tenantId: request.tenantId,
+      planId: request.planId,
+      state: 'REQUESTED',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      decisionEpoch,
+      correlationId,
+    };
+
+    await this.deps.sessionStore.put(session);
+    this.activeSessions.set(sessionId, session);
+
+    // Execute provisioning asynchronously
+    this.executeProvisioning(session, request, fencingToken).catch((error) => {
+      this.handleFailure(session, error);
+    });
+
+    return session;
+  }
+
+  /**
+   * Execute the full provisioning transaction
+   */
+  private async executeProvisioning(
+    session: ProvisioningSession,
+    request: ProvisioningRequest,
+    fencingToken: string,
+  ): Promise<void> {
+    try {
+      // Step 1: Authorization & Entitlement
+      await this.transition(session, 'AUTHORIZED');
+      const entitlement = await this.authorizeAndGetEntitlement(session, request);
+      session.entitlement = entitlement;
+
+      // Step 2: Discovery
+      const offers = await this.discoverOffers(request);
+      if (offers.length === 0) {
+        throw new Error('no capacity offers available');
+      }
+
+      // Step 3: Ranking & Selection
+      const offer = this.selectBestOffer(offers, request);
+      session.offer = offer;
+
+      // Step 4: Reservation (Allocation)
+      await this.transition(session, 'RESERVED');
+      const allocation = await this.createAllocation(session, offer, entitlement, fencingToken, request);
+      session.allocation = allocation;
+      await this.deps.allocationStore.put(allocation);
+
+      // Step 5: Acquisition
+      await this.transition(session, 'ACQUIRING');
+      const adapter = this.deps.adapters.get(offer.model);
+      if (!adapter) {
+        throw new Error(`no adapter for acquisition model: ${offer.model}`);
+      }
+      session.adapterId = adapter.adapterId;
+
+      const acquisitionResult = await adapter.acquire(offer, entitlement, allocation);
+      session.acquisitionResult = acquisitionResult;
+
+      // Step 6: Tunnel Establishment & Route Installation
+      await this.transition(session, 'PROVISIONED');
+      const tunnelResult = await this.deps.establishTunnel(acquisitionResult.tunnelConfig);
+      if (!tunnelResult.success) {
+        throw new Error('tunnel establishment failed');
+      }
+      session.tunnelId = tunnelResult.tunnelId;
+      // Take a real counter baseline before activating the allocation. Missing or invalid
+      // counters must fail provisioning; there is deliberately no synthetic usage fallback.
+      const usageBaseline = assertUsageCounterSnapshot(
+        await this.deps.usageCounterReader.read(tunnelResult.tunnelId),
+      );
+      this.usageBaselines.set(session.sessionId, usageBaseline);
+
+      // Step 7: Verification
+      await this.transition(session, 'VERIFIED');
+      const verification = await this.deps.verifyEgress(
+        tunnelResult.tunnelId,
+        acquisitionResult.tunnelConfig.remoteEndpoint.host,
+      );
+      session.verificationResult = verification;
+
+      if (!verification.verified || !verification.egressVerified) {
+        throw new Error(verification.failureReason ?? 'verification failed');
+      }
+
+      // Step 8: Commit - activate allocation
+      allocation.status = 'active';
+      await this.deps.allocationStore.put(allocation);
+
+      await this.transition(session, 'ACTIVE');
+      session.completedAt = new Date().toISOString();
+
+      // Start metering only from the actual cumulative tunnel/provider counters.
+      this.startUsageMetering(session);
+    } catch (error) {
+      // The public provision() entry point owns the single rollback call. Do not release
+      // provider acquisition/allocation here and again in its rejection handler.
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+  }
+
+  /**
+   * Authorize a request against an existing, plan-issued entitlement.
+   * This service never mints quota from the requested throughput.
+   */
+  private async authorizeAndGetEntitlement(
+    session: ProvisioningSession,
+    request: ProvisioningRequest,
+  ): Promise<Entitlement> {
+    const scope = `bandwidth.mbps.${request.targetThroughputMbps}.region.${request.region ?? 'any'}`;
+
+    const entitlement = await this.deps.entitlementStore.getByTenantAndScope(
+      session.tenantId,
+      scope,
+    );
+    if (!entitlement) {
+      throw new Error('no plan-issued entitlement exists for this tenant and scope; provisioning will not create quota');
+    }
+    assertEntitlement(entitlement);
+    if (entitlement.planId !== session.planId) {
+      throw new Error('entitlement plan does not match the provisioning request');
+    }
+
+    // This is a conservative reservation estimate, not recorded usage. Actual usage is
+    // recorded separately from cumulative counters supplied by UsageCounterReader.
+    const estimatedBytes = estimateProvisioningBytes(request);
+    const check = canEntitlementSatisfy(entitlement, scope, estimatedBytes);
+    if (!check.allowed) {
+      throw new Error(`entitlement check failed: ${check.reason}`);
+    }
+
+    return entitlement;
+  }
+
+  /**
+   * Discover capacity offers from all adapters
+   */
+  private async discoverOffers(request: ProvisioningRequest): Promise<CapacityOffer[]> {
+    const allOffers: CapacityOffer[] = [];
+
+    for (const [, adapter] of this.deps.adapters) {
+      try {
+        const offers = await adapter.discoverOffers(request.region);
+        allOffers.push(...offers);
+      } catch (error) {
+        // Log but continue with other adapters
+        console.warn(`Adapter ${adapter.adapterId} discovery failed:`, error);
+      }
+    }
+
+    // Filter by freshness and minimum throughput
+    return allOffers.filter((offer) =>
+      offer.throughputClassMbps >= request.targetThroughputMbps &&
+      new Date(offer.expiresAt) > new Date(),
+    );
+  }
+
+  /**
+   * Select best offer based on cost, trust, latency, failure domain diversity
+   */
+  private selectBestOffer(_offers: CapacityOffer[], _request: ProvisioningRequest): CapacityOffer {
+    // Simple ranking: highest trust, then lowest cost (placeholder), then failure domain diversity
+    const sorted = [..._offers].sort((a, b) => {
+      // Prefer higher trust
+      if (b.trust !== a.trust) return b.trust - a.trust;
+      // Prefer lower throughput class (more efficient)
+      return a.throughputClassMbps - b.throughputClassMbps;
+    });
+    return sorted[0]!;
+  }
+
+  /**
+   * Create allocation reservation
+   */
+  private async createAllocation(
+    session: ProvisioningSession,
+    offer: CapacityOffer,
+    entitlement: Entitlement,
+    fencingToken: string,
+    request: ProvisioningRequest,
+  ): Promise<Allocation> {
+    const now = new Date();
+    const requestedBytes = estimateProvisioningBytes(request);
+    if (offer.quotaBytes > 0 && requestedBytes > offer.quotaBytes)
+      throw new Error('requested reservation exceeds the provider offer byte quota');
+    if (entitlement.quotaBytes > 0 && requestedBytes > entitlement.quotaBytes - entitlement.usedBytes)
+      throw new Error('requested reservation exceeds the remaining entitlement quota');
+    const expiresAt = Math.min(
+      now.getTime() + 24 * 60 * 60 * 1000,
+      now.getTime() + request.durationDays * 24 * 60 * 60 * 1000,
+      Date.parse(offer.expiresAt),
+      Date.parse(entitlement.expiresAt),
+    );
+    if (!Number.isFinite(expiresAt) || expiresAt <= now.getTime())
+      throw new Error('offer or entitlement expires before the allocation can be reserved');
+    const allocation: Allocation = {
+      allocationId: `alloc-${randomUUID()}`,
+      offerId: offer.offerId,
+      entitlementId: entitlement.entitlementId,
+      tenantId: session.tenantId,
+      // Capacity contracts reserve the selected provider offer tier, not a bespoke rate.
+      // The request is admitted against this offer before allocation; reservedBytes remains
+      // the request-specific upper bound computed above.
+      reservedThroughputMbps: offer.throughputClassMbps,
+      reservedBytes: requestedBytes,
+      startAt: now.toISOString(),
+      expiresAt: new Date(expiresAt).toISOString(),
+      fencingToken,
+      decisionEpoch: session.decisionEpoch,
+      status: 'reserved',
+    };
+
+    assertAllocation(allocation);
+    return allocation;
+  }
+
+  /**
+   * Rollback provisioning on failure
+   */
+  private async rollback(session: ProvisioningSession, error: Error): Promise<void> {
+    this.stopUsageMetering(session.sessionId);
+    await this.transition(session, 'FAILED', error.message);
+
+    // Release acquisition if exists
+    if (session.acquisitionResult && session.adapterId) {
+      const adapter = this.deps.adapters.get(session.adapterId);
+      if (adapter) {
+        try {
+          await adapter.release(session.acquisitionResult.acquisitionId);
+        } catch (releaseError) {
+          console.error('Rollback release failed:', releaseError);
+        }
+      }
+    }
+
+    // Release allocation if exists
+    if (session.allocation) {
+      try {
+        session.allocation.status = 'released';
+        await this.deps.allocationStore.put(session.allocation);
+      } catch (allocError) {
+        console.error('Rollback allocation release failed:', allocError);
+      }
+    }
+
+    // Update entitlement usage (no change on failed provisioning)
+    // The entitlement's usedBytes should not be incremented for failed attempts
+  }
+
+  /**
+   * Handle failure after async execution started
+   */
+  private async handleFailure(session: ProvisioningSession, error: Error): Promise<void> {
+    await this.rollback(session, error);
+  }
+
+  /**
+   * Start metering from real cumulative counters. A reader failure never creates a ledger entry;
+   * it stops the meter and moves the session to DEGRADED with the reason preserved.
+   */
+  private startUsageMetering(session: ProvisioningSession): void {
+    if (!session.allocation || !session.entitlement || !session.tunnelId || !this.usageBaselines.has(session.sessionId)) {
+      throw new Error('cannot start metering without an allocation, entitlement, tunnel and real counter baseline');
+    }
+
+    const sessionId = session.sessionId;
+    this.usageStopped.delete(sessionId);
+
+    // Schedule the next sample only after the previous sample has fully settled. The
+    // counter window therefore grows to cover slow readers/stores instead of skipping
+    // an interval while a previous sample is still in flight.
+    const scheduleNext = (): void => {
+      if (this.usageStopped.has(sessionId) || session.state !== 'ACTIVE') {
+        this.usageBaselines.delete(sessionId);
+        return;
+      }
+      const timer = setTimeout(() => {
+        this.usageTimers.delete(sessionId);
+        if (this.usageStopped.has(sessionId) || session.state !== 'ACTIVE') {
+          this.usageBaselines.delete(sessionId);
+          return;
+        }
+
+        const sample: Promise<void> = this.recordUsageSample(session)
+          .catch(async (error: unknown) => {
+            this.stopUsageMetering(sessionId);
+            const reason = error instanceof Error ? error.message : String(error);
+            if (session.state === 'ACTIVE') {
+              await this.transition(session, 'DEGRADED', `real usage metering failed: ${reason}`);
+            }
+          })
+          .finally(() => {
+            if (this.usageInFlight.get(sessionId) === sample) {
+              this.usageInFlight.delete(sessionId);
+            }
+            if (!this.usageStopped.has(sessionId) && session.state === 'ACTIVE') scheduleNext();
+            else this.usageBaselines.delete(sessionId);
+          });
+        this.usageInFlight.set(sessionId, sample);
+      }, 60_000);
+      timer.unref?.();
+      this.usageTimers.set(sessionId, timer);
+    };
+
+    scheduleNext();
+  }
+
+  private stopUsageMetering(sessionId: string): void {
+    this.usageStopped.add(sessionId);
+    const timer = this.usageTimers.get(sessionId);
+    if (timer) clearTimeout(timer);
+    this.usageTimers.delete(sessionId);
+    // Keep the baseline until an in-flight sample settles. release() waits for that
+    // sample before releasing the provider resource.
+    if (!this.usageInFlight.has(sessionId)) this.usageBaselines.delete(sessionId);
+  }
+
+  private async recordUsageSample(session: ProvisioningSession): Promise<void> {
+    if (session.state !== 'ACTIVE' || !session.allocation || !session.entitlement || !session.tunnelId) return;
+    const previous = this.usageBaselines.get(session.sessionId);
+    if (!previous) throw new Error('real usage counter baseline is unavailable');
+    const current = assertUsageCounterSnapshot(
+      await this.deps.usageCounterReader.read(session.tunnelId),
+    );
+    // A terminal transition must never be followed by a late ledger write.
+    if (session.state !== 'ACTIVE') return;
+    const entry = usageLedgerEntryFromCounterSnapshots(session.allocation.allocationId, previous, current);
+    if (entry) {
+      await this.deps.usageLedgerStore.append(entry);
+      await this.deps.entitlementStore.updateUsage(
+        session.entitlement.entitlementId,
+        entry.bytesIn + entry.bytesOut,
+      );
+    }
+    // Advance the baseline only after the ledger and entitlement stores acknowledge the sample.
+    this.usageBaselines.set(session.sessionId, current);
+  }
+
+  /**
+   * Transition session state
+   */
+  private async transition(
+    session: ProvisioningSession,
+    state: ProvisioningState,
+    failureReason?: string,
+  ): Promise<void> {
+    session.state = state;
+    session.updatedAt = new Date().toISOString();
+    if (failureReason) {
+      session.failureReason = failureReason;
+    }
+    await this.deps.sessionStore.put(session);
+  }
+
+  /**
+   * Get session by ID
+   */
+  async getSession(sessionId: string): Promise<ProvisioningSession | undefined> {
+    return this.deps.sessionStore.get(sessionId);
+  }
+
+  /**
+   * Release capacity for a session
+   */
+  async release(sessionId: string): Promise<void> {
+    const session = await this.deps.sessionStore.get(sessionId);
+    if (!session) throw new Error(`session ${sessionId} not found`);
+
+    // Stop future samples and wait for an already-started sample to finish before
+    // releasing the provider allocation. This prevents a late ledger/entitlement write
+    // from racing with the RELEASED transition.
+    this.stopUsageMetering(sessionId);
+    const inFlightSample = this.usageInFlight.get(sessionId);
+    if (inFlightSample) {
+      try {
+        await inFlightSample;
+      } catch (error) {
+        console.error('In-flight usage sample failed during release:', error);
+      }
+    }
+    this.usageBaselines.delete(sessionId);
+
+    if (session.acquisitionResult && session.adapterId) {
+      const adapter = this.deps.adapters.get(session.adapterId);
+      if (adapter) {
+        await adapter.release(session.acquisitionResult.acquisitionId);
+      }
+    }
+
+    if (session.allocation) {
+      session.allocation.status = 'released';
+      await this.deps.allocationStore.put(session.allocation);
+    }
+
+    session.state = 'RELEASED';
+    session.updatedAt = new Date().toISOString();
+    await this.deps.sessionStore.put(session);
+    this.activeSessions.delete(sessionId);
+  }
+}
+
+/**
+ * In-memory implementations for testing/development
+ */
+export class InMemoryEntitlementStore implements EntitlementStore {
+  private readonly entitlements = new Map<string, Entitlement>();
+
+  async get(entitlementId: string): Promise<Entitlement | undefined> {
+    return this.entitlements.get(entitlementId);
+  }
+
+  async getByTenantAndScope(tenantId: string, scope: string): Promise<Entitlement | undefined> {
+    for (const ent of this.entitlements.values()) {
+      if (ent.tenantId === tenantId && ent.scope === scope) return ent;
+    }
+    return undefined;
+  }
+
+  async put(entitlement: Entitlement): Promise<void> {
+    this.entitlements.set(entitlement.entitlementId, { ...entitlement });
+  }
+
+  async updateUsage(entitlementId: string, bytesUsed: number): Promise<void> {
+    const ent = this.entitlements.get(entitlementId);
+    if (ent) {
+      ent.usedBytes += bytesUsed;
+      if (ent.quotaBytes > 0 && ent.usedBytes >= ent.quotaBytes) {
+        ent.status = 'exhausted';
+      }
+    }
+  }
+}
+
+export class InMemoryAllocationStore implements AllocationStore {
+  private readonly allocations = new Map<string, Allocation>();
+
+  async get(allocationId: string): Promise<Allocation | undefined> {
+    return this.allocations.get(allocationId);
+  }
+
+  async put(allocation: Allocation): Promise<void> {
+    this.allocations.set(allocation.allocationId, { ...allocation });
+  }
+
+  async release(allocationId: string): Promise<void> {
+    const alloc = this.allocations.get(allocationId);
+    if (alloc) {
+      alloc.status = 'released';
+    }
+  }
+}
+
+export class InMemoryUsageLedgerStore implements UsageLedgerStore {
+  private readonly ledger = new Map<string, UsageLedgerEntry[]>(); // allocationId -> entries
+
+  async append(entry: UsageLedgerEntry): Promise<void> {
+    const entries = this.ledger.get(entry.allocationId) ?? [];
+    entries.push({ ...entry });
+    this.ledger.set(entry.allocationId, entries);
+  }
+
+  async getByAllocation(allocationId: string): Promise<UsageLedgerEntry[]> {
+    return this.ledger.get(allocationId) ?? [];
+  }
+
+  async getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }> {
+    const entries = this.ledger.get(allocationId) ?? [];
+    return entries.reduce(
+      (acc, entry) => ({
+        bytesIn: acc.bytesIn + entry.bytesIn,
+        bytesOut: acc.bytesOut + entry.bytesOut,
+      }),
+      { bytesIn: 0, bytesOut: 0 },
+    );
+  }
+}
+
+export class InMemoryProvisioningSessionStore implements ProvisioningSessionStore {
+  private readonly sessions = new Map<string, ProvisioningSession>();
+
+  async get(sessionId: string): Promise<ProvisioningSession | undefined> {
+    return this.sessions.get(sessionId);
+  }
+
+  async put(session: ProvisioningSession): Promise<void> {
+    this.sessions.set(session.sessionId, { ...session });
+  }
+}

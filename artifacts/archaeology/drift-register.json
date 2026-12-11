@@ -1,0 +1,1639 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "findings": [
+    {
+      "id": "orphaned-test:packages/resilience-runtime/src/adapters/adapters.test.ts",
+      "severity": "MAJOR",
+      "area": "testing",
+      "evidence": [
+        "packages/resilience-runtime/src/adapters/adapters.test.ts",
+        "vitest.config.ts"
+      ],
+      "impact": "Test file is compiled but never executed by the configured vitest include globs.",
+      "owner": "@irp/resilience-runtime",
+      "fix": "Move the test under tests/ so the configured include glob executes it.",
+      "verification": "pnpm --filter @irp/resilience-runtime test",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "orphaned-test:packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+      "severity": "MAJOR",
+      "area": "testing",
+      "evidence": [
+        "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+        "vitest.config.ts"
+      ],
+      "impact": "Test file is compiled but never executed by the configured vitest include globs.",
+      "owner": "@irp/resilience-runtime",
+      "fix": "Move the test under tests/ so the configured include glob executes it.",
+      "verification": "pnpm --filter @irp/resilience-runtime test",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "orphaned-test:packages/resilience-runtime/src/incidents/incidents.test.ts",
+      "severity": "MAJOR",
+      "area": "testing",
+      "evidence": [
+        "packages/resilience-runtime/src/incidents/incidents.test.ts",
+        "vitest.config.ts"
+      ],
+      "impact": "Test file is compiled but never executed by the configured vitest include globs.",
+      "owner": "@irp/resilience-runtime",
+      "fix": "Move the test under tests/ so the configured include glob executes it.",
+      "verification": "pnpm --filter @irp/resilience-runtime test",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:AddressFamily",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/network-intelligence/src/identity/IdentityAssurance.ts",
+        "packages/routing/src/index.ts",
+        "packages/tunnel/src/index.ts"
+      ],
+      "impact": "Symbol AddressFamily is declared in 3 modules, risking divergent semantics.",
+      "owner": "packages/network-intelligence",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:AgentRecommendation",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/internet-intelligence-agent/src/types.ts",
+        "packages/network-intelligence/src/decision/InternetIntelligenceBridge.ts"
+      ],
+      "impact": "Symbol AgentRecommendation is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/internet-intelligence-agent",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:AllocResult",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ],
+      "impact": "Symbol AllocResult is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:AssuranceStatus",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/network-intelligence/src/identity/IdentityAssurance.ts",
+        "packages/resilience-runtime/src/telemetry-plane/closed-loop-assurance.ts"
+      ],
+      "impact": "Symbol AssuranceStatus is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/network-intelligence",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:CapabilityStatus",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/index.ts",
+        "packages/macos-client/src/native/system-configuration.ts",
+        "packages/windows-client/src/index.ts"
+      ],
+      "impact": "Symbol CapabilityStatus is declared in 3 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:CircuitBreaker",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/scale/backpressure.ts"
+      ],
+      "impact": "Symbol CircuitBreaker is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/failover",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:CircuitBreakerState",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/dns/src/index.ts",
+        "packages/resilience-runtime/src/autopilot/autopilot.ts"
+      ],
+      "impact": "Symbol CircuitBreakerState is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/dns",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:CommandResult",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/config/src/secure/keystore.ts",
+        "packages/tunnel/src/wireguard.ts"
+      ],
+      "impact": "Symbol CommandResult is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/config",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:CommandRunner",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/config/src/secure/keystore.ts",
+        "packages/tunnel/src/wireguard.ts"
+      ],
+      "impact": "Symbol CommandRunner is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/config",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:compareVersions",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/plugin-loader/src/index.ts",
+        "packages/resilience-runtime/src/fleet/inventory.ts"
+      ],
+      "impact": "Symbol compareVersions is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/plugin-loader",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:createHttpControlPlaneClient",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/http-control-plane-client.ts",
+        "packages/windows-client/src/http-control-plane-client.ts"
+      ],
+      "impact": "Symbol createHttpControlPlaneClient is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:CredentialReport",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/credentials.ts",
+        "packages/windows-client/src/native/credentials.ts"
+      ],
+      "impact": "Symbol CredentialReport is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:DecisionEvaluator",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/network-intelligence/src/decision/DecisionEvaluator.ts",
+        "packages/network-intelligence/src/decision/NetworkDecisionEngine.ts"
+      ],
+      "impact": "Symbol DecisionEvaluator is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/network-intelligence",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:DEFAULT_TIMEOUT_MS",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/linux-host-connectivity-provider.ts",
+        "packages/linux-client/src/linux-route-discovery.ts",
+        "packages/linux-client/src/linux-route-executor.ts"
+      ],
+      "impact": "Symbol DEFAULT_TIMEOUT_MS is declared in 3 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:DependencyGraph",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/telemetry-plane/topology.ts"
+      ],
+      "impact": "Symbol DependencyGraph is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/failover",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:DeviceIdentity",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/control-security/device-identity.ts",
+        "packages/security/src/index.ts"
+      ],
+      "impact": "Symbol DeviceIdentity is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:DomainEvent",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/core/src/index.ts",
+        "packages/shared/src/index.ts"
+      ],
+      "impact": "Symbol DomainEvent is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/core",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:EndpointRegistry",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/security/src/index.ts",
+        "packages/telemetry/src/endpoint-registry.ts"
+      ],
+      "impact": "Symbol EndpointRegistry is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/security",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:escapeHtml",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ],
+      "impact": "Symbol escapeHtml is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:EventHandler",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/core/src/index.ts",
+        "packages/events/src/index.ts"
+      ],
+      "impact": "Symbol EventHandler is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/core",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:FailureEvidence",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/resilience/failure-classifier.ts"
+      ],
+      "impact": "Symbol FailureEvidence is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/failover",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:ffiAvailable",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/ffi.ts",
+        "packages/windows-client/src/native/ffi.ts"
+      ],
+      "impact": "Symbol ffiAvailable is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:ffiLoadError",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/ffi.ts",
+        "packages/windows-client/src/native/ffi.ts"
+      ],
+      "impact": "Symbol ffiLoadError is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:FfiNapiModule",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/ffi-napi.d.ts",
+        "packages/macos-client/src/native/ffi.ts",
+        "packages/macos-client/src/native/node-ffi-napi.d.ts",
+        "packages/windows-client/src/native/ffi-napi.d.ts",
+        "packages/windows-client/src/native/ffi.ts",
+        "packages/windows-client/src/native/node-ffi-napi.d.ts"
+      ],
+      "impact": "Symbol FfiNapiModule is declared in 6 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayAddressFamily",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayAddressFamily is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayArtifactAttestation",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayArtifactAttestation is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayCapabilities",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayCapabilities is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayCapacity",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayCapacity is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayCapacityState",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayCapacityState is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayEndpoint",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayEndpoint is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayEndpointResolution",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts",
+        "packages/resilience-runtime/src/gateway/gateway-registry-plane.ts"
+      ],
+      "impact": "Symbol GatewayEndpointResolution is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayFilter",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayFilter is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayFleetDesiredState",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayFleetDesiredState is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayFleetEvent",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayFleetEvent is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayFleetEventType",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayFleetEventType is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayFleetManager",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayFleetManager is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayFleetRecord",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayFleetRecord is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayFleetTelemetry",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayFleetTelemetry is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayHealth",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayHealth is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayHealthProbe",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayHealthProbe is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayHealthSample",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayHealthSample is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayId",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayId is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayIdentityAttestation",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayIdentityAttestation is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayIdentityAttestationPayload",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayIdentityAttestationPayload is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayLifecycle",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayLifecycle is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayMaintenanceWindow",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayMaintenanceWindow is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayMetadata",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayMetadata is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayOwnership",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayOwnership is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayPatch",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayPatch is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayProbeEvidence",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayProbeEvidence is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayProbeResult",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/health.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayProbeResult is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayProvisioningMetadata",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayProvisioningMetadata is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayRegistry",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayRegistry is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayRegistrySelectionPlaneOptions",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts",
+        "packages/resilience-runtime/src/gateway/gateway-registry-plane.ts"
+      ],
+      "impact": "Symbol GatewayRegistrySelectionPlaneOptions is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewaySecurityVerifier",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/security.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewaySecurityVerifier is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewaySelectionCandidate",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewaySelectionCandidate is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewaySelectionPolicy",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewaySelectionPolicy is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewaySelectionRequest",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewaySelectionRequest is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewaySelectionResult",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/selection.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewaySelectionResult is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayTrust",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayTrust is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayTrustAttestation",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts",
+        "packages/resilience-runtime/src/gateway/gateway-registry-plane.ts"
+      ],
+      "impact": "Symbol GatewayTrustAttestation is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayTunnelDeclaration",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/index.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayTunnelDeclaration is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayUpgradeState",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayUpgradeState is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GatewayUpgradeStatus",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/fleet.ts",
+        "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+      ],
+      "impact": "Symbol GatewayUpgradeStatus is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GLOBAL_PROVIDER_METADATA",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/dns/src/provider-catalog.ts",
+        "packages/dns/src/provider-registry.ts"
+      ],
+      "impact": "Symbol GLOBAL_PROVIDER_METADATA is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/dns",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:guardRequest",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol guardRequest is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:guardStateChange",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol guardStateChange is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:GuardVerdict",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol GuardVerdict is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:HealthState",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/network-intelligence/src/decision/NetworkDecisionEngine.ts",
+        "packages/types/src/index.ts"
+      ],
+      "impact": "Symbol HealthState is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/network-intelligence",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:HttpControlPlaneClient",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/http-control-plane-client.ts",
+        "packages/windows-client/src/http-control-plane-client.ts"
+      ],
+      "impact": "Symbol HttpControlPlaneClient is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:InternetEvidence",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/internet-intelligence-agent/src/types.ts",
+        "packages/network-intelligence/src/decision/InternetIntelligenceBridge.ts"
+      ],
+      "impact": "Symbol InternetEvidence is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/internet-intelligence-agent",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:IP_BINARY",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/linux-host-connectivity-provider.ts",
+        "packages/linux-client/src/linux-route-discovery.ts",
+        "packages/linux-client/src/linux-route-executor.ts"
+      ],
+      "impact": "Symbol IP_BINARY is declared in 3 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:IRANIAN_PROVIDER_METADATA",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/dns/src/provider-catalog.ts",
+        "packages/dns/src/provider-registry.ts"
+      ],
+      "impact": "Symbol IRANIAN_PROVIDER_METADATA is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/dns",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:isAllowedHost",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol isAllowedHost is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:isLoopbackPeer",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol isLoopbackPeer is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:issueControlToken",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol issueControlToken is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:isUnavailable",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ],
+      "impact": "Symbol isUnavailable is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:LifecycleState",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/kernel/src/index.ts",
+        "packages/resilience-runtime/src/fleet/device-lifecycle.ts"
+      ],
+      "impact": "Symbol LifecycleState is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/kernel",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:LOCAL_DASHBOARD_CSS",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ],
+      "impact": "Symbol LOCAL_DASHBOARD_CSS is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:ManualOverrideMode",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/connectivity/src/index.ts",
+        "packages/failover/src/index.ts"
+      ],
+      "impact": "Symbol ManualOverrideMode is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/connectivity",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:MAX_CONTROL_BODY_BYTES",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol MAX_CONTROL_BODY_BYTES is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:NetworkSnapshot",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/index.ts",
+        "packages/network-intelligence/src/models/NetworkSnapshot.ts"
+      ],
+      "impact": "Symbol NetworkSnapshot is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:nowIso",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/domain/ids.ts",
+        "packages/utils/src/index.ts"
+      ],
+      "impact": "Symbol nowIso is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:parseAutonomyRequest",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol parseAutonomyRequest is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:PluginManifest",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/plugin-sdk/src/index.ts",
+        "packages/resilience-runtime/src/control-api/plugin-lifecycle.ts"
+      ],
+      "impact": "Symbol PluginManifest is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/plugin-sdk",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:PolicyConflict",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/dataplane/app-policy.ts",
+        "packages/resilience-runtime/src/intent/arbitration.ts"
+      ],
+      "impact": "Symbol PolicyConflict is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:PolicySnapshot",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/domain/types.ts",
+        "packages/security/src/index.ts"
+      ],
+      "impact": "Symbol PolicySnapshot is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:Principal",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/auth/src/index.ts",
+        "packages/kernel/src/index.ts",
+        "packages/security/src/index.ts"
+      ],
+      "impact": "Symbol Principal is declared in 3 modules, risking divergent semantics.",
+      "owner": "packages/auth",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:PrivilegeLevel",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/privilege.ts",
+        "packages/windows-client/src/native/privilege.ts"
+      ],
+      "impact": "Symbol PrivilegeLevel is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:PrivilegeReport",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/privilege.ts",
+        "packages/windows-client/src/native/privilege.ts"
+      ],
+      "impact": "Symbol PrivilegeReport is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:ProviderHealth",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/dns/src/index.ts",
+        "packages/tunnel/src/index.ts"
+      ],
+      "impact": "Symbol ProviderHealth is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/dns",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:readBoundedBody",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol readBoundedBody is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:RecoveryPlan",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/failover/src/index.ts",
+        "packages/resilience-runtime/src/domain/types.ts"
+      ],
+      "impact": "Symbol RecoveryPlan is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/failover",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:Ref",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ],
+      "impact": "Symbol Ref is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:RefType",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ],
+      "impact": "Symbol RefType is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:RegistryRecord",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/kernel/src/index.ts",
+        "packages/plugin-registry/src/index.ts"
+      ],
+      "impact": "Symbol RegistryRecord is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/kernel",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:RoutingPolicyContext",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/traffic/policy-routing.ts",
+        "packages/routing/src/index.ts"
+      ],
+      "impact": "Symbol RoutingPolicyContext is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:RoutingPolicyDecision",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/traffic/policy-routing.ts",
+        "packages/routing/src/index.ts"
+      ],
+      "impact": "Symbol RoutingPolicyDecision is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:RuntimeContext",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/core/src/index.ts",
+        "packages/resilience-runtime/src/domain/types.ts"
+      ],
+      "impact": "Symbol RuntimeContext is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/core",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:RuntimeState",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/core/src/index.ts",
+        "packages/resilience-runtime/src/domain/types.ts"
+      ],
+      "impact": "Symbol RuntimeState is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/core",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:satisfies",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/plugin-loader/src/index.ts",
+        "packages/resilience-runtime/src/control-api/semver.ts"
+      ],
+      "impact": "Symbol satisfies is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/plugin-loader",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:Scheduler",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/core/src/index.ts",
+        "packages/network-intelligence/src/core/Scheduler.ts"
+      ],
+      "impact": "Symbol Scheduler is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/core",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:SecurityEvent",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/resilience-runtime/src/control-security/security-monitoring.ts",
+        "packages/security/src/index.ts"
+      ],
+      "impact": "Symbol SecurityEvent is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/resilience-runtime",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:tokenMatches",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/http-guard.ts",
+        "packages/macos-client/src/http-guard.ts"
+      ],
+      "impact": "Symbol tokenMatches is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:Tone",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/linux-client/src/local-dashboard.ts",
+        "packages/macos-client/src/local-dashboard.ts"
+      ],
+      "impact": "Symbol Tone is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/linux-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:Type",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/macos-client/src/native/ref-napi.d.ts",
+        "packages/windows-client/src/native/ref-napi.d.ts"
+      ],
+      "impact": "Symbol Type is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/macos-client",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "duplicate-contract:VerificationResult",
+      "severity": "MINOR",
+      "area": "contract-duplication",
+      "evidence": [
+        "packages/gateway-registry/src/capacity-contracts.ts",
+        "packages/resilience-runtime/src/transactions/privileged-boundary.ts"
+      ],
+      "impact": "Symbol VerificationResult is declared in 2 modules, risking divergent semantics.",
+      "owner": "packages/gateway-registry",
+      "fix": "Re-export a single canonical declaration instead of redefining the symbol.",
+      "verification": "pnpm run architecture:archaeology",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "unsubstantiated-phase-claim:docs/phases/phase-46.md",
+      "severity": "MINOR",
+      "area": "documentation",
+      "evidence": [
+        "docs/phases/phase-46.md"
+      ],
+      "impact": "Phase document claims implementation without citing source, test or CI evidence.",
+      "owner": "docs-owner",
+      "fix": "Cite the implementing commit/PR and tests, or mark the phase as historical.",
+      "verification": "pnpm run validate:docs",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "unsubstantiated-phase-claim:docs/phases/phase-54.md",
+      "severity": "MINOR",
+      "area": "documentation",
+      "evidence": [
+        "docs/phases/phase-54.md"
+      ],
+      "impact": "Phase document claims implementation without citing source, test or CI evidence.",
+      "owner": "docs-owner",
+      "fix": "Cite the implementing commit/PR and tests, or mark the phase as historical.",
+      "verification": "pnpm run validate:docs",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "unsubstantiated-phase-claim:docs/phases/phase-66.md",
+      "severity": "MINOR",
+      "area": "documentation",
+      "evidence": [
+        "docs/phases/phase-66.md"
+      ],
+      "impact": "Phase document claims implementation without citing source, test or CI evidence.",
+      "owner": "docs-owner",
+      "fix": "Cite the implementing commit/PR and tests, or mark the phase as historical.",
+      "verification": "pnpm run validate:docs",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "unsubstantiated-phase-claim:docs/phases/phase-75.md",
+      "severity": "MINOR",
+      "area": "documentation",
+      "evidence": [
+        "docs/phases/phase-75.md"
+      ],
+      "impact": "Phase document claims implementation without citing source, test or CI evidence.",
+      "owner": "docs-owner",
+      "fix": "Cite the implementing commit/PR and tests, or mark the phase as historical.",
+      "verification": "pnpm run validate:docs",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "unsubstantiated-phase-claim:docs/phases/phase-76.md",
+      "severity": "MINOR",
+      "area": "documentation",
+      "evidence": [
+        "docs/phases/phase-76.md"
+      ],
+      "impact": "Phase document claims implementation without citing source, test or CI evidence.",
+      "owner": "docs-owner",
+      "fix": "Cite the implementing commit/PR and tests, or mark the phase as historical.",
+      "verification": "pnpm run validate:docs",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    },
+    {
+      "id": "unsubstantiated-phase-claim:docs/phases/phase-80.md",
+      "severity": "MINOR",
+      "area": "documentation",
+      "evidence": [
+        "docs/phases/phase-80.md"
+      ],
+      "impact": "Phase document claims implementation without citing source, test or CI evidence.",
+      "owner": "docs-owner",
+      "fix": "Cite the implementing commit/PR and tests, or mark the phase as historical.",
+      "verification": "pnpm run validate:docs",
+      "registeredAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81"
+    }
+  ],
+  "summary": {
+    "total": 116,
+    "critical": 0,
+    "major": 3,
+    "minor": 113
+  }
+}

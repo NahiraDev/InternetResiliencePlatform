@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0A0F1C">
+  <meta name="description" content="IRP Super Admin Control Center - Live Network Console">
+  <title>IRP Super Admin Control Center</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script type="module" src="/web/src/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to main content</a>
+
+  <div class="app" id="app">
+    <!-- Authentication overlay (shown when not signed in) -->
+    <div id="auth-overlay" class="auth-overlay hidden">
+      <div class="auth-card">
+        <div class="auth-header">
+          <span class="brand-mark" aria-hidden="true">IR</span>
+          <span>Super Admin Sign In</span>
+        </div>
+        <div class="auth-tabs">
+          <button class="auth-tab active" data-tab="signin">Sign in</button>
+          <button class="auth-tab" data-tab="signup">Create account</button>
+        </div>
+
+        <form id="signin-form" class="auth-form active" novalidate>
+          <div class="form-field">
+            <label for="signin-email">Email address</label>
+            <input type="email" id="signin-email" name="email" required autocomplete="email">
+            <span class="field-error" id="signin-email-error" hidden></span>
+          </div>
+          <div class="form-field">
+            <label for="signin-password">Password</label>
+            <input type="password" id="signin-password" name="password" required minlength="12" autocomplete="current-password">
+            <span class="field-error" id="signin-password-error" hidden></span>
+          </div>
+          <button type="submit" class="button button-primary" id="signin-submit">Sign in</button>
+          <p class="auth-hint">Don't have an account? <button type="button" class="auth-link" data-tab="signup">Create one</button></p>
+          <div id="signin-message" class="message message-error hidden"></div>
+        </form>
+
+        <form id="signup-form" class="auth-form" novalidate>
+          <div class="form-field">
+            <label for="signup-email">Email address</label>
+            <input type="email" id="signup-email" name="email" required autocomplete="email">
+            <span class="field-error" id="signup-email-error" hidden></span>
+          </div>
+          <div class="form-field">
+            <label for="signup-name">Name</label>
+            <input type="text" id="signup-name" name="name" required minlength="1" maxlength="120">
+            <span class="field-error" id="signup-name-error" hidden></span>
+          </div>
+          <div class="form-field">
+            <label for="signup-password">Password</label>
+            <input type="password" id="signup-password" name="password" required minlength="12" autocomplete="new-password">
+            <span class="field-error" id="signup-password-error" hidden></span>
+            <p class="password-hint">At least 12 characters, one uppercase, one lowercase, one digit.</p>
+          </div>
+          <button type="submit" class="button button-primary" id="signup-submit">Create account</button>
+          <p class="auth-hint">Already have an account? <button type="button" class="auth-link" data-tab="signin">Sign in</button></p>
+          <div id="signup-message" class="message message-error hidden"></div>
+        </form>
+
+        <div id="auth-loading" class="loading hidden">
+          <div class="spinner"></div>
+          <p>Working…</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main application shell (shown when signed in) -->
+    <div id="app-shell" class="app-shell hidden">
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-brand">
+          <span class="brand-mark" aria-hidden="true">IR</span>
+          <span class="brand-copy"><strong>IRP Super Admin</strong><small>Live Network Console</small></span>
+        </div>
+        <nav class="nav" aria-label="Super Admin navigation" id="admin-nav">
+          <a href="#system-map" data-view="system-map" class="nav-item"><span class="nav-glyph" aria-hidden="true">◈</span><span>System Map</span></a>
+          <a href="#live-network" data-view="live-network" class="nav-item"><span class="nav-glyph" aria-hidden="true">⌁</span><span>Live Network</span></a>
+          <a href="#runtime" data-view="runtime" class="nav-item"><span class="nav-glyph" aria-hidden="true">⚡</span><span>Runtime</span></a>
+          <a href="#components" data-view="components" class="nav-item"><span class="nav-glyph" aria-hidden="true">🧩</span><span>Components</span></a>
+          <a href="#capabilities" data-view="capabilities" class="nav-item"><span class="nav-glyph" aria-hidden="true">🛡️</span><span>Capabilities</span></a>
+          <a href="#providers" data-view="providers" class="nav-item"><span class="nav-glyph" aria-hidden="true">⎋</span><span>Providers</span></a>
+          <a href="#devices" data-view="devices" class="nav-item"><span class="nav-glyph" aria-hidden="true">📱</span><span>Devices</span></a>
+          <a href="#policies" data-view="policies" class="nav-item"><span class="nav-glyph" aria-hidden="true">⚖</span><span>Policies</span></a>
+          <a href="#decisions" data-view="decisions" class="nav-item"><span class="nav-glyph" aria-hidden="true">⟡</span><span>Decisions</span></a>
+          <a href="#incidents" data-view="incidents" class="nav-item"><span class="nav-glyph" aria-hidden="true">▦</span><span>Incidents</span></a>
+          <a href="#events" data-view="events" class="nav-item"><span class="nav-glyph" aria-hidden="true">📡</span><span>Event Timeline</span></a>
+          <a href="#storage" data-view="storage" class="nav-item"><span class="nav-glyph" aria-hidden="true">💾</span><span>Storage</span></a>
+          <a href="#security" data-view="security" class="nav-item"><span class="nav-glyph" aria-hidden="true">🔐</span><span>Security</span></a>
+        </nav>
+        <nav class="nav" aria-label="Member navigation" id="member-nav" hidden>
+          <a href="#subscription-dashboard" data-view="subscription-dashboard" class="nav-item"><span class="nav-glyph" aria-hidden="true">📊</span><span>Subscription</span></a>
+          <a href="#subscription-plans" data-view="subscription-plans" class="nav-item"><span class="nav-glyph" aria-hidden="true">💳</span><span>Plans</span></a>
+          <a href="#member-devices" data-view="member-devices" class="nav-item"><span class="nav-glyph" aria-hidden="true">📱</span><span>Devices</span></a>
+          <a href="#member-connection" data-view="member-connection" class="nav-item"><span class="nav-glyph" aria-hidden="true">⚡</span><span>Connection</span></a>
+        </nav>
+        <div class="sidebar-footer">
+          <div class="user-badge" id="user-badge">
+            <span id="user-email" class="user-email"></span>
+            <button id="signout-button" class="button button-text">Sign out</button>
+          </div>
+        </div>
+      </aside>
+
+      <div class="content" id="content">
+        <header class="topbar" id="topbar">
+          <button class="button button-text sidebar-toggle" id="sidebar-toggle" aria-label="Toggle navigation" aria-expanded="false">
+            <span class="hamburger" aria-hidden="true"></span>
+          </button>
+          <div class="topbar-title">
+            <p class="eyebrow" id="view-eyebrow">Super Admin Control Center</p>
+            <h1 id="view-title">System Map</h1>
+          </div>
+          <div class="topbar-actions">
+            <span id="connection-indicator" class="pill connection-pill" data-tone="unknown"><span class="pill-glyph" aria-hidden="true">○</span><span class="pill-text">Disconnected</span></span>
+            <span id="live-indicator" class="pill live-pill" data-tone="unknown"><span class="pill-glyph" aria-hidden="true">○</span><span class="pill-text">Live</span></span>
+            <button class="button" id="refresh-button">Refresh</button>
+            <button class="button" id="pause-button" aria-pressed="false">Pause</button>
+          </div>
+        </header>
+
+        <div id="error-banner" class="banner banner-danger" role="alert" hidden>
+          <p id="error-message"></p>
+          <button class="button" id="retry-button">Retry</button>
+        </div>
+        <p id="stale-note" class="banner banner-warn" hidden></p>
+        <div id="live-region" class="sr-only" role="status" aria-live="polite"></div>
+
+        <main id="main" tabindex="-1">
+          <!-- System Map / Live System Map -->
+          <section class="view" id="view-system-map" data-view="system-map" aria-labelledby="view-title">
+            <div class="toolbar">
+              <div class="toolbar-group">
+                <label class="filter-label">Layer</label>
+                <select id="layer-filter">
+                  <option value="all">All Layers</option>
+                  <option value="experience">Experience</option>
+                  <option value="control">Control Plane</option>
+                  <option value="fabric">Connectivity Fabric</option>
+                  <option value="data">Data Plane</option>
+                  <option value="security">Security</option>
+                  <option value="persistence">Persistence</option>
+                </select>
+                <label class="filter-label">Status</label>
+                <select id="status-filter">
+                  <option value="all">All Statuses</option>
+                  <option value="healthy">Healthy</option>
+                  <option value="degraded">Degraded</option>
+                  <option value="failed">Failed</option>
+                  <option value="unknown">Unknown</option>
+                  <option value="contract-only">Contract Only</option>
+                  <option value="unavailable">Unavailable</option>
+                </select>
+              </div>
+              <div class="toolbar-group">
+                <label class="filter-label">Search</label>
+                <input type="search" id="graph-search" placeholder="Search nodes, edges…">
+              </div>
+              <div class="toolbar-group">
+                <button class="button" id="zoom-fit">Fit to View</button>
+                <button class="button" id="zoom-reset">Reset</button>
+              </div>
+            </div>
+
+            <div class="graph-container" id="graph-container">
+              <div class="graph-legend" id="graph-legend">
+                <h3>Node Types</h3>
+                <div class="legend-item"><span class="legend-dot experience"></span>Experience</div>
+                <div class="legend-item"><span class="legend-dot control"></span>Control Plane</div>
+                <div class="legend-item"><span class="legend-dot fabric"></span>Fabric</div>
+                <div class="legend-item"><span class="legend-dot data"></span>Data Plane</div>
+                <div class="legend-item"><span class="legend-dot security"></span>Security</div>
+                <div class="legend-item"><span class="legend-dot persistence"></span>Persistence</div>
+                <h3>Edge Types</h3>
+                <div class="legend-item"><span class="legend-edge depends-on"></span>depends-on</div>
+                <div class="legend-item"><span class="legend-edge routes-through"></span>routes-through</div>
+                <div class="legend-item"><span class="legend-edge resolves-through"></span>resolves-through</div>
+                <div class="legend-item"><span class="legend-edge tunnels-through"></span>tunnels-through</div>
+                <div class="legend-item"><span class="legend-edge connected-to"></span>connected-to</div>
+                <h3>Status</h3>
+                <div class="legend-item"><span class="legend-status healthy"></span>Healthy</div>
+                <div class="legend-item"><span class="legend-status degraded"></span>Degraded</div>
+                <div class="legend-item"><span class="legend-status failed"></span>Failed</div>
+                <div class="legend-item"><span class="legend-status unknown"></span>Unknown</div>
+                <div class="legend-item"><span class="legend-status contract-only"></span>Contract Only</div>
+              </div>
+              <svg id="system-graph" class="system-graph" tabindex="0" role="region" aria-label="Live System Map"></svg>
+              <div id="graph-loading" class="graph-loading">Loading system map…</div>
+              <div id="graph-empty" class="graph-empty hidden">No topology data available.</div>
+            </div>
+          </section>
+
+          <!-- Live Network -->
+          <section class="view" id="view-live-network" data-view="live-network" aria-label="Live Network" hidden>
+            <div class="grid two">
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Interfaces</p><h2>Network Interfaces</h2></div></header>
+                <div id="network-interfaces" class="tile-grid"><div class="skeleton"></div><div class="skeleton"></div></div>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Routes</p><h2>Routing Table</h2></div></header>
+                <div id="network-routes" class="tile-grid"><div class="skeleton"></div><div class="skeleton"></div></div>
+              </article>
+            </div>
+            <div class="grid two">
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">DNS</p><h2>Resolvers</h2></div></header>
+                <div id="network-dns" class="tile-grid"><div class="skeleton"></div><div class="skeleton"></div></div>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Tunnels</p><h2>Tunnel State</h2></div></header>
+                <div id="network-tunnels" class="tile-grid"><div class="skeleton"></div></div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Runtime -->
+          <section class="view" id="view-runtime" data-view="runtime" aria-label="Runtime" hidden>
+            <div class="grid two">
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Runtime State</p><h2>ResilienceRuntime</h2></div></header>
+                <dl class="kv">
+                  <div><dt>Runtime ID</dt><dd id="runtime-id">—</dd></div>
+                  <div><dt>Instance ID</dt><dd id="runtime-instance-id">—</dd></div>
+                  <div><dt>State</dt><dd id="runtime-state">—</dd></div>
+                  <div><dt>Mode</dt><dd id="runtime-mode">—</dd></div>
+                  <div><dt>Health</dt><dd id="runtime-health">—</dd></div>
+                  <div><dt>Uptime</dt><dd id="runtime-uptime">—</dd></div>
+                </dl>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Capabilities</p><h2>Runtime Capabilities</h2></div></header>
+                <div id="runtime-capabilities" class="tile-grid"><div class="skeleton"></div></div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Components -->
+          <section class="view" id="view-components" data-view="components" aria-label="Components" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Component Inventory</p><h2>Components and Integrations</h2></div></header>
+              <p class="muted">Declared contracts vs verified runtime integration.</p>
+              <div id="components-list" class="list"><div class="skeleton"></div></div>
+            </article>
+          </section>
+
+          <!-- Capabilities -->
+          <section class="view" id="view-capabilities" data-view="capabilities" aria-label="Capabilities" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Platform Capabilities</p><h2>Capability Status</h2></div></header>
+              <p class="muted">Every capability carries a truthful status and source.</p>
+              <div id="capabilities-list" class="list"><div class="skeleton"></div></div>
+            </article>
+          </section>
+
+          <!-- Providers -->
+          <section class="view" id="view-providers" data-view="providers" aria-label="Providers" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Providers and Plugins</p><h2>Provider Registry</h2></div></header>
+              <div id="providers-list" class="tile-grid"><div class="skeleton"></div></div>
+            </article>
+          </section>
+
+          <!-- Devices -->
+          <section class="view" id="view-devices" data-view="devices" aria-label="Devices" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Devices</p><h2>Platform Adapters</h2></div></header>
+              <div id="devices-list" class="tile-grid"><div class="skeleton"></div></div>
+            </article>
+          </section>
+
+          <!-- Policies -->
+          <section class="view" id="view-policies" data-view="policies" aria-label="Policies" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Policy and Safety</p><h2>Policy Status</h2></div></header>
+              <dl class="kv">
+                <div><dt>Autonomous mode</dt><dd id="policy-mode">—</dd></div>
+                <div><dt>Allowed actions</dt><dd id="policy-allowed-actions">—</dd></div>
+                <div><dt>Confidence threshold</dt><dd id="policy-confidence-threshold">—</dd></div>
+              </dl>
+            </article>
+          </section>
+
+          <!-- Decisions -->
+          <section class="view" id="view-decisions" data-view="decisions" aria-label="Decisions" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Decision History</p><h2>Execution History</h2></div></header>
+              <div id="decisions-list" class="list"><div class="muted">No decisions recorded yet.</div></div>
+            </article>
+          </section>
+
+          <!-- Incidents -->
+          <section class="view" id="view-incidents" data-view="incidents" aria-label="Incidents" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Recovery</p><h2>Incidents</h2></div></header>
+              <p class="kpi-value"><span id="incident-total-count">—</span><span id="incident-total-label">reported issues</span></p>
+              <ul id="incident-list" class="list"><li class="muted">Waiting for diagnostics…</li></ul>
+            </article>
+          </section>
+
+          <!-- Events -->
+          <section class="view" id="view-events" data-view="events" aria-label="Event Timeline" hidden>
+            <div class="toolbar">
+              <div class="toolbar-group">
+                <button class="button" id="event-pause" aria-pressed="false">Pause</button>
+                <button class="button" id="event-clear">Clear</button>
+              </div>
+            </div>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Event Timeline</p><h2>Live Events</h2></div></header>
+              <div id="events-timeline" class="event-timeline"><div class="muted">Waiting for events…</div></div>
+              <p id="event-last" class="muted small">Last event: —</p>
+            </article>
+          </section>
+
+          <!-- Storage -->
+          <section class="view" id="view-storage" data-view="storage" aria-label="Storage" hidden>
+            <div class="grid two">
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Storage</p><h2>Database Health</h2></div></header>
+                <dl class="kv">
+                  <div><dt>Database</dt><dd id="storage-database">—</dd></div>
+                  <div><dt>Latency</dt><dd id="storage-latency">—</dd></div>
+                  <div><dt>Queue</dt><dd id="storage-queue">—</dd></div>
+                </dl>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Event Bus</p><h2>Event Bus</h2></div></header>
+                <dl class="kv">
+                  <div><dt>Status</dt><dd id="storage-eventbus">—</dd></div>
+                  <div><dt>Scope</dt><dd id="storage-eventbus-scope">—</dd></div>
+                </dl>
+              </article>
+            </div>
+          </section>
+
+          <!-- Security -->
+          <section class="view" id="view-security" data-view="security" aria-label="Security" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Security and Authorization</p><h2>Security Evidence</h2></div></header>
+              <dl class="kv">
+                <div><dt>State</dt><dd id="security-state">—</dd></div>
+                <div><dt>Protection</dt><dd id="security-protection">—</dd></div>
+                <div><dt>Kill switch</dt><dd id="security-kill-switch">—</dd></div>
+                <div><dt>DNS leak</dt><dd id="security-dns-leak">—</dd></div>
+                <div><dt>Route leak</dt><dd id="security-route-leak">—</dd></div>
+              </dl>
+            </article>
+          </section>
+
+          <!-- Member: Subscription Dashboard -->
+          <section class="view" id="view-subscription-dashboard" data-view="subscription-dashboard" aria-label="Subscription Dashboard" hidden>
+            <div class="grid two">
+              <article class="card kpi-primary">
+                <header class="card-head"><div><p class="eyebrow">Subscription</p><h2>Plan Status</h2></div></header>
+                <dl class="kv">
+                  <div><dt>Plan</dt><dd id="member-plan-name">—</dd></div>
+                  <div><dt>Status</dt><dd id="member-plan-status">—</dd></div>
+                  <div><dt>Started</dt><dd id="member-plan-started">—</dd></div>
+                  <div><dt>Expires</dt><dd id="member-plan-expires">—</dd></div>
+                  <div><dt>Auto-renew</dt><dd id="member-plan-auto-renew">—</dd></div>
+                </dl>
+                <div class="button-group" style="margin-top:16px">
+                  <button class="button button-primary" id="member-renew-btn" hidden>Renew Subscription</button>
+                  <button class="button button-danger" id="member-cancel-btn" hidden>Cancel Subscription</button>
+                </div>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Entitlements</p><h2>Active Features</h2></div></header>
+                <div id="member-entitlements" class="tile-grid"><div class="skeleton"></div></div>
+              </article>
+            </div>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Payment History</p><h2>Transactions</h2></div></header>
+              <div id="member-payments" class="list"><div class="muted">No payments yet.</div></div>
+            </article>
+          </section>
+
+          <!-- Member: Subscription Plans -->
+          <section class="view" id="view-subscription-plans" data-view="subscription-plans" aria-label="Subscription Plans" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Available Plans</p><h2>Choose a Plan</h2></div></header>
+              <div id="member-plans" class="tile-grid"><div class="skeleton"></div><div class="skeleton"></div></div>
+              <p class="note" style="margin-top:12px">Select a plan to purchase. Payment is processed through our development test provider.</p>
+            </article>
+          </section>
+
+          <!-- Member: Devices -->
+          <section class="view" id="view-member-devices" data-view="member-devices" aria-label="My Devices" hidden>
+            <article class="card">
+              <header class="card-head"><div><p class="eyebrow">Device Management</p><h2>Enrolled Devices</h2></div></header>
+              <div id="member-device-list" class="tile-grid"><div class="skeleton"></div></div>
+              <div class="button-group" style="margin-top:16px">
+                <button class="button button-primary" id="member-enroll-btn">Enroll New Device</button>
+              </div>
+              <div id="member-enroll-form" hidden style="margin-top:12px;padding:16px;background:var(--surface-raised);border:1px solid var(--border);border-radius:var(--radius-card)">
+                <h3 style="margin-top:0">Enroll Device</h3>
+                <div class="form-field" style="margin-bottom:12px">
+                  <label>Device ID</label><input type="text" id="member-enroll-device-id" placeholder="e.g. my-laptop-001">
+                </div>
+                <div class="form-field" style="margin-bottom:12px">
+                  <label>Label</label><input type="text" id="member-enroll-label" placeholder="My Laptop">
+                </div>
+                <div class="form-field" style="margin-bottom:12px">
+                  <label>Platform</label><input type="text" id="member-enroll-platform" placeholder="linux/macos/windows/ios/android">
+                </div>
+                <div class="button-group">
+                  <button class="button button-primary" id="member-enroll-submit">Enroll</button>
+                  <button class="button" id="member-enroll-cancel">Cancel</button>
+                </div>
+              </div>
+            </article>
+          </section>
+
+          <!-- Member: Connection -->
+          <section class="view" id="view-member-connection" data-view="member-connection" aria-label="Connection Status" hidden>
+            <div class="grid two">
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Connection Status</p><h2>Current Connection</h2></div></header>
+                <dl class="kv">
+                  <div><dt>Status</dt><dd id="member-conn-status">—</dd></div>
+                  <div><dt>Authorized</dt><dd id="member-conn-authorized">—</dd></div>
+                  <div><dt>Quality</dt><dd id="member-conn-quality">—</dd></div>
+                  <div><dt>Last Connected</dt><dd id="member-conn-last-connected">—</dd></div>
+                </dl>
+                <div class="button-group" style="margin-top:16px">
+                  <button class="button button-primary" id="member-connect-btn" hidden>Connect</button>
+                  <button class="button button-danger" id="member-disconnect-btn" hidden>Disconnect</button>
+                </div>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Connection History</p><h2>Recent Events</h2></div></header>
+                <div id="member-conn-history" class="list"><div class="muted">No connection events yet.</div></div>
+              </article>
+            </div>
+          </section>
+        </main>
+
+        <footer class="footer"><span>IRP Super Admin Control Center</span><span>Live daemon data · Read-only observation · No host changes</span></footer>
+      </div>
+    </div>
+
+    <!-- Detail Drawer -->
+    <div id="detail-drawer" class="detail-drawer hidden" role="region" aria-label="Node/Edge Details">
+      <button class="detail-close" id="detail-close">&times;</button>
+      <div class="detail-header">
+        <h2 id="detail-title">Details</h2>
+        <span id="detail-kind" class="pill" data-tone="unknown">—</span>
+      </div>
+      <div class="detail-content" id="detail-content">
+        <!-- Populated by JS -->
+      </div>
+      <div class="detail-footer">
+        <button class="button button-text" id="detail-dismiss">Dismiss</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/web/src/app.js"></script>
+</body>
+</html>
