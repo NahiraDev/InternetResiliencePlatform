@@ -6,10 +6,9 @@ evidence that `/api/v1/ready` is healthy in production until that check has actu
 ## What exists
 
 - Managed PostgreSQL 17 on Supabase, project `irp-production`, region `eu-central-1`.
-- 8 of 9 Prisma migrations applied (verified 2026-12-10); `20261208000000_device_commands` is pending, see below, and recorded in `_prisma_migrations` with the real file checksums, so
-  `prisma migrate deploy` treats the schema as up to date instead of failing with "database is not empty".
-- Row level security is enabled on every table. The Supabase API roles (`anon`, `authenticated`) have no
-  privileges. IRP never uses the Supabase REST API; it connects directly as a database role.
+- All 9 of 9 Prisma migrations are applied (read-only verification on 2026-12-10).
+- The production `public."DeviceCommand"` table exists; RLS is enabled and its `irp_runtime_all` policy is present for the `irp_runtime` role. Do not reapply the migration or recreate the table.
+- IRP connects directly as a database role; it does not use the Supabase REST API.
 - Roles: `postgres` is the migrator (owns the tables, runs `prisma migrate deploy`). `irp_runtime` is the
   application role: DML only, no DDL, no access to `_prisma_migrations`, connection limit 20, one allow policy per
   table. `irp_runtime` has **no password yet**, so it cannot log in until the owner sets one.
@@ -31,42 +30,28 @@ evidence that `/api/v1/ready` is healthy in production until that check has actu
    If connections fail with "unsupported startup parameter: statement_timeout", set `IRP_DB_STATEMENT_TIMEOUT_MS=0` and
    run `ALTER ROLE irp_runtime SET statement_timeout = '15s';` instead.
    Containers and VMs may keep using `sslrootcert=<path>` when the CA file is present in the image.
-4. Migrations: run `prisma migrate deploy` with the `postgres` role's direct or session-pooler URL from a trusted
-   machine, never with the runtime role.
-5. Redeploy and confirm `GET /api/v1/ready` returns 200 with `database: healthy`.
+4. Schema state is already current (9/9 migrations, including `20261208000000_device_commands`). Do not run
+   migrations or alter the schema as part of this configuration task.
+5. After the correct Vercel team/project is connected and its production variables are configured, verify
+   `GET /api/v1/ready` returns 200 with `database: healthy`. The connected Vercel account currently exposes no IRP
+   project, so production variables and readiness have not been independently verified.
 
-## Pending migration: `20261208000000_device_commands` (PR #591)
+## Device command schema verification (PR #591)
 
-Verified read-only on 2026-12-10: `_prisma_migrations` lists the first 8 migrations as finished, and
-`public."DeviceCommand"` does not exist. Until it is applied, every cloud command endpoint and the daemon poller fail
-against production. Apply only with the owner's approval.
+The following checks were read-only on 2026-12-10:
 
-1. Pre-check (expect 8 rows and `null`):
-   ```sql
-   SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
-   SELECT to_regclass('public."DeviceCommand"');
-   ```
-2. Apply from a trusted machine with the `postgres` (migrator) role's session-pooler or direct URL, never
-   `irp_runtime` and never the transaction pooler:
-   `DATABASE_URL='<postgres role URL>' pnpm --filter @irp/database prisma:migrate:deploy`
-   It must report exactly one migration applied: `20261208000000_device_commands`.
-3. Verify:
-   ```sql
-   SELECT migration_name, finished_at IS NOT NULL AS finished FROM "_prisma_migrations"
-    WHERE migration_name = '20261208000000_device_commands';                         -- finished = true
-   SELECT conname FROM pg_constraint WHERE conrelid = '"DeviceCommand"'::regclass ORDER BY 1;
-     -- DeviceCommand_attempts_check, DeviceCommand_pkey, DeviceCommand_status_check, DeviceCommand_type_check
-   SELECT indexname FROM pg_indexes WHERE tablename = 'DeviceCommand' ORDER BY 1;
-     -- DeviceCommand_deviceId_status_createdAt_idx, DeviceCommand_pkey, DeviceCommand_status_leaseExpiresAt_idx
-   SELECT relrowsecurity FROM pg_class WHERE oid = '"DeviceCommand"'::regclass;      -- true
-   SELECT policyname, roles FROM pg_policies WHERE tablename = 'DeviceCommand';      -- irp_runtime_all {irp_runtime}
-   SELECT string_agg(privilege_type, ',' ORDER BY privilege_type) FROM information_schema.role_table_grants
-    WHERE table_name = 'DeviceCommand' AND grantee = 'irp_runtime';                  -- DELETE,INSERT,SELECT,UPDATE
-   SELECT count(*) FROM information_schema.role_table_grants
-    WHERE table_name = 'DeviceCommand' AND grantee IN ('anon', 'authenticated');    -- 0
-   ```
-4. Run Supabase's security advisor. Rollback, only if needed: `packages/database/prisma/rollbacks/20261208000000_device_commands.down.sql`
-   with the migrator role, then delete that row from `_prisma_migrations`.
+```sql
+SELECT count(*) FROM "_prisma_migrations"
+ WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL; -- 9
+SELECT to_regclass('public."DeviceCommand"');              -- public."DeviceCommand"
+SELECT relrowsecurity FROM pg_class
+ WHERE oid = '"DeviceCommand"'::regclass;                 -- true
+SELECT policyname, roles FROM pg_policies
+ WHERE tablename = 'DeviceCommand';                       -- irp_runtime_all {irp_runtime}
+```
+
+The schema is already applied and the table is present with RLS and the runtime policy.
+No migration, table creation, policy change or rollback is required for this work.
 
 ## Adding a table later
 

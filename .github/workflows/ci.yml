@@ -60,6 +60,12 @@ jobs:
       - name: Install dependencies with frozen lockfile (exclude Windows/macOS clients)
         run: pnpm install --frozen-lockfile --filter=!@irp/windows-client --filter=!@irp/macos-client
 
+      - name: Production CA and Docker publication policy tests
+        run: |
+          pnpm --filter @irp/database exec vitest run src/connection-tls.test.ts
+          pnpm --filter @irp/api exec vitest run src/production-env.test.mjs
+          node --test scripts/docker-publication-policy.test.mjs
+
       - name: Linux client typecheck
         run: pnpm --filter @irp/linux-client typecheck
 

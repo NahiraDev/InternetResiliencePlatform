@@ -2,7 +2,7 @@
 
 **Status:** release candidate path for the first real Linux release. **Prerelease / developer preview; not production-certified.** Nothing here is tagged or published. Tagging, publishing and any production claim need the repository owner's explicit approval.
 
-Evidence base: `main` at `73ce56669ab5ca0c2064489319a646409c7d2e27` (PR #596 merge), whose exact-SHA CI and Linux Daemon Package workflow both completed successfully on 2026-12-10. It includes the packaged-daemon soak with opt-in controlled failback, the purge-aware package, the effect advisory fix (PR #593) and the daemon cloud command poller (PRs #594, #596). Do not cut a candidate from a head whose own CI is not green, and re-check the exact SHA of any later head.
+Evidence base: `main` at `7d4d7baa32d955c5f5e930d8f9cc8a5d637ca4ee` (PR #600 merge). On 2026-12-10, exact-SHA `CI`, Runtime Lab, System Assurance, Code Quality and Linux Daemon Package all succeeded, including the Debian package build, clean install and packaged namespace soak. The separate Docker Publish workflow failed its fail-closed Trivy scan (46 HIGH, 0 CRITICAL Debian OS package findings); image signing was skipped. Do not cut a candidate from a head whose own CI is not green, and re-check the exact SHA of any later head.
 
 ## The artifact
 
@@ -34,9 +34,9 @@ Operation, configuration and uninstall details: [Linux end-user guide](../operat
 
 Evidence level is stated for each row. CI rows are exact-SHA GitHub Actions results and only prove the checks that ran.
 
-**Latest exact-SHA check (main `73ce56669ab5ca0c2064489319a646409c7d2e27`, completed 2026-12-10):** the `CI` workflow (Architecture contract, Linux primary device, Linux network-namespace chain, Linux gateway daemon E2E, `Validate repository` with its real PostgreSQL migration/drift and integration path), Runtime Lab, System Assurance and Code Quality all succeeded. The Linux Daemon Package workflow passed _Build irp-daemon .deb_, _Clean Debian 13 install under systemd_ and _Packaged daemon runtime soak (namespace)_; its `draft-release` job is skipped by design outside an owner-dispatched tag run. `macos-client` is cancelled on some runs and is outside the Linux gate.
+**Latest exact-SHA check (main `7d4d7baa32d955c5f5e930d8f9cc8a5d637ca4ee`, completed 2026-12-10):** `CI`, Runtime Lab, System Assurance, Code Quality and Linux Daemon Package all succeeded. The package build, clean Debian 13 systemd acceptance and packaged namespace soak passed. The separate Docker Publish run failed on the fail-closed Trivy scan (46 HIGH, 0 CRITICAL); no image signature was produced. [Docker Publish #48669576198](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/48669576198). These checks are distinct from physical-hardware acceptance and production certification.
 
-| Artifact (built from `73ce566`) | Value |
+| Historical artifact (built from `73ce566`, not latest main) | Value |
 | --- | --- |
 | File | `irp-daemon_0.3.0~prerelease_amd64.deb` |
 | SHA-256 | `e349e83873b57cb3ba7bb4d93267dcdba8ca9ed9c32ba3fe80700491d512fccb` (CI rebuilt it from a second checkout path and required a byte-identical result) |
@@ -52,11 +52,15 @@ This is namespace and container evidence only, not hardware. The SHA-256 above i
 | Crash recovery: `SIGKILL` under systemd, same gateway and kernel state recovered                                         | same job (gateway section)                                                                                                            | CI, namespace lab                                                                                                  |
 | Same-artifact package replacement/reinstall preserves `irp.env` and credentials, restarts the daemon, and replaces a simulated earlier symlinked layout | `scripts/accept-linux-daemon-deb.sh` in the clean systemd acceptance job | CI, disposable Debian 13 systemd container; not a distinct-version upgrade |
 | Removal and reinstall leave no broken paths and keep `irp.env`; purge removes `/etc/irp`, `/var/lib/irp` and the `irp` account (never `/etc/credstore`) | same job (purge assertions; package `postrm`, PR #588) | CI, container |
-| Optional cloud command channel (device polls the durable command queue; `report-status`, `refresh-probes`, `revert-gateway` only, through the daemon `ControlPort`) | `apps/daemon/src/cloud-commands.test.ts` (unit); server queue verified against real PostgreSQL in `device-command-api` tests; secret via systemd credential `irp-cloud-device-secret` | Unit and API integration only. Disabled unless configured. Not exercised against the hosted API: the `DeviceCommand` migration is not applied to `irp-production` |
+| Optional cloud command channel (device polls the durable command queue; `report-status`, `refresh-probes`, `revert-gateway` only, through the daemon `ControlPort`) | `apps/daemon/src/cloud-commands.test.ts` (unit); server queue verified against real PostgreSQL in `device-command-api` tests; secret via systemd credential `irp-cloud-device-secret` | Unit/API integration only. Production schema read-only check on 2026-12-10 confirms 9/9 migrations and `DeviceCommand` with RLS and `irp_runtime_all`; hosted API readiness and a real hosted-device poll remain unverified because the connected Vercel account exposes no IRP project and `irp_runtime` has no password configured |
 | Kernel/network behavior: route, tunnel, destination verification, rollback, interrupted-transaction recovery             | _Linux network-namespace end-to-end chain_, _Linux gateway end-to-end (daemon, namespaces, required)_ with the required-test manifest | CI, disposable namespaces; WireGuard is kernel when the runner has the module, otherwise a labelled userspace shim |
 | Local uplink failover between two existing uplinks (default route), verified rollback, restart recovery and opt-in controlled failback | required daemon scenarios in `apps/daemon/src/gateway-e2e.test.ts`, listed in `infra/ci/gateway-e2e-required.json`; opt-in failback added to the packaged soak by PR #581 | CI, isolated namespaces only; IPv4; no physical-uplink evidence |
 | Operator recovery (status, revert, resume)                                                                               | gateway operator tests and the acceptance job                                                                                         | CI                                                                                                                 |
 | **Sustained runtime soak of the packaged daemon**                                                                        | `scripts/soak-linux-daemon.mjs`, CI job _Packaged daemon runtime soak (namespace)_; exact-SHA report: 6/6 failovers, 12/12 failback checks, 155 samples, zero scheduler failures/violations | CI, isolated namespace only; passed on `73ce566`, not physical hardware |
+
+### Docker image scan result (separate developer-preview artifact)
+
+The Docker Publish workflow for exact main SHA `7d4d7baa` built and pushed the image, then rejected it at the Trivy HIGH/CRITICAL gate. The report contained 46 HIGH and 0 CRITICAL findings, all in Debian OS packages from the Node 26 slim runtime base; Trivy listed no fixed version for the affected packages at scan time. The image was not signed because the scan failed. Do not waive these findings or treat a successful build/push as a verified image. A base-image change needs a compatible build, runtime and scan; it is not assumed by this document.
 
 ### Controlled failback scenario (opt-in, namespace)
 
