@@ -62,8 +62,8 @@ jobs:
 
       - name: Production CA and Docker publication policy tests
         run: |
-          pnpm --filter @irp/database test -- src/connection-tls.test.ts
-          pnpm --filter @irp/api test -- src/production-env.test.mjs
+          pnpm --filter @irp/database exec vitest run src/connection-tls.test.ts
+          pnpm --filter @irp/api exec vitest run src/production-env.test.mjs
           node --test scripts/docker-publication-policy.test.mjs
 
       - name: Linux client typecheck
