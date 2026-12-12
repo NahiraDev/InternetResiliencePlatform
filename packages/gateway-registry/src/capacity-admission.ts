@@ -17,6 +17,7 @@ import {
   type CapacityOffer,
   type TunnelConfig,
 } from './capacity-contracts.js';
+import type { EntitlementRefusalCode } from './entitlement-admission.js';
 import type { GatewayFleetManager } from './fleet.js';
 import type { GatewayMetadata, GatewayServiceCapacityProfile } from './index.js';
 
@@ -42,7 +43,9 @@ export type GatewayCapacityRefusalCode =
   | 'not-in-fleet'
   | 'fleet-not-active'
   | 'under-maintenance'
-  | 'no-headroom';
+  | 'no-headroom'
+  | 'no-entitlement'
+  | EntitlementRefusalCode;
 
 export interface GatewayCapacityRefusal {
   readonly admitted: false;

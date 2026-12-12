@@ -331,3 +331,4 @@ export * from './capacity-contracts.js';
 export * from './capacity-admission.js';
 export * from './shared-infrastructure-adapter.js';
 export type { GatewayProbeResult } from './health.js';
+export * from './entitlement-admission.js';

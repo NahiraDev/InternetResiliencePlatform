@@ -25,6 +25,23 @@ import {
   type GatewayRegistry,
 } from '@irp/gateway-registry';
 import type { RoutingDestination, RoutingEngine, RoutePlan, Route } from '@irp/routing';
+import {
+  ENTITLEMENT_REVOCATION_CODES,
+  evaluateEntitlementAdmission,
+  type Entitlement,
+} from '@irp/gateway-registry';
+import {
+  allocationForGateway,
+  beginUsageAllocation,
+  closeUsageAllocation,
+  emptyUsageState,
+  meteredBytesForEntitlement,
+  recordUsageSample,
+  type GatewayInterfaceCounterReader,
+  type GatewayUsageLedger,
+  type GatewayUsageState,
+  type UsageSampleOutcome,
+} from './gateway-usage-metering.js';
 import type { TunnelCapability, TunnelConfiguration, TunnelProtocol } from '@irp/tunnel';
 import { isDefined, nowIso } from '@irp/utils';
 import type {
@@ -135,8 +152,32 @@ export interface GatewayCapacityVerdict {
   };
 }
 
+/** The plan-issued entitlement a gateway's capacity is charged to, or exactly why none can be read. */
+export type GatewayEntitlementEvidence =
+  | { readonly entitlement: Entitlement }
+  | { readonly unavailable: string };
+
+/**
+ * Where the tenant entitlement comes from (a host-held, plan-issued record). When configured, a
+ * gateway is admitted only while its entitlement is active, in scope, unexpired and has measured
+ * quota left. Requires capacity admission (for the scope) and metering (to measure the quota).
+ */
+export interface GatewayEntitlementOptions {
+  entitlementFor(gatewayId: string): GatewayEntitlementEvidence;
+}
+
+/** Real byte counters of the tunnel interface and the durable ledger the bytes are accounted in. */
+export interface GatewayMeteringOptions {
+  counters: GatewayInterfaceCounterReader;
+  ledger: GatewayUsageLedger;
+}
+
 export interface GatewayRegistrySelectionPlaneOptions {
   enabled?: boolean;
+  /** Entitlement and quota enforcement before any reservation or network change. */
+  entitlement?: GatewayEntitlementOptions;
+  /** Real byte metering and durable allocation accounting of the established gateway. */
+  metering?: GatewayMeteringOptions;
   /**
    * Requires fresh capacity evidence for every candidate and establishment. Without it, gateways
    * are admitted on operator trust alone and status says so; nothing is inferred.
@@ -261,6 +302,34 @@ export interface GatewayPlaneStatus {
   readonly capacityAdmission?:
     | { readonly enforced: false; readonly note: string }
     | { readonly enforced: true; readonly gateways: readonly GatewayCapacityVerdict[] };
+  /** Measured usage of the gateway allocations. Bytes come from real interface counters only. */
+  readonly usage?:
+    | { readonly metering: false; readonly note: string }
+    | {
+        readonly metering: true;
+        readonly allocations: readonly {
+          readonly allocationId: string;
+          readonly gatewayId: string;
+          readonly entitlementId?: string;
+          readonly bytesIn: number;
+          readonly bytesOut: number;
+          readonly samples: number;
+          readonly counterResets: number;
+          readonly lastMeasuredAt: string;
+        }[];
+        readonly closedBytesByEntitlement: Readonly<Record<string, number>>;
+        readonly lastError?: string;
+      };
+  /** The latest time capacity enforcement released a gateway, and what was observed afterwards. */
+  readonly lastEnforcement?: {
+    readonly gatewayId: string;
+    readonly at: string;
+    readonly code: string;
+    readonly reason: string;
+    /** The host was observed without the tunnel interface after the release. */
+    readonly tunnelRemoved: boolean | undefined;
+    readonly released: boolean;
+  };
   /** Set by an operator revert. Nothing is established while set. */
   readonly held?: { readonly gatewayId: string; readonly state: 'reverting' | 'held' };
   /** A recorded gateway that could not be reconciled. Nothing new is established while set. */
@@ -435,6 +504,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   private readonly failedAt = new Map<string, number>();
   private recoveryOptions: GatewayRecoverOptions | undefined;
   private unreconciled: GatewayPlaneStatus['unreconciled'];
+  private lastMeteringError: string | undefined;
+  private lastEnforcement: GatewayPlaneStatus['lastEnforcement'];
   /** There is one managed tunnel, so every lifecycle operation is serialized. */
   private readonly operationLocks = new Map<string, Promise<void>>();
 
@@ -444,6 +515,10 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   ) {
     this.policy = options.policy ?? {};
     this.registry = options.registry ?? new InMemoryGatewayRegistry();
+    if (options.entitlement && !options.capacityAdmission)
+      throw new Error('entitlement enforcement requires capacity admission, which supplies the scope');
+    if (options.entitlement && !options.metering)
+      throw new Error('entitlement enforcement requires metering; declared quota is never enforced unmeasured');
   }
 
   get configured(): boolean {
@@ -494,13 +569,146 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         };
       }
     }
-    return evaluateGatewayCapacityAdmission(this.registry.get(gateway.id) ?? gateway, {
-      now: (config.now ?? (() => new Date()))(),
+    const now = (config.now ?? (() => new Date()))();
+    const capacity = evaluateGatewayCapacityAdmission(this.registry.get(gateway.id) ?? gateway, {
+      now,
       ...(config.maxEvidenceAgeMs === undefined ? {} : { maxEvidenceAgeMs: config.maxEvidenceAgeMs }),
       fleetManager,
       profile: evidence.profile,
       ownReservedUnits: this.applications.has(gateway.id) ? 1 : 0,
     });
+    if (!capacity.admitted || !this.options.entitlement) return capacity;
+    return this.entitlementAdmission(gateway.id, evidence.profile.entitlementScope, now) ?? capacity;
+  }
+
+  /** A refusal when the gateway's tenant entitlement cannot carry more traffic, else undefined. */
+  private entitlementAdmission(
+    gatewayId: string,
+    scope: string,
+    now: Date,
+  ): GatewayCapacityAdmission | undefined {
+    const source = this.options.entitlement;
+    if (!source) return undefined;
+    const refuse = (code: GatewayCapacityRefusalCode, reason: string): GatewayCapacityAdmission => ({
+      admitted: false,
+      gatewayId,
+      code,
+      reason,
+    });
+    const entitlement = source.entitlementFor(gatewayId);
+    if ('unavailable' in entitlement) return refuse('no-entitlement', entitlement.unavailable);
+    let metered: number;
+    try {
+      metered = meteredBytesForEntitlement(this.readUsage(), entitlement.entitlement.entitlementId);
+    } catch (error) {
+      return refuse(
+        'entitlement-invalid',
+        `the usage ledger cannot be read, so quota cannot be proven: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const verdict = evaluateEntitlementAdmission(entitlement.entitlement, {
+      scope,
+      now,
+      locallyMeteredBytes: metered,
+    });
+    return verdict.admitted ? undefined : refuse(verdict.code, verdict.reason);
+  }
+
+  private readUsage(): GatewayUsageState {
+    const ledger = this.options.metering?.ledger;
+    return ledger ? ledger.read() : emptyUsageState();
+  }
+
+  private entitlementIdFor(gatewayId: string): string | undefined {
+    const evidence = this.options.entitlement?.entitlementFor(gatewayId);
+    return evidence && 'entitlement' in evidence ? evidence.entitlement.entitlementId : undefined;
+  }
+
+  /**
+   * Starts accounting for a new allocation from a real counter baseline. A failure is thrown, so
+   * an establishment that cannot be metered is compensated instead of running unmetered.
+   */
+  private async beginUsage(gatewayId: string, allocationId: string, interfaceName: string): Promise<void> {
+    const metering = this.options.metering;
+    if (!metering) return;
+    if (!interfaceName) throw new Error(`gateway ${gatewayId} declares no tunnel interface; its bytes cannot be metered`);
+    const baseline = await metering.counters.read(interfaceName);
+    let state = this.readUsage();
+    // An allocation left by an earlier process for this gateway is finished: its last bytes were
+    // never observed and are not guessed.
+    const leftover = allocationForGateway(state, gatewayId);
+    if (leftover) state = closeUsageAllocation(state, leftover.allocationId);
+    const entitlementId = this.entitlementIdFor(gatewayId);
+    state = beginUsageAllocation(
+      state,
+      {
+        allocationId,
+        gatewayId,
+        interfaceName,
+        ...(entitlementId === undefined ? {} : { entitlementId }),
+        startedAt: baseline.measuredAt,
+      },
+      baseline,
+    );
+    metering.ledger.write(state);
+  }
+
+  /** Continues the recorded allocation of an adopted gateway, or begins one from a real baseline. */
+  private async resumeUsage(gatewayId: string, interfaceName: string, allocationId: string): Promise<void> {
+    if (!this.options.metering) return;
+    try {
+      if (allocationForGateway(this.readUsage(), gatewayId)) await this.sampleUsage(gatewayId);
+      else await this.beginUsage(gatewayId, allocationId, interfaceName);
+    } catch (error) {
+      this.lastMeteringError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * Reads the real interface counters and accounts the movement. Best effort by design: a transient
+   * read failure is reported in status and never tears down a working tunnel on its own.
+   */
+  private async sampleUsage(gatewayId: string): Promise<UsageSampleOutcome | undefined> {
+    const metering = this.options.metering;
+    if (!metering) return undefined;
+    try {
+      const state = this.readUsage();
+      const allocation = allocationForGateway(state, gatewayId);
+      if (!allocation) return undefined;
+      const sample = await metering.counters.read(allocation.interfaceName);
+      const result = recordUsageSample(state, allocation.allocationId, sample);
+      if (result.state !== state) metering.ledger.write(result.state);
+      this.lastMeteringError = undefined;
+      return result.outcome;
+    } catch (error) {
+      this.lastMeteringError = error instanceof Error ? error.message : String(error);
+      return undefined;
+    }
+  }
+
+  private closeUsage(gatewayId: string): void {
+    const metering = this.options.metering;
+    if (!metering) return;
+    try {
+      const state = this.readUsage();
+      const allocation = allocationForGateway(state, gatewayId);
+      if (allocation) metering.ledger.write(closeUsageAllocation(state, allocation.allocationId));
+    } catch (error) {
+      this.lastMeteringError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * Why an established gateway must be released now, or undefined. Only what the issuer or provider
+   * has ended (entitlement revoked, expired or used up; evidence past its own expiry) releases a
+   * working tunnel. Merely stale evidence, a missing file or an unreadable counter is reported.
+   */
+  private async capacityBreach(gateway: GatewayMetadata): Promise<GatewayCapacityAdmission | undefined> {
+    await this.sampleUsage(gateway.id);
+    const verdict = this.admission(gateway);
+    if (!verdict || verdict.admitted) return undefined;
+    const releases: readonly string[] = [...ENTITLEMENT_REVOCATION_CODES, 'evidence-expired'];
+    return releases.includes(verdict.code) ? verdict : undefined;
   }
 
   /**
@@ -1163,6 +1371,32 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       // Reuse a proven application for the same gateway without creating additional reservation
       const existing = this.applications.get(gatewayId);
       if (existing) {
+        const breach = await this.capacityBreach(gateway);
+        if (breach && !breach.admitted) {
+          const interfaceName = this.interfaceOf(gatewayId);
+          this.lastTransition = {
+            gatewayId,
+            previousSourceId: existing.previousSourceId,
+            ...(interfaceName ? { interfaceName } : {}),
+            ...(existing.routePlan ? { routePlan: existing.routePlan } : {}),
+            ...(existing.underlayPlan ? { underlayPlan: existing.underlayPlan } : {}),
+          };
+          await this.revertOlder(gatewayId, gatewayId);
+          const removed = interfaceName
+            ? await this.options.tunnelRemoved?.(interfaceName).catch(() => false)
+            : undefined;
+          this.lastEnforcement = {
+            gatewayId,
+            at: nowIso(),
+            code: breach.code,
+            reason: breach.reason,
+            tunnelRemoved: removed,
+            released: true,
+          };
+          throw new Error(
+            `Gateway ${gatewayId} was released: capacity ended (${breach.code}): ${breach.reason}`,
+          );
+        }
         const stillVerified =
           (await tunnelPlane.verify(existing.tunnelId).catch(() => false)) &&
           (await this.usesTunnel(gatewayId));
@@ -1276,6 +1510,9 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
             `tunnel ${tunnelId} did not pass its protocol health check after connecting`,
           );
 
+        // A real counter baseline before any traffic is routed; an unmeterable tunnel is compensated.
+        await this.beginUsage(gatewayId, allocationId, interfaceName ?? '');
+
         const plan = this.buildTunnelRoutePlan(gateway, declaration, tunnelId, destination);
         this.options.transactionStore?.write({ ...record, routePlan: plan, updatedAt: nowIso() });
         this.lastTransition.routePlan = plan;
@@ -1327,6 +1564,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         });
         this.failedAt.set(gatewayId, Date.now());
         if (compensationResult.errors.length === 0) this.options.transactionStore?.clear();
+        this.closeUsage(gatewayId);
         this.recordVerification(gatewayId, {
           status: 'failed',
           reason: error instanceof Error ? error.message : 'gateway establishment failed',
@@ -1676,6 +1914,9 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     let ok = true;
     const errors: Error[] = [];
 
+    // The interface is about to disappear: account its last real bytes first.
+    await this.sampleUsage(gatewayId);
+
     // Release capacity via fleet manager
     const fleetManager = this.options.fleetManager;
     if (fleetManager && application.allocationId && !application.capacityReleased) {
@@ -1745,6 +1986,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     const applicationStatePreserved = !ok;
     if (!applicationStatePreserved) {
       this.applications.delete(gatewayId);
+      this.closeUsage(gatewayId);
       if (!keepRecord) this.options.transactionStore?.clear();
     }
 
@@ -2104,6 +2346,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         allocationId: `${gatewayId}-recovered`,
         committed: true,
       });
+      await this.resumeUsage(gatewayId, record.interfaceName, `${gatewayId}-recovered-${Date.now()}`);
       this.selectedGatewayId = gatewayId;
       await this.connectivity.switchSource(gatewayId).catch(() => undefined);
       const operational = await this.verifyUnlocked(gatewayId);
@@ -2403,8 +2646,41 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       ...(evidence ? { lastVerification: evidence } : {}),
       unaddressableSources: this.unaddressableSources(),
       capacityAdmission: this.capacityStatus(),
+      usage: this.usageStatus(),
+      ...(this.lastEnforcement ? { lastEnforcement: this.lastEnforcement } : {}),
       ...(this.unreconciled ? { unreconciled: this.unreconciled } : {}),
       ...this.holdStatus(),
+    };
+  }
+
+  private usageStatus(): NonNullable<GatewayPlaneStatus['usage']> {
+    if (!this.options.metering)
+      return { metering: false, note: 'no interface counter reader or usage ledger is configured; no usage is recorded' };
+    let state: GatewayUsageState;
+    try {
+      state = this.readUsage();
+    } catch (error) {
+      return {
+        metering: true,
+        allocations: [],
+        closedBytesByEntitlement: {},
+        lastError: `usage ledger unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    return {
+      metering: true,
+      allocations: Object.values(state.allocations).map((allocation) => ({
+        allocationId: allocation.allocationId,
+        gatewayId: allocation.gatewayId,
+        ...(allocation.entitlementId === undefined ? {} : { entitlementId: allocation.entitlementId }),
+        bytesIn: allocation.bytesIn,
+        bytesOut: allocation.bytesOut,
+        samples: allocation.samples,
+        counterResets: allocation.counterResets,
+        lastMeasuredAt: allocation.lastSnapshot.measuredAt,
+      })),
+      closedBytesByEntitlement: state.closedBytes,
+      ...(this.lastMeteringError ? { lastError: this.lastMeteringError } : {}),
     };
   }
 

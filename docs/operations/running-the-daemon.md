@@ -78,10 +78,37 @@ provider, partner or operator agent, never by IRP:
 The file must be a regular file of at most 256 KiB, owned by root or the daemon user and not writable by group or
 others. Evidence older than `IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS` (default 300, range 1 to 86400,
 requires the file) or past `expiresAt` stops admitting the gateway. A refused gateway is not reserved or
-established, and `irp gateway status` shows each verdict under `selection.capacityAdmission`. Evidence that expires
-for a gateway already committed is reported; it does not tear the tunnel down automatically. Without the file,
-behaviour is unchanged and status reports `enforced: false`. This does not verify throughput, meter bytes or check
-tenant entitlement.
+established, and `irp gateway status` shows each verdict under `selection.capacityAdmission`. Evidence whose own `expiresAt` has passed releases a gateway that is
+already committed (see below); merely stale evidence, or a missing file, is reported but never tears a working
+tunnel down. Without the file, behaviour is unchanged and status reports `enforced: false`. Admission does not verify
+throughput.
+
+#### Tenant entitlement, byte metering and release (optional)
+
+Set `IRP_GATEWAY_ENTITLEMENT_FILE` (absolute path; requires the capacity evidence file and a daemon state directory)
+to charge a gateway to a plan-issued tenant entitlement. IRP never creates or raises an entitlement; the plan owner
+writes it, with the same ownership and permission rules as the evidence file:
+
+```json
+{ "schemaVersion": 1, "gateways": { "<gatewayId>": { "entitlementId": "...", "tenantId": "...", "planId": "...",
+  "scope": "<must equal the evidence entitlementScope>", "quotaBytes": 0, "usedBytes": 0, "expiresAt": "<ISO>",
+  "renewal": { "autoRenew": false }, "status": "active" } } }
+```
+
+- Before any capacity is reserved or the network changed, a gateway is refused unless its entitlement is `active`,
+  unexpired, in the exact scope and has quota left. `quotaBytes: 0` means unlimited within scope.
+- Usage is measured from the kernel's own byte counters of the tunnel interface (`ip -s -j link`, received plus
+  sent) starting from a baseline read before traffic is routed. A tunnel that cannot be metered is not established.
+  Quota left is `quotaBytes - usedBytes (issuer) - bytes this host measured`; the issuer's `usedBytes` is trusted and
+  the local ledger is added on top, so an issuer that also counts this host's traffic over-counts (fails closed).
+- Measured bytes are kept in `gateway-usage.json` in the state directory (local file, owner-only, atomic writes,
+  idempotent per sample, usable without any database). A counter that goes backwards (interface recreated) is a
+  reset, not usage; bytes during that gap are not observed and not guessed. An unreadable ledger refuses admission.
+- On each runtime cycle the plane samples the counters. If the entitlement is revoked, expired or used up, or the
+  evidence passes its `expiresAt`, the gateway is released through the plane's normal teardown path (final sample,
+  tunnel and route removed, reservation released), the removal is observed on the host and reported as
+  `lastEnforcement` in `irp gateway status`, and the runtime may then select another admitted gateway. A transient
+  counter read failure is reported under `usage.lastError` and does not tear a working tunnel down.
 
 See [Linux execution](../architecture/gateway-and-tunnel-architecture.md#linux-execution-through-the-canonical-runtime)
 for behaviour, status fields and limits.

@@ -52,6 +52,9 @@ import {
 } from './linux-wireguard.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import { createFileCapacityEvidenceSource } from './linux-capacity-evidence.js';
+import { createFileEntitlementSource } from './linux-entitlement.js';
+import { createLinuxInterfaceCounterReader } from './linux-interface-counters.js';
+import { FileGatewayUsageLedger } from './gateway-usage-ledger.js';
 
 export interface LinuxGatewaySelectionOptions {
   /** The WireGuard integration that carries gateway traffic. */
@@ -77,11 +80,14 @@ export interface LinuxGatewaySelectionOptions {
    * candidate and may be established only while that evidence is fresh (see linux-capacity-evidence).
    */
   readonly capacityEvidenceFile?: string;
+  /** Tenant entitlement file; enables quota enforcement and real byte metering. */
+  readonly entitlementFile?: string;
   /** Freshness window for the evidence; the canonical default applies when unset. */
   readonly capacityMaxEvidenceAgeMs?: number;
 }
 
 export const GATEWAY_TRANSACTION_FILE = 'gateway-transaction.json';
+export const GATEWAY_USAGE_FILE = 'gateway-usage.json';
 
 export interface LinuxGatewaySelectionEnvironment {
   readonly IRP_GATEWAY_SELECTION_ENABLED?: string;
@@ -176,6 +182,10 @@ export function createLinuxGatewaySelectionPlane(
   const destination = options.destination;
   const trustedSourceIds = options.trustedSourceIds ?? [];
   if (!tunnel || !destination || trustedSourceIds.length === 0) return undefined;
+  if (options.entitlementFile && !options.capacityEvidenceFile)
+    throw new Error('an entitlement file requires a capacity evidence file');
+  if (options.entitlementFile && !options.stateDirectory)
+    throw new Error('an entitlement file requires a state directory for the durable usage ledger');
 
   const configuration = tunnel.configuration;
   const verifyDestination = createLinuxDestinationVerifier({
@@ -215,6 +225,15 @@ export function createLinuxGatewaySelectionPlane(
           },
         }
       : {}),
+    ...(options.entitlementFile
+      ? {
+          entitlement: { entitlementFor: createFileEntitlementSource(options.entitlementFile) },
+          metering: {
+            counters: createLinuxInterfaceCounterReader(options.netns),
+            ledger: new FileGatewayUsageLedger(join(options.stateDirectory!, GATEWAY_USAGE_FILE)),
+          },
+        }
+      : {}),
     trustedGatewayIds: [...trustedSourceIds],
     tunnelControlPlane: tunnel.controlPlane,
     ...(options.routing ? { routing: options.routing } : {}),
@@ -240,6 +259,7 @@ export function readLinuxGatewaySelectionEnvironment(
   readonly destination: RoutingDestination | undefined;
   readonly capacityEvidenceFile: string | undefined;
   readonly capacityMaxEvidenceAgeMs: number | undefined;
+  readonly entitlementFile: string | undefined;
 } {
   const enabled = TRUE_VALUES.has((env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase());
   const trustedSourceIds = (env.IRP_GATEWAY_TRUSTED_SOURCE_IDS ?? '')
@@ -264,10 +284,16 @@ export function readLinuxGatewaySelectionEnvironment(
     throw new Error(
       'IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS requires IRP_GATEWAY_CAPACITY_EVIDENCE_FILE',
     );
+  const entitlementFile = env.IRP_GATEWAY_ENTITLEMENT_FILE?.trim() || undefined;
+  if (entitlementFile !== undefined && !isAbsolute(entitlementFile))
+    throw new Error('IRP_GATEWAY_ENTITLEMENT_FILE must be an absolute path');
+  if (entitlementFile !== undefined && capacityEvidenceFile === undefined)
+    throw new Error('IRP_GATEWAY_ENTITLEMENT_FILE requires IRP_GATEWAY_CAPACITY_EVIDENCE_FILE');
   return {
     enabled,
     trustedSourceIds,
     destination,
+    entitlementFile,
     capacityEvidenceFile,
     capacityMaxEvidenceAgeMs: maxAgeSeconds === undefined ? undefined : maxAgeSeconds * 1000,
   };
@@ -371,6 +397,8 @@ export interface LinuxNetworkingEnvironment {
     readonly trustedSourceIds: readonly string[];
     readonly destination: RoutingDestination;
     readonly capacityEvidenceFile?: string;
+  /** Tenant entitlement file; enables quota enforcement and real byte metering. */
+  readonly entitlementFile?: string;
     readonly capacityMaxEvidenceAgeMs?: number;
   };
   /** The operator asked for gateway selection, whether or not it could be configured. */
@@ -403,7 +431,7 @@ export function readLinuxNetworkingEnvironment(
   );
   try {
     const selection = readLinuxGatewaySelectionEnvironment(env);
-    if (!selection.enabled && selection.capacityEvidenceFile)
+    if (!selection.enabled && (selection.capacityEvidenceFile || selection.entitlementFile))
       errors.push(
         'gateway capacity evidence: IRP_GATEWAY_CAPACITY_EVIDENCE_FILE requires IRP_GATEWAY_SELECTION_ENABLED=1',
       );
@@ -423,6 +451,7 @@ export function readLinuxNetworkingEnvironment(
           ...(selection.capacityEvidenceFile
             ? { capacityEvidenceFile: selection.capacityEvidenceFile }
             : {}),
+          ...(selection.entitlementFile ? { entitlementFile: selection.entitlementFile } : {}),
           ...(selection.capacityMaxEvidenceAgeMs === undefined
             ? {}
             : { capacityMaxEvidenceAgeMs: selection.capacityMaxEvidenceAgeMs }),
