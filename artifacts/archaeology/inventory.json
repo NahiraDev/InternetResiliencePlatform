@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
   "packages": [
     {
       "group": "apps",
@@ -42,8 +42,8 @@
         "prom-client",
         "zod"
       ],
-      "sourceFiles": 55,
-      "testFiles": 24,
+      "sourceFiles": 58,
+      "testFiles": 25,
       "hasTests": true
     },
     {
@@ -197,8 +197,8 @@
         "@irp/security",
         "@irp/tunnel"
       ],
-      "sourceFiles": 19,
-      "testFiles": 12,
+      "sourceFiles": 23,
+      "testFiles": 14,
       "hasTests": true
     },
     {
@@ -219,8 +219,8 @@
         "@prisma/client",
         "pg"
       ],
-      "sourceFiles": 3,
-      "testFiles": 2,
+      "sourceFiles": 6,
+      "testFiles": 3,
       "hasTests": true
     },
     {
@@ -285,8 +285,8 @@
         "typecheck"
       ],
       "dependencies": [],
-      "sourceFiles": 22,
-      "testFiles": 11,
+      "sourceFiles": 26,
+      "testFiles": 13,
       "hasTests": true
     },
     {
@@ -363,8 +363,8 @@
         "@irp/telemetry",
         "@irp/tunnel"
       ],
-      "sourceFiles": 48,
-      "testFiles": 23,
+      "sourceFiles": 55,
+      "testFiles": 26,
       "hasTests": true
     },
     {
@@ -687,8 +687,8 @@
         "@irp/tunnel",
         "@irp/utils"
       ],
-      "sourceFiles": 170,
-      "testFiles": 90,
+      "sourceFiles": 176,
+      "testFiles": 94,
       "hasTests": true
     },
     {
@@ -910,7 +910,7 @@
     "nativeClients": 2,
     "packagesWithoutTests": 0,
     "workflows": 16,
-    "docs": 249,
+    "docs": 250,
     "phaseDocs": 115
   },
   "infrastructure": {
@@ -968,6 +968,7 @@
       "scripts/repository-deep-audit.mjs",
       "scripts/require-test-results.mjs",
       "scripts/runtime-entrypoint.mjs",
+      "scripts/soak-linux-daemon.mjs",
       "scripts/validate-architecture.mjs",
       "scripts/validate-documentation.mjs",
       "scripts/validate-production-api-env.mjs",
@@ -1250,6 +1251,7 @@
       "docs/release/linux-bundle-README.md",
       "docs/release/linux-enduser-prerelease-notes.md",
       "docs/release/linux-primary-platform.md",
+      "docs/release/linux-release-candidate.md",
       "docs/release/phase-69-compatibility-matrix.md",
       "docs/release/production-assurance.md",
       "docs/release/production-certification.md",

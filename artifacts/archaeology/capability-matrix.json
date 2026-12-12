@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
   "source": "canonical adapter registry (executed)",
   "registryAdapters": [
     {
@@ -479,6 +479,7 @@
         "packages/resilience-runtime/src/adapter-registry.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
@@ -497,6 +498,7 @@
         "packages/resilience-runtime/src/adapter-registry.ts#routing",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
@@ -556,6 +558,8 @@
         "packages/resilience-runtime/src/adapters/adapters.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-tunnel-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
       ],
       "runtimePaths": [
@@ -567,6 +571,8 @@
         "packages/resilience-runtime/src/adapters/adapters.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-tunnel-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
       ],
       "hasImplementation": true,

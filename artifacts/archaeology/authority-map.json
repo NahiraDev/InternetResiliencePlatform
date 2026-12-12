@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
   "contractAuthorities": {
     "runtime": "@irp/resilience-runtime",
     "decision": "@irp/resilience-runtime",
@@ -82,6 +82,30 @@
       "role": "host-composition"
     },
     {
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/resilience-runtime/src/capacity/capacity-runtime-integration.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
       "path": "packages/resilience-runtime/src/runtime.ts",
       "owner": "@irp/resilience-runtime",
       "composesCanonicalRuntime": false,
@@ -120,12 +144,12 @@
   ],
   "violations": [],
   "summary": {
-    "hosts": 16,
+    "hosts": 20,
     "violations": 0,
     "singleProductionAuthority": true,
     "authoritiesByRole": {
       "host-composition": 7,
-      "privileged-mutation-boundary": 6,
+      "privileged-mutation-boundary": 10,
       "safety-kernel-host": 3
     },
     "authorityOwners": [

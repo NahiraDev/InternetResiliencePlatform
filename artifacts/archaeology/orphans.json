@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
   "vitestIncludeGlobs": [
     "packages/resilience-runtime/tests/**/*.test.ts",
     "packages/resilience-runtime/tests/**/*.integration.test.ts"
@@ -8,11 +8,17 @@
   "orphanTests": [
     "packages/resilience-runtime/src/adapters/adapters.test.ts",
     "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
     "packages/resilience-runtime/src/incidents/incidents.test.ts"
   ],
   "orphanModules": [
     "packages/resilience-runtime/src/adapters/adapters.test.ts",
     "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
     "packages/resilience-runtime/src/incidents/incidents.test.ts",
     "packages/resilience-runtime/src/platform/index.ts",
     "packages/resilience-runtime/src/resilience/index.ts",
@@ -53,11 +59,6 @@
       "symbol": "autopilotTransitions",
       "kind": "const",
       "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
-    },
-    {
-      "symbol": "CapacityProvisioningService",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
     },
     {
       "symbol": "CAUSAL_LAYERS",
@@ -904,6 +905,13 @@
       ]
     },
     {
+      "name": "normalizeAndValidateCaCertificate",
+      "declaredIn": [
+        "packages/database/src/ca-certificate.d.mts",
+        "packages/database/src/ca-certificate.mjs"
+      ]
+    },
+    {
       "name": "nowIso",
       "declaredIn": [
         "packages/resilience-runtime/src/domain/ids.ts",
@@ -1082,10 +1090,10 @@
   ],
   "persistenceModels": [],
   "summary": {
-    "orphanTests": 3,
-    "orphanModules": 6,
-    "orphanExports": 60,
-    "duplicateContracts": 107,
+    "orphanTests": 6,
+    "orphanModules": 9,
+    "orphanExports": 59,
+    "duplicateContracts": 108,
     "unreferencedPersistenceModels": 0
   }
 }

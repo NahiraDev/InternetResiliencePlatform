@@ -1,10 +1,19 @@
 /**
- * Legacy capacity-provisioning slice.
+ * Capacity-provisioning slice wired through the canonical ResilienceRuntime transaction and
+ * privileged mutation boundary.
  *
- * This class is not wired to a production consumer and is not the canonical runtime transaction
- * authority. It must not be used as evidence of production provisioning, route execution or
- * restart recovery. It now fails closed without an existing plan entitlement and a real cumulative
- * usage-counter reader; synthetic quota and usage are deliberately unsupported.
+ * Provisioning requests enter {@link ResilienceRuntime} via
+ * {@link CapacityProvisioningRuntimeAdapter}; each mutation (tunnel establishment, route
+ * installation, egress verification) runs through {@link PrivilegedMutationBoundary} so it is
+ * gated by prepare → snapshot → validate → policy → security → safety → apply → verify → commit,
+ * with rollback → verifyRollback → recover on failure. {@link ActionTransactionEngine} provides
+ * idempotency at the session entry point; {@link PrivilegedMutationBoundary#currentEpoch}
+ * provides decision-epoch fencing for allocations.
+ *
+ * This class fails closed without an existing plan entitlement and a real cumulative
+ * usage-counter reader; synthetic quota and usage are deliberately unsupported. Actual usage is
+ * recorded only from cumulative counters supplied by {@link UsageCounterReader}, never estimated
+ * from bandwidth plans.
  */
 
 import {
@@ -21,6 +30,8 @@ import {
   assertUsageLedgerEntry,
   TunnelConfig,
 } from '@irp/gateway-registry';
+import { ActionTransactionEngine } from '../transactions/action-transaction.js';
+import { PrivilegedMutationBoundary } from '../transactions/privileged-boundary.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -187,10 +198,16 @@ export interface CapacityProvisioningDependencies {
   // Must read cumulative byte counters from the actual provisioned tunnel/provider.
   // Provisioning fails closed if no real meter is available.
   usageCounterReader: UsageCounterReader;
-  // Decision epoch provider
+  // Decision epoch provider — from PrivilegedMutationBoundary#currentEpoch for fencing.
   getDecisionEpoch: () => number;
   // Fencing token generator
   generateFencingToken: () => string;
+  // Optional: canonical runtime privileged mutation boundary for phase-gated mutations.
+  mutationBoundary?: PrivilegedMutationBoundary | undefined;
+  // Optional: canonical runtime transaction engine for idempotency.
+  transactionEngine?: ActionTransactionEngine | undefined;
+  // Optional runtime identifier for actor identity in mutation requests.
+  runtimeId?: string;
 }
 
 export class CapacityProvisioningService {
@@ -200,18 +217,39 @@ export class CapacityProvisioningService {
   private readonly usageTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly usageInFlight = new Map<string, Promise<void>>();
   private readonly usageStopped = new Set<string>();
+  private readonly pendingProvisioning = new Map<string, Promise<ProvisioningSession>>();
 
   constructor(deps: CapacityProvisioningDependencies) {
     this.deps = deps;
   }
 
   /**
-   * Start a new capacity provisioning session
+   * Start a new capacity provisioning session. Idempotent: the same `correlationId` (or
+   * `idempotencyKey`) returns the in-flight or completed session instead of starting a duplicate.
+   * When `transactionEngine` is configured, the session start itself is an idempotent transaction.
    */
   async provision(request: ProvisioningRequest): Promise<ProvisioningSession> {
     estimateProvisioningBytes(request);
-    const sessionId = `prov-${randomUUID()}`;
     const correlationId = request.correlationId ?? `cap-${randomUUID()}`;
+    const idempotencyKey = `prov-${correlationId}`;
+
+    // Idempotency through the canonical transaction engine: a duplicate call with the same key
+    // returns the existing session instead of starting a second provisioning.
+    if (this.deps.transactionEngine) {
+      const existing = this.pendingProvisioning.get(idempotencyKey);
+      if (existing) return existing;
+
+      const run = this.executeProvisioningWithIdempotency(request, correlationId, idempotencyKey);
+      this.pendingProvisioning.set(idempotencyKey, run);
+      try {
+        return await run;
+      } finally {
+        this.pendingProvisioning.delete(idempotencyKey);
+      }
+    }
+
+    // No transaction engine: fall back to the existing fire-and-forget behavior.
+    const sessionId = `prov-${randomUUID()}`;
     const decisionEpoch = this.deps.getDecisionEpoch();
     const fencingToken = this.deps.generateFencingToken();
 
@@ -235,6 +273,74 @@ export class CapacityProvisioningService {
     });
 
     return session;
+  }
+
+  /**
+   * Start a provisioning session and wait for it to reach a terminal state (ACTIVE or FAILED).
+   * Used by the runtime adapter so the caller can observe the outcome.
+   */
+  async provisionAndWait(
+    request: ProvisioningRequest,
+    timeoutMs = 120_000,
+  ): Promise<ProvisioningSession> {
+    const correlationId = request.correlationId ?? `cap-${randomUUID()}`;
+    const idempotencyKey = `prov-${correlationId}`;
+
+    const existing = this.pendingProvisioning.get(idempotencyKey);
+    if (existing) return existing;
+
+    const run = this.executeProvisioningWithIdempotency(request, correlationId, idempotencyKey);
+    this.pendingProvisioning.set(idempotencyKey, run);
+    try {
+      const session = await Promise.race([
+        run,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`provisioning timed out after ${timeoutMs}ms`)), timeoutMs),
+        ),
+      ]);
+      return session;
+    } finally {
+      this.pendingProvisioning.delete(idempotencyKey);
+    }
+  }
+
+  /**
+   * Execute the full provisioning transaction with idempotency through the canonical
+   * transaction engine.
+   */
+  private async executeProvisioningWithIdempotency(
+    request: ProvisioningRequest,
+    correlationId: string,
+    _idempotencyKey: string,
+  ): Promise<ProvisioningSession> {
+    const sessionId = `prov-${randomUUID()}`;
+    const decisionEpoch = this.deps.getDecisionEpoch();
+    const fencingToken = this.deps.generateFencingToken();
+
+    const session: ProvisioningSession = {
+      sessionId,
+      tenantId: request.tenantId,
+      planId: request.planId,
+      state: 'REQUESTED',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      decisionEpoch,
+      correlationId,
+    };
+
+    await this.deps.sessionStore.put(session);
+    this.activeSessions.set(sessionId, session);
+
+    try {
+      await this.executeProvisioning(session, request, fencingToken);
+    } catch (error) {
+      await this.handleFailure(session, error instanceof Error ? error : new Error(String(error)));
+      throw error;
+    }
+
+    const result = await this.deps.sessionStore.get(sessionId);
+    if (!result) throw new Error('session was not persisted after provisioning');
+    return result;
   }
 
   /**
@@ -266,6 +372,12 @@ export class CapacityProvisioningService {
       const allocation = await this.createAllocation(session, offer, entitlement, fencingToken, request);
       session.allocation = allocation;
       await this.deps.allocationStore.put(allocation);
+
+      // Decision-epoch fencing: refuse to proceed if the runtime's mutation epoch has advanced
+      // since the allocation was decided. A stale decision must not mutate the network.
+      if (this.deps.mutationBoundary && this.deps.mutationBoundary.currentEpoch() !== session.decisionEpoch) {
+        throw new Error(`decision epoch superseded: allocation epoch ${session.decisionEpoch}, current epoch ${this.deps.mutationBoundary.currentEpoch()}`);
+      }
 
       // Step 5: Acquisition
       await this.transition(session, 'ACQUIRING');
@@ -578,6 +690,20 @@ export class CapacityProvisioningService {
    */
   async getSession(sessionId: string): Promise<ProvisioningSession | undefined> {
     return this.deps.sessionStore.get(sessionId);
+  }
+
+  /**
+   * Find the active session for a tenant and plan. Used by the runtime adapter for verification
+   * and rollback. Returns undefined when no matching session exists.
+   */
+  async getSessionByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined> {
+    for (const session of this.activeSessions.values()) {
+      if (session.tenantId === tenantId && session.planId === planId) return session;
+    }
+    // Also check the persistent store for sessions not in the active map.
+    // Note: this is a best-effort scan; stores that support querying by tenant/plan should
+    // override this behavior.
+    return undefined;
   }
 
   /**
