@@ -244,6 +244,9 @@ importers:
         specifier: workspace:*
         version: link:../../packages/tunnel
     devDependencies:
+      '@irp/cli':
+        specifier: workspace:*
+        version: link:../cli
       '@irp/plugin-samples':
         specifier: workspace:*
         version: link:../../packages/plugin-samples
