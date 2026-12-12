@@ -42,7 +42,6 @@ describe('gateway egress over a real WireGuard tunnel', () => {
       const support = await detectGatewayEgressLabSupport();
       if (!support.supported) {
         ctx.skip();
-        // eslint-disable-next-line no-console
         console.warn(
           `[gateway egress] skipped: ${support.reasons.join('; ')}. Run under ` +
             '`unshare -Urn` (or as root) to execute the real tunnel verification.',
@@ -136,7 +135,6 @@ describe('gateway egress over a real WireGuard tunnel', () => {
       const support = await detectGatewayEgressLabSupport();
       if (!support.supported) {
         ctx.skip();
-        // eslint-disable-next-line no-console
         console.warn(
           `[gateway egress rollback] skipped: ${support.reasons.join('; ')}. Run under ` +
             '`unshare -Urn` (or as root) to execute the real rollback verification.',

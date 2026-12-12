@@ -7,8 +7,6 @@ import {
   type GatewayTrustAttestation,
   GatewayEstablishmentError,
 } from '../src/gateway/gateway-registry-plane.js';
-// eslint-disable-next-line @typescript-eslint/no-unused-vars -- used in type-only imports below
-import type { GatewayMetadata } from '@irp/gateway-registry';
 import type { ConnectivityManager, ConnectivitySource } from '@irp/connectivity';
 import { emptyUsageState, type GatewayUsageLedger } from '../src/gateway/gateway-usage-metering.js';
 import type {

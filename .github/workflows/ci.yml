@@ -40,7 +40,7 @@ jobs:
       - name: Install Debian build tooling
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git dpkg systemd
+          apt-get install -y --no-install-recommends ca-certificates git dpkg systemd iproute2 iputils-ping
           rm -rf /var/lib/apt/lists/*
 
       - name: Setup pnpm
