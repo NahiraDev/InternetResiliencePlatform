@@ -12,10 +12,10 @@
     "start": "node dist/remote-entrypoint.js"
   },
   "dependencies": {
-    "@fastify/cors": "^11.4.1",
-    "@fastify/helmet": "^13.2.0",
-    "@fastify/swagger": "^9.9.3",
-    "@fastify/swagger-ui": "^6.1.3",
+    "@fastify/cors": "^11.4.3",
+    "@fastify/helmet": "^13.2.1",
+    "@fastify/swagger": "^9.9.6",
+    "@fastify/swagger-ui": "^6.1.5",
     "@irp/auth": "workspace:*",
     "@irp/config": "workspace:*",
     "@irp/connectivity": "workspace:*",
