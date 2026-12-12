@@ -10,6 +10,7 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- used in type-only imports below
 import type { GatewayMetadata } from '@irp/gateway-registry';
 import type { ConnectivityManager, ConnectivitySource } from '@irp/connectivity';
+import { emptyUsageState, type GatewayUsageLedger } from '../src/gateway/gateway-usage-metering.js';
 import type {
   GatewayHealthProbe,
   GatewayMetadata,
@@ -1659,5 +1660,218 @@ describe('GatewayRegistrySelectionPlane — capacity admission (real registry an
     // Admission gates establishment and candidacy; it does not remove a proven, committed gateway.
     expect(reserved()).toBe(1);
     expect(tunnelPlane.rollback).not.toHaveBeenCalled();
+  });
+});
+
+describe('GatewayRegistrySelectionPlane — entitlement, metering and enforcement (real registry, fleet and usage accounting; scripted interface counters, test-double tunnel, routing and probe)', () => {
+  const T0 = Date.parse('2026-12-11T10:00:00.000Z');
+  const SCOPE = 'bandwidth.mbps.40';
+  const profile = () => ({
+    region: 'eu-central-1',
+    throughputClassMbps: 40,
+    quotaBytes: 2 * 1024 ** 3,
+    termsRef: 'partner-terms:contract-7',
+    trustScore: 0.9,
+    failureDomain: 'fd-a',
+    entitlementScope: SCOPE,
+    evidenceRef: 'provider-report:42',
+    evidenceSource: 'provider-reported' as const,
+    validatedAt: new Date(T0 - 20_000).toISOString(),
+    expiresAt: new Date(T0 + 3_600_000).toISOString(),
+  });
+  const entitlement = (over: Record<string, unknown> = {}) => ({
+    entitlementId: 'ent-1',
+    tenantId: 'tenant-1',
+    planId: 'plan-1',
+    scope: SCOPE,
+    quotaBytes: 10_000,
+    usedBytes: 1_000,
+    expiresAt: new Date(T0 + 86_400_000).toISOString(),
+    renewal: { autoRenew: false },
+    status: 'active' as const,
+    ...over,
+  });
+
+  /** In-memory stand-in for the file-backed ledger; the production one is tested in linux-client. */
+  const memoryLedger = (): GatewayUsageLedger & { reads: number } => {
+    let state = emptyUsageState();
+    return {
+      reads: 0,
+      read() {
+        this.reads += 1;
+        return state;
+      },
+      write(next) {
+        state = next;
+      },
+    };
+  };
+
+  const setup = async (
+    options: {
+      entitlement?: () => { entitlement: ReturnType<typeof entitlement> } | { unavailable: string };
+      profile?: () => ReturnType<typeof profile>;
+    } = {},
+  ) => {
+    const clock = { now: T0 };
+    const counters = { in: 0, out: 0, at: T0, fail: false };
+    const reader = {
+      read: vi.fn(async () => {
+        if (counters.fail) throw new Error('counter file unreadable');
+        counters.at += 1_000;
+        return {
+          bytesIn: counters.in,
+          bytesOut: counters.out,
+          measuredAt: new Date(counters.at).toISOString(),
+          source: 'tunnel-counter' as const,
+        };
+      }),
+    };
+    const ledger = memoryLedger();
+    const registry = new InMemoryGatewayRegistry();
+    const fleetManager = new InMemoryGatewayFleetManager(registry);
+    const tunnelPlane = createTunnelPlane();
+    const tunnelRemoved = vi.fn().mockResolvedValue(true);
+    const entitlementFor = options.entitlement ?? (() => ({ entitlement: entitlement() }));
+    const plane = new GatewayRegistrySelectionPlane(
+      createMockConnectivity(),
+      baseOptions({
+        registry,
+        fleetManager,
+        tunnelControlPlane: tunnelPlane,
+        tunnelRemoved,
+        capacityAdmission: {
+          evidenceFor: () => ({ profile: (options.profile ?? profile)() }),
+          now: () => new Date(clock.now),
+        },
+        entitlement: { entitlementFor },
+        metering: { counters: reader, ledger },
+      }),
+    );
+    await plane.synchronize();
+    const reserved = () => fleetManager.get('gw-1')?.capacity.reserved;
+    return { plane, clock, counters, reader, ledger, tunnelPlane, tunnelRemoved, reserved };
+  };
+
+  it('refuses configuration that would enforce quota without measuring it', () => {
+    expect(
+      () =>
+        new GatewayRegistrySelectionPlane(createMockConnectivity(), {
+          capacityAdmission: { evidenceFor: () => ({ unavailable: 'x' }) },
+          entitlement: { entitlementFor: () => ({ unavailable: 'x' }) },
+        }),
+    ).toThrow(/requires metering/);
+    expect(
+      () =>
+        new GatewayRegistrySelectionPlane(createMockConnectivity(), {
+          entitlement: { entitlementFor: () => ({ unavailable: 'x' }) },
+          metering: { counters: { read: vi.fn() }, ledger: memoryLedger() },
+        }),
+    ).toThrow(/requires capacity admission/);
+  });
+
+  it.each([
+    ['no entitlement', () => ({ unavailable: 'no entitlement file' }), 'no-entitlement'],
+    ['revoked', () => ({ entitlement: entitlement({ status: 'revoked' }) }), 'entitlement-inactive'],
+    ['expired', () => ({ entitlement: entitlement({ expiresAt: new Date(T0 - 1).toISOString() }) }), 'entitlement-expired'],
+    ['used up', () => ({ entitlement: entitlement({ usedBytes: 10_000 }) }), 'entitlement-exhausted'],
+    ['wrong scope', () => ({ entitlement: entitlement({ scope: 'bandwidth.mbps.5' }) }), 'entitlement-scope'],
+  ] as const)('refuses an entitlement that is %s before reserving or building anything', async (_n, source, code) => {
+    const { plane, tunnelPlane, reserved, reader } = await setup({ entitlement: source });
+    await expect(plane.apply('gw-1')).rejects.toThrow(new RegExp(`\\(${code}\\)`));
+    expect(reserved()).toBe(0);
+    expect(tunnelPlane.connect).not.toHaveBeenCalled();
+    expect(reader.read).not.toHaveBeenCalled();
+  });
+
+  it('takes a real baseline before routing and accounts only measured bytes', async () => {
+    const { plane, counters, ledger } = await setup();
+    counters.in = 5_000;
+    counters.out = 7_000; // bytes that predate this tunnel are not charged
+    await plane.apply('gw-1');
+    await plane.commit('gw-1');
+    counters.in += 300;
+    counters.out += 200;
+    await plane.apply('gw-1'); // the runtime's periodic cycle re-proves the established gateway
+
+    const [allocation] = Object.values(ledger.read().allocations);
+    expect(allocation).toMatchObject({ gatewayId: 'gw-1', entitlementId: 'ent-1', bytesIn: 300, bytesOut: 200, samples: 1 });
+    const status = await plane.status();
+    expect(status.usage).toMatchObject({ metering: true, allocations: [{ bytesIn: 300, bytesOut: 200 }] });
+  });
+
+  it('records nothing while the counters do not move', async () => {
+    const { plane, ledger } = await setup();
+    await plane.apply('gw-1');
+    await plane.apply('gw-1');
+    await plane.apply('gw-1');
+    expect(Object.values(ledger.read().allocations)[0]).toMatchObject({ bytesIn: 0, bytesOut: 0, samples: 0 });
+  });
+
+  it('compensates an establishment whose tunnel cannot be metered', async () => {
+    const { plane, counters, tunnelPlane, reserved } = await setup();
+    counters.fail = true;
+    await expect(plane.apply('gw-1')).rejects.toThrow();
+    expect(tunnelPlane.rollback).toHaveBeenCalled();
+    expect(reserved()).toBe(0);
+  });
+
+  it('releases an established gateway when its measured quota is used up, and observes the teardown', async () => {
+    const { plane, counters, ledger, tunnelPlane, tunnelRemoved, reserved } = await setup();
+    await plane.apply('gw-1');
+    await plane.commit('gw-1');
+    counters.in += 6_000;
+    counters.out += 3_500; // 1_000 issuer-recorded + 9_500 measured crosses the 10_000 quota
+
+    await expect(plane.apply('gw-1')).rejects.toThrow(/was released: capacity ended \(entitlement-exhausted\)/);
+    expect(tunnelPlane.rollback).toHaveBeenCalled();
+    expect(tunnelRemoved).toHaveBeenCalled();
+    expect(reserved()).toBe(0);
+    expect(await plane.verifyRollback('gw-1')).toBe(true);
+
+    const status = await plane.status();
+    expect(status.committedGatewayId).toBeUndefined();
+    expect(status.lastEnforcement).toMatchObject({ gatewayId: 'gw-1', code: 'entitlement-exhausted', released: true, tunnelRemoved: true });
+    // The allocation is finished and its measured bytes stay charged to the entitlement.
+    expect(ledger.read().allocations).toEqual({});
+    expect(ledger.read().closedBytes).toEqual({ 'ent-1': 9_500 });
+    // It is not a candidate again, and the reason is the entitlement.
+    const decision = await plane.probeAndEvaluate();
+    expect(decision.selectedGatewayId).toBeUndefined();
+    expect(decision.reason).toMatch(/gw-1: quota exhausted/);
+  });
+
+  it('releases an established gateway when its entitlement is revoked', async () => {
+    let current = entitlement();
+    const { plane, tunnelPlane } = await setup({ entitlement: () => ({ entitlement: current }) });
+    await plane.apply('gw-1');
+    current = entitlement({ status: 'revoked' });
+    await expect(plane.apply('gw-1')).rejects.toThrow(/entitlement-inactive/);
+    expect(tunnelPlane.rollback).toHaveBeenCalled();
+  });
+
+  it('releases an established gateway when the provider evidence reaches its own expiry, not when it is merely stale', async () => {
+    let evidence = profile();
+    const { plane, clock, tunnelPlane } = await setup({ profile: () => evidence });
+    await plane.apply('gw-1');
+    // Stale: the provider agent has gone quiet, but nothing has ended. Reported, not torn down.
+    clock.now = T0 + 3_000_000;
+    evidence = { ...profile(), expiresAt: new Date(T0 + 7_200_000).toISOString() };
+    await plane.apply('gw-1');
+    expect(tunnelPlane.rollback).not.toHaveBeenCalled();
+    // Expired: the provider's own validity ended.
+    clock.now = T0 + 8_000_000;
+    await expect(plane.apply('gw-1')).rejects.toThrow(/evidence-expired/);
+    expect(tunnelPlane.rollback).toHaveBeenCalled();
+  });
+
+  it('never tears down a working tunnel because a counter read failed, and says so', async () => {
+    const { plane, counters, tunnelPlane } = await setup();
+    await plane.apply('gw-1');
+    counters.fail = true;
+    const receipt = await plane.apply('gw-1');
+    expect(receipt.egressVerified).toBe(true);
+    expect(tunnelPlane.rollback).not.toHaveBeenCalled();
+    expect((await plane.status()).usage).toMatchObject({ lastError: 'counter file unreadable' });
   });
 });

@@ -59,6 +59,37 @@ function describeProfileProblem(value: unknown): string | undefined {
 }
 
 /**
+ * Reads a host-held JSON document only when it is a regular, small, owner-writable-only file owned
+ * by root or the daemon user. Every failure is the exact reason, never a default.
+ */
+export function readHostHeldJson(
+  path: string,
+  io: CapacityEvidenceFileIo = defaultIo,
+): { readonly document: unknown } | { readonly unavailable: string } {
+  const unavailable = (reason: string) => ({ unavailable: `${path}: ${reason}` });
+  let text: string;
+  try {
+    const info = io.stat(path);
+    if (!info.isFile()) return unavailable('is not a regular file');
+    if (info.size > MAX_EVIDENCE_FILE_BYTES) return unavailable('is larger than 256 KiB');
+    if ((info.mode & 0o022) !== 0)
+      return unavailable('is writable by group or others; it must only be writable by its owner');
+    const uid = io.uid();
+    if (info.uid !== 0 && info.uid !== uid)
+      return unavailable('is owned by neither root nor the daemon user');
+    text = io.readFile(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return unavailable(code === 'ENOENT' ? 'does not exist' : `cannot be read (${code ?? 'error'})`);
+  }
+  try {
+    return { document: JSON.parse(text) as unknown };
+  } catch {
+    return unavailable('is not valid JSON');
+  }
+}
+
+/**
  * Builds the evidence source for one file. Semantic validation of the profile (positive
  * throughput, ordered timestamps, and so on) is the canonical registry's, applied when the plane
  * records the evidence; this reader only refuses what cannot be a profile at all.
@@ -72,29 +103,10 @@ export function createFileCapacityEvidenceSource(
     const unavailable = (reason: string): GatewayCapacityEvidence => ({
       unavailable: `capacity evidence file ${path}: ${reason}`,
     });
-    let text: string;
-    try {
-      const info = io.stat(path);
-      if (!info.isFile()) return unavailable('is not a regular file');
-      if (info.size > MAX_EVIDENCE_FILE_BYTES) return unavailable('is larger than 256 KiB');
-      if ((info.mode & 0o022) !== 0)
-        return unavailable('is writable by group or others; it must only be writable by its owner');
-      const uid = io.uid();
-      if (info.uid !== 0 && info.uid !== uid)
-        return unavailable('is owned by neither root nor the daemon user');
-      text = io.readFile(path);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      return unavailable(
-        code === 'ENOENT' ? 'does not exist' : `cannot be read (${code ?? 'error'})`,
-      );
-    }
-    let document: unknown;
-    try {
-      document = JSON.parse(text);
-    } catch {
-      return unavailable('is not valid JSON');
-    }
+    const read = readHostHeldJson(path, io);
+    if ('unavailable' in read)
+      return { unavailable: `capacity evidence file ${read.unavailable}` };
+    const document = read.document;
     const root = document as { schemaVersion?: unknown; gateways?: unknown } | null;
     if (!root || root.schemaVersion !== CAPACITY_EVIDENCE_SCHEMA_VERSION)
       return unavailable(`must have schemaVersion ${String(CAPACITY_EVIDENCE_SCHEMA_VERSION)}`);

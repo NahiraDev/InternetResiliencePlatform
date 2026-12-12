@@ -6,7 +6,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `7d4d7baa32d955c5f5e930d8f9cc8a5d637ca4ee` (PR #600 merge). CI, Runtime Lab, System Assurance, Code Quality and Linux Daemon Package passed on 2026-12-10; Docker Publish failed the fail-closed Trivy scan (46 HIGH, 0 CRITICAL), so no image was signed.
+- Reviewed main SHA: `35c25da1375dd48d759c74b0a579b8f7d0257628` (PR #615 merge); CI, System Assurance, Runtime Lab and Linux Daemon Package were reported passing on it by the owner (not re-verified here). Docker Publish failed the fail-closed Trivy scan on an earlier SHA (46 HIGH, 0 CRITICAL), so no image was signed; its current status is unchecked.
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
@@ -53,6 +53,6 @@ Slots are coordination roles, not a requirement to launch five agents. Use only 
 
 ## Current active change
 
-- Focused production CA X.509 validation and non-gating Docker scan diagnostics; database and release docs reconciled to verified main/runtime facts.
+- #463 slice on `feat/capacity-entitlement-metering` (base `35c25da`): entitlement/quota admission, kernel-counter byte metering with a durable local ledger, and release on entitlement/evidence end, all inside the canonical gateway selection plane. The real-WireGuard namespace test for it has not been executed yet (no WireGuard kernel module in the authoring sandbox).
 - Read-only Supabase verification confirms 9/9 migrations and `DeviceCommand` with RLS/policy already present; do not reapply migrations or recreate tables. The `irp_runtime` role still needs an owner-set password. The connected Vercel account exposes no IRP project, so production variables/readiness remain unverified.
 - Physical-device acceptance and a real egress provider remain external tasks (see `PROJECT_STATE.md` section 4). Do not represent namespace or container evidence as hardware evidence.

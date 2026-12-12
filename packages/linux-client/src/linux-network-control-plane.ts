@@ -146,6 +146,7 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly destination?: RoutingDestination;
     /** Host-held capacity evidence file; when set, evidence gates candidacy and establishment. */
     readonly capacityEvidenceFile?: string;
+    readonly entitlementFile?: string;
     readonly capacityMaxEvidenceAgeMs?: number;
   };
 }
@@ -365,6 +366,9 @@ export function createLinuxNetworkControlPlane(
             : {}),
           ...(options.gatewaySelection.capacityEvidenceFile
             ? { capacityEvidenceFile: options.gatewaySelection.capacityEvidenceFile }
+            : {}),
+          ...(options.gatewaySelection.entitlementFile
+            ? { entitlementFile: options.gatewaySelection.entitlementFile }
             : {}),
           ...(options.gatewaySelection.capacityMaxEvidenceAgeMs === undefined
             ? {}
