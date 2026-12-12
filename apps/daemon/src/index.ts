@@ -27,7 +27,9 @@ import {
   BoundedClosedLoopController,
   CanonicalDecisionProvider,
   createCanonicalRuntime,
+  createDefaultRuntimeAdapterRegistry,
   type Observation,
+  type RuntimeAdapterRegistry,
   negotiatePlatformCapabilities,
   evaluateSelfHealth,
   classifyFailure,
@@ -60,6 +62,7 @@ import { DnsRestoreJournal } from './dns-restore.js';
 import { ControlConflictError, ControlServer, type ControlPort } from './control-server.js';
 import { resolveControlSocketPath, resolveRuntimeMode, resolveStateDirectory } from './daemon-config.js';
 import { destinationWithRouteIntent } from './destination-route-intent.js';
+import { createCapacityDaemonIntegration } from './capacity-daemon-integration.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -154,6 +157,25 @@ export class RuntimeDaemonHost {
   /** The configured tunnel; absent when none is configured. */
   readonly tunnelPlane = this.linuxPlane?.wireGuard?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
+  /**
+   * Capacity-provisioning integration wired to the canonical Linux control planes.
+   * Registered in the RuntimeAdapterRegistry so the CoordinatedActionExecutor can
+   * discover and invoke it through the PrivilegedMutationBoundary.
+   */
+  readonly capacityIntegration = createCapacityDaemonIntegration({
+    tunnelPlane: this.tunnelPlane ?? undefined,
+    routing: this.routing,
+    networkControlPlane: this.networkControlPlane,
+    gatewaySelection: this.gatewaySelection ?? undefined,
+    stateDirectory: this.stateDirectory ?? undefined,
+    runtimeId: 'daemon-capacity',
+    netns: undefined,
+    authorizedGatewayIds: [],
+  });
+  /** The canonical adapter registry, including the capacity-provisioning adapter. */
+  readonly adapterRegistry: RuntimeAdapterRegistry = createDefaultRuntimeAdapterRegistry(
+    this.networkControlPlane,
+  );
   private readonly dnsJournal = new DnsRestoreJournal(
     this.stateDirectory ? join(this.stateDirectory, 'dns-original.json') : undefined,
     async (file, args) => execFileAsync(file, [...args], { timeout: 5_000, maxBuffer: 64 * 1024 }),
@@ -233,6 +255,7 @@ export class RuntimeDaemonHost {
     ...(this.decisionStore ? { decisionStore: this.decisionStore } : {}),
     ...(this.incidentStore ? { incidentStore: this.incidentStore } : {}),
     networkControlPlane: this.networkControlPlane,
+    adapters: this.adapterRegistry,
   });
   readonly runtime = this.composition.runtime;
   readonly plugins = new PluginHost([]);
@@ -259,6 +282,11 @@ export class RuntimeDaemonHost {
   private readonly closedLoopAbortController: AbortController;
 
   constructor(config: Partial<RuntimeSchedulerConfig> = {}) {
+    // Register the capacity-provisioning adapter in the canonical adapter registry so
+    // the CoordinatedActionExecutor can discover and invoke it through the
+    // PrivilegedMutationBoundary.
+    this.capacityIntegration.registerIn(this.adapterRegistry);
+
     this.scheduler = new RuntimeScheduler(this.runtime, {
       enabled: false,
       mode: this.authorization.effectiveMode,

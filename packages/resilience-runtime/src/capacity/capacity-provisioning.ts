@@ -193,6 +193,9 @@ export interface CapacityProvisioningDependencies {
   establishTunnel: (config: TunnelConfig) => Promise<{ success: boolean; tunnelId: string }>;
   // Route installation function (provided by routing subsystem)
   installRoute: (tunnelId: string, destinationPrefix: string) => Promise<boolean>;
+  // Route rollback function (provided by routing subsystem). Required for verified rollback
+  // when route installation has succeeded but a later step fails.
+  rollbackRoute?: (tunnelId: string, destinationPrefix: string) => Promise<boolean>;
   // External destination verification (provided by connectivity subsystem)
   verifyEgress: (tunnelId: string, destination: string) => Promise<VerificationResult>;
   // Must read cumulative byte counters from the actual provisioned tunnel/provider.
@@ -397,6 +400,16 @@ export class CapacityProvisioningService {
         throw new Error('tunnel establishment failed');
       }
       session.tunnelId = tunnelResult.tunnelId;
+      session.tunnelConfig = acquisitionResult.tunnelConfig;
+      // Install the route to the external destination through the new tunnel. This is a real
+      // host mutation through the canonical RoutingEngine; it must succeed before verification.
+      const routeInstalled = await this.deps.installRoute(
+        tunnelResult.tunnelId,
+        acquisitionResult.tunnelConfig.remoteEndpoint.host,
+      );
+      if (!routeInstalled) {
+        throw new Error('route installation failed');
+      }
       // Take a real counter baseline before activating the allocation. Missing or invalid
       // counters must fail provisioning; there is deliberately no synthetic usage fallback.
       const usageBaseline = assertUsageCounterSnapshot(
@@ -563,6 +576,23 @@ export class CapacityProvisioningService {
         } catch (releaseError) {
           console.error('Rollback release failed:', releaseError);
         }
+      }
+    }
+
+    // Roll back the route if it was installed. Route rollback is required for verified
+    // rollback: a route that was installed must be removed on failure, and the removal
+    // must be confirmed by the daemon's implementation.
+    if (session.tunnelId && session.tunnelConfig && this.deps.rollbackRoute) {
+      try {
+        const routeRolledBack = await this.deps.rollbackRoute(
+          session.tunnelId,
+          session.tunnelConfig.remoteEndpoint.host,
+        );
+        if (!routeRolledBack) {
+          console.error('Route rollback was not confirmed by the routing control plane');
+        }
+      } catch (routeRollbackError) {
+        console.error('Route rollback failed:', routeRollbackError);
       }
     }
 
