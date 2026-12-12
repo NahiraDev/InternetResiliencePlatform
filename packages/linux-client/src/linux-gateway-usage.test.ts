@@ -4,9 +4,9 @@
  */
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { beginUsageAllocation, emptyUsageState, recordUsageSample } from '@irp/resilience-runtime';
 import { FileGatewayUsageLedger } from './gateway-usage-ledger.js';
 import { createLinuxInterfaceCounterReader } from './linux-interface-counters.js';
@@ -16,6 +16,18 @@ import type { CapacityEvidenceFileIo } from './linux-capacity-evidence.js';
 
 const stats = (name: string, rx: unknown, tx: unknown) =>
   JSON.stringify([{ ifname: name, stats64: { rx: { bytes: rx }, tx: { bytes: tx } } }]);
+
+/**
+ * The loopback-counter test below drives the real kernel through the `ip` and `ping` binaries, so
+ * it needs both on PATH (iproute2 / iputils-ping). Minimal environments (e.g. a plain Debian 13
+ * container) ship neither; like the other real-kernel tests in this package it then skips with the
+ * reason instead of failing with a spawn error. CI jobs that run this package install both tools,
+ * so the test still executes for real there.
+ */
+const onPath = (name: string) =>
+  (process.env.PATH ?? '')
+    .split(delimiter)
+    .some((dir) => dir.length > 0 && existsSync(join(dir, name)));
 
 describe('createLinuxInterfaceCounterReader', () => {
   const at = () => new Date('2026-12-11T10:00:00.000Z');
@@ -47,7 +59,14 @@ describe('createLinuxInterfaceCounterReader', () => {
     await expect(reader.read('irpwg0')).rejects.toThrow(/does not exist/);
     await expect(reader.read('a b; rm')).rejects.toThrow(/invalid interface name/);
   });
-  it('reads real kernel counters that grow with real traffic (loopback)', async () => {
+  it('reads real kernel counters that grow with real traffic (loopback)', async (ctx) => {
+    if (!onPath('ip') || !onPath('ping')) {
+      ctx.skip();
+      console.warn(
+        '[gateway-usage] skipped: the loopback counter test needs the `ip` (iproute2) and `ping` (iputils-ping) binaries on PATH.',
+      );
+      return;
+    }
     const reader = createLinuxInterfaceCounterReader();
     const before = await reader.read('lo');
     execFileSync('ping', ['-c', '3', '-i', '0.2', '127.0.0.1'], { stdio: 'ignore' });
