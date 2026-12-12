@@ -144,6 +144,9 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly trustedSourceIds?: readonly string[];
     /** The external destination that must be reached through the gateway. */
     readonly destination?: RoutingDestination;
+    /** Host-held capacity evidence file; when set, evidence gates candidacy and establishment. */
+    readonly capacityEvidenceFile?: string;
+    readonly capacityMaxEvidenceAgeMs?: number;
   };
 }
 
@@ -360,6 +363,12 @@ export function createLinuxNetworkControlPlane(
           ...(options.gatewaySelection.destination
             ? { destination: options.gatewaySelection.destination }
             : {}),
+          ...(options.gatewaySelection.capacityEvidenceFile
+            ? { capacityEvidenceFile: options.gatewaySelection.capacityEvidenceFile }
+            : {}),
+          ...(options.gatewaySelection.capacityMaxEvidenceAgeMs === undefined
+            ? {}
+            : { capacityMaxEvidenceAgeMs: options.gatewaySelection.capacityMaxEvidenceAgeMs }),
           routing,
           ...(netns ? { netns } : {}),
           ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),

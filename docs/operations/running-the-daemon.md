@@ -63,6 +63,26 @@ Off by default. Gateway execution needs `IRP_TUNNEL_ENABLED=1`, `IRP_GATEWAY_SEL
 named by the credential reference, and `wireguard-tools` on the host. Changing the host also needs the
 live settings below. The shipped package and unit do not provision any of this yet.
 
+### Gateway capacity admission (optional)
+
+Set `IRP_GATEWAY_CAPACITY_EVIDENCE_FILE` (absolute path, requires gateway selection) to make the canonical
+gateway selection plane refuse any gateway that has no fresh capacity evidence. The file is written by a real
+provider, partner or operator agent, never by IRP:
+
+```json
+{ "schemaVersion": 1, "gateways": { "<gatewayId>": { "region": "...", "throughputClassMbps": 0, "quotaBytes": 0,
+  "termsRef": "...", "trustScore": 0, "failureDomain": "...", "entitlementScope": "...", "evidenceRef": "...",
+  "evidenceSource": "provider-reported", "validatedAt": "<ISO>", "expiresAt": "<ISO>" } } }
+```
+
+The file must be a regular file of at most 256 KiB, owned by root or the daemon user and not writable by group or
+others. Evidence older than `IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS` (default 300, range 1 to 86400,
+requires the file) or past `expiresAt` stops admitting the gateway. A refused gateway is not reserved or
+established, and `irp gateway status` shows each verdict under `selection.capacityAdmission`. Evidence that expires
+for a gateway already committed is reported; it does not tear the tunnel down automatically. Without the file,
+behaviour is unchanged and status reports `enforced: false`. This does not verify throughput, meter bytes or check
+tenant entitlement.
+
 See [Linux execution](../architecture/gateway-and-tunnel-architecture.md#linux-execution-through-the-canonical-runtime)
 for behaviour, status fields and limits.
 

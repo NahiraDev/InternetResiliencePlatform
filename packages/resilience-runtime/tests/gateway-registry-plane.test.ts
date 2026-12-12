@@ -1533,3 +1533,131 @@ describe('gateway capacity from the real fleet manager', () => {
     expect(fleetManager.get('gw-1')?.capacity.limit).toBe(1);
   });
 });
+
+describe('GatewayRegistrySelectionPlane — capacity admission (real registry and fleet; test-double tunnel, routing and probe)', () => {
+  const T0 = Date.parse('2026-12-11T10:00:00.000Z');
+  const profile = (overrides: Partial<NonNullable<GatewayMetadata['serviceCapacity']>> = {}) => ({
+    region: 'eu-central-1',
+    throughputClassMbps: 40,
+    quotaBytes: 2 * 1024 ** 3,
+    termsRef: 'partner-terms:contract-7',
+    trustScore: 0.9,
+    failureDomain: 'fd-a',
+    entitlementScope: 'bandwidth.mbps.40',
+    evidenceRef: 'provider-report:42',
+    evidenceSource: 'provider-reported' as const,
+    validatedAt: new Date(T0 - 20_000).toISOString(),
+    expiresAt: new Date(T0 + 3_600_000).toISOString(),
+    ...overrides,
+  });
+
+  const setup = async (
+    evidence: () => { profile: ReturnType<typeof profile> } | { unavailable: string },
+    options: Partial<GatewayRegistrySelectionPlaneOptions> = {},
+  ) => {
+    const clock = { now: T0 };
+    const registry = new InMemoryGatewayRegistry();
+    const fleetManager = new InMemoryGatewayFleetManager(registry);
+    const tunnelPlane = createTunnelPlane();
+    const connectivity = createMockConnectivity();
+    const plane = new GatewayRegistrySelectionPlane(
+      connectivity,
+      baseOptions({
+        registry,
+        fleetManager,
+        tunnelControlPlane: tunnelPlane,
+        capacityAdmission: { evidenceFor: evidence, now: () => new Date(clock.now) },
+        ...options,
+      }),
+    );
+    await plane.synchronize();
+    const reserved = () => fleetManager.get('gw-1')?.capacity.reserved;
+    return { plane, registry, fleetManager, tunnelPlane, clock, reserved };
+  };
+
+  it('reports that admission is not enforced when no evidence source is configured', async () => {
+    const plane = new GatewayRegistrySelectionPlane(createMockConnectivity(), baseOptions());
+    await plane.synchronize();
+    const status = await plane.status();
+    expect(status.capacityAdmission).toMatchObject({ enforced: false });
+  });
+
+  it('refuses to establish a gateway with no capacity evidence, before reserving or building anything', async () => {
+    const { plane, tunnelPlane, reserved } = await setup(() => ({
+      unavailable: 'capacity evidence file /etc/irp/capacity.json does not exist',
+    }));
+    await expect(plane.apply('gw-1')).rejects.toThrow(/capacity admission refused \(no-capacity-evidence\).*does not exist/);
+    expect(reserved()).toBe(0);
+    expect(tunnelPlane.connect).not.toHaveBeenCalled();
+  });
+
+  it('keeps a gateway without fresh evidence out of selection and says why', async () => {
+    const { plane } = await setup(() => ({ unavailable: 'no evidence published for gw-1' }));
+    const decision = await plane.probeAndEvaluate();
+    expect(decision.selectedGatewayId).toBeUndefined();
+    expect(decision.reason).toMatch(/capacity admission refused them: gw-1: no evidence published for gw-1/);
+  });
+
+  it.each([
+    ['stale', { validatedAt: new Date(T0 - 3_600_000).toISOString() }, 'evidence-stale'],
+    ['expired', { validatedAt: new Date(T0 - 120_000).toISOString(), expiresAt: new Date(T0 - 1_000).toISOString() }, 'evidence-expired'],
+  ] as const)('refuses %s evidence and leaves the fleet untouched', async (_name, override, code) => {
+    const { plane, reserved } = await setup(() => ({ profile: profile(override) }));
+    await expect(plane.apply('gw-1')).rejects.toThrow(new RegExp(`\\(${code}\\)`));
+    expect(reserved()).toBe(0);
+  });
+
+  it('refuses evidence the registry rejects as invalid', async () => {
+    const { plane, reserved } = await setup(() => ({ profile: profile({ throughputClassMbps: -5 }) }));
+    await expect(plane.apply('gw-1')).rejects.toThrow(/\(evidence-invalid\)/);
+    expect(reserved()).toBe(0);
+  });
+
+  it('establishes through the one canonical path when the evidence is fresh, and records it on the registry', async () => {
+    const { plane, registry, tunnelPlane, reserved } = await setup(() => ({ profile: profile() }));
+    const receipt = await plane.apply('gw-1');
+    expect(receipt.egressVerified).toBe(true);
+    expect(tunnelPlane.connect).toHaveBeenCalledTimes(1);
+    expect(reserved()).toBe(1);
+    expect(registry.get('gw-1')?.serviceCapacity?.evidenceRef).toBe('provider-report:42');
+
+    const status = await plane.status();
+    expect(status.capacityAdmission).toMatchObject({
+      enforced: true,
+      gateways: [
+        {
+          gatewayId: 'gw-1',
+          admitted: true,
+          offer: { throughputClassMbps: 40, region: 'eu-central-1', evidenceSource: 'provider-reported' },
+        },
+      ],
+    });
+    expect(JSON.stringify(status.capacityAdmission)).not.toContain('irp-wireguard-peer-key');
+  });
+
+  it('releases the reservation when establishment fails after admission', async () => {
+    const { plane, tunnelPlane, reserved } = await setup(() => ({ profile: profile() }), {
+      verifyDestination: createVerifyDestination('failed'),
+    });
+    await expect(plane.apply('gw-1')).rejects.toThrow();
+    expect(tunnelPlane.rollback).toHaveBeenCalled();
+    expect(reserved()).toBe(0);
+  });
+
+  it('reports expiry of an established gateway truthfully without silently tearing it down', async () => {
+    const { plane, clock, reserved, tunnelPlane } = await setup(() => ({ profile: profile() }));
+    await plane.apply('gw-1');
+    await plane.commit('gw-1');
+    clock.now = T0 + 2 * 3_600_000;
+
+    const status = await plane.status();
+    expect(status.committedGatewayId).toBe('gw-1');
+    expect(status.capacityAdmission).toMatchObject({
+      enforced: true,
+      gateways: [{ gatewayId: 'gw-1', admitted: false, code: 'evidence-expired' }],
+    });
+    // Admission gates establishment and candidacy; it does not remove a proven, committed gateway.
+    expect(reserved()).toBe(1);
+    expect(tunnelPlane.rollback).not.toHaveBeenCalled();
+  });
+});
