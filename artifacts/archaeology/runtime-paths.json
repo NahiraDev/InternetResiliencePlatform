@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
@@ -54,6 +54,10 @@
     },
     {
       "marker": "destination-verification",
+      "path": "packages/resilience-runtime/src/capacity/capacity-runtime-integration.ts"
+    },
+    {
+      "marker": "destination-verification",
       "path": "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
     },
     {
@@ -71,6 +75,10 @@
     {
       "marker": "postcondition-check",
       "path": "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts"
     },
     {
       "marker": "postcondition-check",
@@ -128,7 +136,7 @@
   "summary": {
     "entrypoints": 2,
     "mutationSites": 6,
-    "verificationSites": 20,
+    "verificationSites": 22,
     "everyEntrypointComposesCanonically": true,
     "noDirectRuntimeConstruction": true
   }

@@ -27,7 +27,9 @@ import {
   BoundedClosedLoopController,
   CanonicalDecisionProvider,
   createCanonicalRuntime,
+  createDefaultRuntimeAdapterRegistry,
   type Observation,
+  type RuntimeAdapterRegistry,
   negotiatePlatformCapabilities,
   evaluateSelfHealth,
   classifyFailure,
@@ -60,6 +62,14 @@ import { DnsRestoreJournal } from './dns-restore.js';
 import { ControlConflictError, ControlServer, type ControlPort } from './control-server.js';
 import { resolveControlSocketPath, resolveRuntimeMode, resolveStateDirectory } from './daemon-config.js';
 import { destinationWithRouteIntent } from './destination-route-intent.js';
+import { createCapacityDaemonIntegration } from './capacity-daemon-integration.js';
+import {
+  GatewayFleetManager,
+  GatewayRegistry,
+  InMemoryGatewayFleetManager,
+  InMemoryGatewayRegistry,
+} from '@irp/gateway-registry';
+import type { GatewayRegistrySelectionPlane } from '@irp/resilience-runtime';
 
 const execFileAsync = promisify(execFile);
 
@@ -154,6 +164,39 @@ export class RuntimeDaemonHost {
   /** The configured tunnel; absent when none is configured. */
   readonly tunnelPlane = this.linuxPlane?.wireGuard?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
+  /**
+   * Canonical gateway registry — no second inventory is maintained.
+   * Reuses the registry from the gateway selection plane, which is the canonical
+   * source of gateway metadata. If gateway selection is not configured, falls back
+   * to an empty registry (provisioning will fail closed at acquisition).
+   */
+  readonly gatewayRegistry: GatewayRegistry =
+    this.gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry();
+  /** Canonical fleet manager for live capacity checks and reservations. */
+  readonly gatewayFleetManager: GatewayFleetManager =
+    this.gatewaySelection?.gatewayFleetManager ?? new InMemoryGatewayFleetManager(
+      this.gatewayRegistry,
+    );
+  /**
+   * Authorized gateway IDs for shared-infrastructure acquisition. Parsed from
+   * IRP_GATEWAY_TRUSTED_SOURCE_IDS. Empty means no authorized gateway; provisioning
+   * fails closed at acquisition.
+   */
+  readonly authorizedGatewayIds: readonly string[] = (() => {
+    const raw = process.env.IRP_GATEWAY_TRUSTED_SOURCE_IDS;
+    if (!raw || !raw.trim()) return [];
+    return raw.split(',').map((id) => id.trim()).filter(Boolean);
+  })();
+  /**
+   * Capacity-provisioning integration wired to the canonical Linux control planes.
+   * Initialized in the constructor after the runtime composition exists so it can
+   * access the real PrivilegedMutationBoundary for decision-epoch fencing.
+   */
+  readonly capacityIntegration: ReturnType<typeof createCapacityDaemonIntegration>;
+  /** The canonical adapter registry, including the capacity-provisioning adapter. */
+  readonly adapterRegistry: RuntimeAdapterRegistry = createDefaultRuntimeAdapterRegistry(
+    this.networkControlPlane,
+  );
   private readonly dnsJournal = new DnsRestoreJournal(
     this.stateDirectory ? join(this.stateDirectory, 'dns-original.json') : undefined,
     async (file, args) => execFileAsync(file, [...args], { timeout: 5_000, maxBuffer: 64 * 1024 }),
@@ -233,6 +276,7 @@ export class RuntimeDaemonHost {
     ...(this.decisionStore ? { decisionStore: this.decisionStore } : {}),
     ...(this.incidentStore ? { incidentStore: this.incidentStore } : {}),
     networkControlPlane: this.networkControlPlane,
+    adapters: this.adapterRegistry,
   });
   readonly runtime = this.composition.runtime;
   readonly plugins = new PluginHost([]);
@@ -259,6 +303,31 @@ export class RuntimeDaemonHost {
   private readonly closedLoopAbortController: AbortController;
 
   constructor(config: Partial<RuntimeSchedulerConfig> = {}) {
+    // Initialize capacity-provisioning integration after the runtime composition exists,
+    // so it can access the real PrivilegedMutationBoundary for decision-epoch fencing.
+    // Reuse the canonical gateway registry and fleet manager from the gateway selection plane.
+    const gatewaySelection = this.gatewaySelection as GatewayRegistrySelectionPlane | undefined;
+    const gatewayRegistry = gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry();
+    const gatewayFleetManager = gatewaySelection?.gatewayFleetManager ?? new InMemoryGatewayFleetManager(gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry());
+
+    this.capacityIntegration = createCapacityDaemonIntegration({
+      tunnelPlane: this.tunnelPlane ?? undefined,
+      routing: this.routing,
+      networkControlPlane: this.networkControlPlane,
+      gatewaySelection: this.gatewaySelection ?? undefined,
+      stateDirectory: this.stateDirectory ?? undefined,
+      registry: gatewayRegistry,
+      fleetManager: gatewayFleetManager,
+      authorizedGatewayIds: this.authorizedGatewayIds,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      mutationBoundary: this.composition.runtime.mutationBoundary,
+    });
+    // Register the capacity-provisioning adapter in the canonical adapter registry so
+    // the CoordinatedActionExecutor can discover and invoke it through the
+    // PrivilegedMutationBoundary.
+    this.capacityIntegration.registerIn(this.adapterRegistry);
+
     this.scheduler = new RuntimeScheduler(this.runtime, {
       enabled: false,
       mode: this.authorization.effectiveMode,

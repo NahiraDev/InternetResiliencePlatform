@@ -529,6 +529,16 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     return this.connectivity.getActiveSource()?.sourceId;
   }
 
+  /** The canonical gateway registry (shared with the fleet manager). */
+  get gatewayRegistry(): GatewayRegistry {
+    return this.registry;
+  }
+
+  /** The canonical fleet manager for live capacity checks and reservations. */
+  get gatewayFleetManager(): GatewayFleetManager | undefined {
+    return this.options.fleetManager;
+  }
+
   gateways(): readonly GatewayMetadata[] {
     return this.registry.list({ lifecycle: 'active', trust: 'trusted' });
   }

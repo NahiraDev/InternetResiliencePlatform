@@ -2,6 +2,9 @@
 | --- | --- | --- | --- | --- |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/adapters/adapters.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
+| MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
+| MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
+| MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/incidents/incidents.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MINOR | duplicate-contract:AddressFamily | contract-duplication | packages/network-intelligence | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:AgentRecommendation | contract-duplication | packages/internet-intelligence-agent | pnpm run architecture:archaeology |
@@ -85,6 +88,7 @@
 | MINOR | duplicate-contract:ManualOverrideMode | contract-duplication | packages/connectivity | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:MAX_CONTROL_BODY_BYTES | contract-duplication | packages/linux-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:NetworkSnapshot | contract-duplication | packages/linux-client | pnpm run architecture:archaeology |
+| MINOR | duplicate-contract:normalizeAndValidateCaCertificate | contract-duplication | packages/database | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:nowIso | contract-duplication | packages/resilience-runtime | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:parseAutonomyRequest | contract-duplication | packages/linux-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:PluginManifest | contract-duplication | packages/plugin-sdk | pnpm run architecture:archaeology |

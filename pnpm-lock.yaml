@@ -216,6 +216,9 @@ importers:
       '@irp/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@irp/gateway-registry':
+        specifier: workspace:*
+        version: link:../../packages/gateway-registry
       '@irp/linux-client':
         specifier: workspace:*
         version: link:../../packages/linux-client

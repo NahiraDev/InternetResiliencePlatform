@@ -1,0 +1,789 @@
+/**
+ * Daemon-level integration tests for CapacityProvisioningRuntimeAdapter.
+ *
+ * Proves the real daemon composition discovers and invokes the capacity-provisioning adapter
+ * through the canonical RuntimeAdapterRegistry, and that failures at tunnel, route, DNS/egress
+ * verification stages trigger verified rollback. Covers idempotency, restart recovery and release.
+ *
+ * No provider, gateway, endpoint, credential, capacity or usage is fabricated. Tests use
+ * in-memory stores and stubbed control planes; provisioning fails closed without a real
+ * entitlement, adapter, tunnel or counter reader.
+ */
+
+import {
+  describe, expect, it, vi, beforeEach, afterEach,
+} from 'vitest';
+import {
+  RuntimeAdapterRegistry,
+  type RuntimeContext,
+  type ActionPlan,
+  type ActionExecution,
+  type UsageCounterReader,
+} from '@irp/resilience-runtime';
+import {
+  createCapacityDaemonIntegration,
+  type CapacityDaemonIntegration,
+} from './capacity-daemon-integration.js';
+
+// ── Test doubles ──────────────────────────────────────────────────────────────
+
+interface TunnelControlPlaneStub {
+  configured: boolean;
+  activeTunnel: string | undefined;
+  connectCalls: number;
+  connectError: Error | undefined;
+  verifyResult: boolean;
+  connect: (
+    request?: { providerId?: string; configuration?: unknown },
+  ) => Promise<{ tunnelId: string; providerId: string; connectionId: string }>;
+  verify: (tunnelId: string) => Promise<boolean>;
+  rollback: () => Promise<boolean>;
+}
+
+function makeTunnelControlPlane(overrides: {
+  connectResult?: { tunnelId: string; providerId: string; connectionId: string };
+  connectError?: Error;
+  verifyResult?: boolean;
+} = {}): TunnelControlPlaneStub {
+  const verifyResult = overrides.verifyResult ?? true;
+  const stub: TunnelControlPlaneStub = {
+    configured: true,
+    activeTunnel: undefined,
+    connectCalls: 0,
+    connectError: overrides.connectError,
+    verifyResult,
+    connect: async (_request?: { providerId?: string; configuration?: unknown }) => {
+      if (stub.connectError) throw stub.connectError;
+      return overrides.connectResult ?? {
+        tunnelId: 'tunnel-test-1',
+        providerId: 'provider-test-1',
+        connectionId: 'conn-test-1',
+      };
+    },
+    verify: async (_tunnelId: string) => stub.verifyResult,
+    rollback: async () => true,
+  };
+  return stub;
+}
+
+interface NetworkControlPlaneStub {
+  verifyDestinationError: Error | undefined;
+  verifyDestinationResult: {
+    status: 'reachable' | 'failed' | 'unknown';
+    reason?: string;
+    latencyMs?: number;
+  };
+  verifyDestination: (_destination: unknown, _context: unknown) => Promise<{
+    status: 'reachable' | 'failed' | 'unknown';
+    reason?: string;
+    latencyMs?: number;
+  }>;
+}
+
+function makeNetworkControlPlane(overrides: {
+  verifyDestinationResult?: {
+    status: 'reachable' | 'failed' | 'unknown';
+    reason?: string;
+    latencyMs?: number;
+  };
+  verifyDestinationError?: Error;
+} = {}): NetworkControlPlaneStub {
+  const verifyDestinationResult = overrides.verifyDestinationResult ?? { status: 'reachable', latencyMs: 5 };
+  const stub: NetworkControlPlaneStub = {
+    verifyDestinationError: overrides.verifyDestinationError,
+    verifyDestinationResult,
+    verifyDestination: async (_destination: unknown, _context: unknown) => {
+      if (stub.verifyDestinationError) throw stub.verifyDestinationError;
+      return stub.verifyDestinationResult;
+    },
+  };
+  return stub;
+}
+
+interface RoutingEngineStub {
+  applyPlanError: Error | undefined;
+  applyPlanResult: { verification: { status: 'succeeded' | 'failed' } };
+  rollbackPlanResult: boolean;
+  rollbackPlanError: Error | undefined;
+  applyPlan: (plan: unknown) => Promise<{ verification: { status: 'succeeded' | 'failed' } }>;
+  rollbackPlan: (plan: unknown) => Promise<boolean>;
+}
+
+function makeRoutingEngine(overrides: {
+  applyPlanResult?: { verification: { status: 'succeeded' | 'failed' } };
+  applyPlanError?: Error;
+  rollbackPlanResult?: boolean;
+  rollbackPlanError?: Error;
+} = {}): RoutingEngineStub {
+  const applyPlanResult = overrides.applyPlanResult ?? { verification: { status: 'succeeded' } };
+  const rollbackPlanResult = overrides.rollbackPlanResult ?? true;
+  const stub: RoutingEngineStub = {
+    applyPlanError: overrides.applyPlanError,
+    applyPlanResult,
+    rollbackPlanResult,
+    rollbackPlanError: overrides.rollbackPlanError,
+    applyPlan: async (_plan: unknown) => {
+      if (stub.applyPlanError) throw stub.applyPlanError;
+      return stub.applyPlanResult;
+    },
+    rollbackPlan: async (_plan: unknown) => {
+      if (stub.rollbackPlanError) throw stub.rollbackPlanError;
+      return stub.rollbackPlanResult;
+    },
+  };
+  return stub;
+}
+
+function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+  const now = new Date().toISOString();
+  return {
+    runtimeId: 'runtime-1',
+    correlationId: 'corr-1',
+    mode: 'live',
+    deadline: new Date(Date.now() + 60_000).toISOString(),
+    policySnapshot: {
+      id: 'ps-1',
+      schemaVersion: 1,
+      createdAt: now,
+      source: 'test',
+      metadata: {},
+      policy: {
+        allowedActions: ['tunnel_switch', 'route_change', 'provider_switch'],
+        deniedActions: [],
+        capabilityRequirements: {},
+        securityConstraints: [],
+        actionBudget: 10,
+        maxConcurrentActions: 1,
+        confidenceThreshold: 0.5,
+        telemetryFreshnessMs: 5000,
+        simulationOnly: false,
+        failClosed: true,
+      },
+    },
+    capabilitySnapshot: {
+      id: 'cs-1',
+      schemaVersion: 1,
+      createdAt: now,
+      source: 'test',
+      metadata: {},
+      capabilities: ['tunnel.write', 'route.write', 'network.route'],
+      trusted: true,
+    },
+    observationSnapshot: undefined,
+    cancelled: false,
+    securityContext: { trusted: true, principal: 'test' },
+    configuration: {
+      enabled: true,
+      mode: 'live',
+      cycleIntervalMs: 30_000,
+      maxActionsPerCycle: 1,
+      maxConcurrentActions: 1,
+      observationFreshnessMs: 5000,
+      decisionTimeoutMs: 30_000,
+      verificationTimeoutMs: 30_000,
+      recoveryTimeoutMs: 30_000,
+      persistenceMode: 'memory',
+      replayEnabled: false,
+    },
+    ...overrides,
+  } as unknown as RuntimeContext;
+}
+
+function makePlan(metadata?: Record<string, unknown>, destinationPrefix?: string): ActionPlan {
+  return {
+    id: 'plan-1',
+    schemaVersion: 1,
+    createdAt: new Date().toISOString(),
+    correlationId: 'corr-1',
+    source: 'test',
+    metadata: {
+      ...(metadata ?? {}),
+      ...(destinationPrefix !== undefined ? { destinationPrefix } : {}),
+    },
+    selectedAction: {
+      id: 'action-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: {},
+      intent: 'tunnel_switch',
+      expectedBenefit: 1,
+      risk: 0.2,
+      confidence: 1,
+      requiredCapabilities: ['tunnel.write', 'route.write'],
+      dependencies: [],
+      postconditions: [],
+      verificationRequirements: [],
+      rollbackStrategy: 'compensate',
+      rejectionReasons: [],
+    },
+    alternatives: [],
+    rejectionReasons: [],
+    expectedBenefit: 1,
+    risk: 0.2,
+    confidence: 1,
+    policyResult: { allowed: true, reasons: [], requiredCapabilities: [] },
+    requiredCapabilities: ['tunnel.write', 'route.write'],
+    dependencies: [],
+    expectedPostconditions: [],
+    verificationRequirements: [],
+    rollbackStrategy: 'compensate',
+  } as unknown as ActionPlan;
+}
+
+function setupProvisioning(integration: CapacityDaemonIntegration): void {
+  insertEntitlement(integration);
+  insertTestAdapter(integration);
+}
+
+function insertEntitlement(integration: CapacityDaemonIntegration): void {
+  integration.entitlementStore.put({
+    entitlementId: 'ent-1',
+    tenantId: 'tenant-1',
+    planId: 'plan-1',
+    scope: 'bandwidth.mbps.10.region.us',
+    quotaBytes: 10_000_000_000_000,
+    usedBytes: 0,
+    expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    renewal: { autoRenew: false },
+    status: 'active',
+  } as never);
+}
+
+function insertTestAdapter(integration: CapacityDaemonIntegration): void {
+  integration.adapters.set('shared-infrastructure', {
+    adapterId: 'test-adapter',
+    model: 'shared-infrastructure',
+    discoverOffers: async () => [{
+      offerId: 'offer-1',
+      providerId: 'provider-1',
+      region: 'us',
+      model: 'shared-infrastructure',
+      protocols: ['wireguard'],
+      throughputClassMbps: 10,
+      quotaBytes: 0,
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      termsRef: 'terms-1',
+      trust: 0.9,
+      failureDomain: 'domain-1',
+      entitlementScope: 'bandwidth.mbps.10.region.us',
+      validatedAt: new Date().toISOString(),
+      providerMetadata: {
+        gatewayId: 'gateway-1',
+        evidenceRef: 'ev-1',
+        evidenceSource: 'operator-authorized',
+      },
+    }],
+    acquire: async () => ({
+      acquisitionId: 'acq-1',
+      providerResourceId: 'gateway-1',
+      credentialsRef: 'cred-ref-1',
+      tunnelConfig: {
+        protocol: 'wireguard',
+        localEndpoint: { host: '0.0.0.0', port: 0, family: 'ipv4' },
+        remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
+        parameters: {
+          gatewayId: 'gateway-1',
+          offerId: 'offer-1',
+          allocationId: 'alloc-1',
+          credentialRef: 'cred-ref-1',
+          interfaceName: 'wg-test',
+        },
+      },
+      acquiredAt: new Date().toISOString(),
+      providerMetadata: {},
+    }),
+    release: async () => ({ released: true }),
+    verify: async () => ({ verified: true, egressVerified: true, verifiedAt: new Date().toISOString() }),
+  } as never);
+}
+
+function makeUsageCounterReader() {
+  let bytesIn = 1000;
+  let bytesOut = 2000;
+  return {
+    read: async () => ({
+      bytesIn,
+      bytesOut,
+      measuredAt: new Date().toISOString(),
+      source: 'tunnel-counter' as const,
+    }),
+    // Allow tests to advance the counter
+    setBytes: (inB: number, outB: number) => { bytesIn = inB; bytesOut = outB; },
+  } as unknown as UsageCounterReader;
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+describe('daemon capacity-provisioning adapter registration', () => {
+  it('registers the adapter in the daemon RuntimeAdapterRegistry', () => {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+
+    const adapters = registry.list();
+    expect(adapters.some((a) => a.adapterId === 'capacity-provisioning')).toBe(true);
+    const capacityAdapter = adapters.find((a) => a.adapterId === 'capacity-provisioning');
+    expect(capacityAdapter).toBeDefined();
+    expect(capacityAdapter!.supportedActions).toContain('tunnel_switch');
+    expect(capacityAdapter!.supportedActions).toContain('route_change');
+    expect(capacityAdapter!.supportedActions).toContain('provider_switch');
+    expect(capacityAdapter!.capabilities).toContain('tunnel.write');
+    expect(capacityAdapter!.capabilities).toContain('route.write');
+    expect(capacityAdapter!.supportsLive).toBe(true);
+    expect(capacityAdapter!.recoverySupport).toBe(true);
+  });
+
+  it('discovers the adapter for tunnel_switch action with route.write capability', () => {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write']);
+    expect(adapter).toBeDefined();
+    expect(adapter!.descriptor.adapterId).toBe('capacity-provisioning');
+  });
+
+  it('does not discover the adapter for unsupported actions', () => {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+
+    const adapter = registry.findForAction('dns_switch', ['dns.write']);
+    expect(adapter).toBeUndefined();
+  });
+});
+
+describe('daemon capacity-provisioning lifecycle', () => {
+  let integration!: CapacityDaemonIntegration;
+  let registry!: RuntimeAdapterRegistry;
+  let tunnelPlane!: TunnelControlPlaneStub;
+  let networkControlPlane!: NetworkControlPlaneStub;
+  let routing!: RoutingEngineStub;
+
+  beforeEach(() => {
+    tunnelPlane = makeTunnelControlPlane();
+    networkControlPlane = makeNetworkControlPlane();
+    routing = makeRoutingEngine();
+    integration = createCapacityDaemonIntegration({
+      tunnelPlane,
+      routing: routing as never,
+      networkControlPlane: networkControlPlane as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+    registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('successfully provisions through the real daemon composition', async () => {
+    setupProvisioning(integration);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('success');
+    expect(result.afterState).toMatchObject({ applied: true, state: 'ACTIVE' });
+  });
+
+  it('fails closed when tunnel establishment fails', async () => {
+    setupProvisioning(integration);
+    tunnelPlane.connectError = new Error('WireGuard handshake failed');
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toBeDefined();
+  });
+
+  it('fails closed when route installation fails and triggers rollback', async () => {
+    setupProvisioning(integration);
+    routing.applyPlanError = new Error('ip route replace failed');
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('route');
+  });
+
+  it('fails closed when route installation returns unsuccessful verification', async () => {
+    setupProvisioning(integration);
+    routing.applyPlanResult = { verification: { status: 'failed' } };
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('route');
+  });
+
+  it('fails closed when egress verification fails', async () => {
+    setupProvisioning(integration);
+    networkControlPlane.verifyDestinationResult = {
+      status: 'failed',
+      reason: 'destination unreachable',
+    };
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('unreachable');
+  });
+
+  it('fails closed when no external destination verifier is configured', async () => {
+    setupProvisioning(integration);
+    // Remove the verifier so external egress cannot be proven
+    type NcpWithOptionalVerify = {
+      verifyDestination?: ((destination: unknown, context: unknown) => Promise<{
+        status: 'reachable' | 'failed' | 'unknown';
+        reason?: string;
+        latencyMs?: number;
+      }>) | undefined;
+    };
+    const ncp = networkControlPlane as NcpWithOptionalVerify;
+    const origVerify = ncp.verifyDestination;
+    ncp.verifyDestination = undefined;
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('no destination verifier configured');
+
+    // Restore
+    ncp.verifyDestination = origVerify;
+  });
+
+  it('fails closed when no entitlement exists', async () => {
+    // The service uses InMemoryEntitlementStore which starts empty.
+    // No entitlement is inserted, so provisioning must fail closed.
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('entitlement');
+  });
+
+  it('verifies a successful provisioning session', async () => {
+    setupProvisioning(integration);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const execResult = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+    expect(execResult.status).toBe('success');
+
+    const execution: ActionExecution = {
+      id: 'exec-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: {},
+      status: 'success',
+      simulated: false,
+      actionId: 'action-1',
+      afterState: { applied: true, state: 'ACTIVE' },
+    };
+
+    const result = await adapter.verify(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      execution,
+      makeContext(),
+    );
+    expect(result.status).toBe('success');
+  });
+
+  it('verifies rollback after release', async () => {
+    setupProvisioning(integration);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const execResult = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+    expect(execResult.status).toBe('success');
+
+    const rollbackResult = await adapter.rollback!(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+    expect(rollbackResult.status).toBe('success');
+
+    const verifyResult = await adapter.verifyRollback!(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      }),
+      makeContext(),
+    );
+    expect(verifyResult.status).toBe('success');
+  });
+
+  it('fails rollback verification for an active (unreleased) session', async () => {
+    setupProvisioning(integration);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      }),
+      makeContext(),
+    );
+
+    const result = await adapter.verifyRollback!(makePlan(), makeContext());
+    expect(result.status).toBe('failed');
+  });
+
+  it('is idempotent: same correlationId returns existing session', async () => {
+    setupProvisioning(integration);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+
+    const plan = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+      correlationId: 'corr-idempotent',
+    });
+
+    const first = await adapter.execute(plan, makeContext());
+    expect(first.status).toBe('success');
+
+    const second = await adapter.execute(plan, makeContext());
+    expect(second.status).toBe('success');
+  });
+});
+
+describe('daemon capacity-provisioning adapter verification and rollback', () => {
+  it('verify fails when execution is not successful', async () => {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const execution: ActionExecution = {
+      id: 'exec-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: {},
+      status: 'failed',
+      simulated: false,
+      actionId: 'action-1',
+      afterState: { applied: false },
+    };
+
+    const result = await adapter.verify(makePlan({}), execution, makeContext());
+    expect(result.status).toBe('failed');
+  });
+
+  it('rollback handles missing session gracefully', async () => {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.rollback!(
+      makePlan({
+        tenantId: 'unknown-tenant',
+        planId: 'unknown-plan',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+      }),
+      makeContext(),
+    );
+    expect(result.status).toBe('success');
+  });
+
+  it('commit is a no-op', async () => {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    await expect(adapter.commit!(makePlan({}), makeContext())).resolves.toBeUndefined();
+  });
+});

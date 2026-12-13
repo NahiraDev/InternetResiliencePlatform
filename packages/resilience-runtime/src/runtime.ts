@@ -171,7 +171,7 @@ export class ResilienceRuntime {
   private readonly decisionProvider: DecisionProvider;
   private readonly decisionOrchestrator: DecisionOrchestrator;
   private readonly transactionEngine: ActionTransactionEngine;
-  private readonly mutationBoundary: PrivilegedMutationBoundary;
+  readonly mutationBoundary: PrivilegedMutationBoundary;
   readonly knowledgeStore: KnowledgeStore | undefined;
   readonly learningLoop: OutcomeLearningLoop;
   readonly outcomeProbes: readonly OutcomeProbe[];
