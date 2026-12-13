@@ -523,9 +523,19 @@ describe('daemon capacity-provisioning lifecycle', () => {
     expect(result.error).toContain('unreachable');
   });
 
-  it('fails closed when tunnel health check fails during egress verification', async () => {
+  it('fails closed when no external destination verifier is configured', async () => {
     setupProvisioning(integration);
-    tunnelPlane.verifyResult = false;
+    // Remove the verifier so external egress cannot be proven
+    type NcpWithOptionalVerify = {
+      verifyDestination?: ((destination: unknown, context: unknown) => Promise<{
+        status: 'reachable' | 'failed' | 'unknown';
+        reason?: string;
+        latencyMs?: number;
+      }>) | undefined;
+    };
+    const ncp = networkControlPlane as NcpWithOptionalVerify;
+    const origVerify = ncp.verifyDestination;
+    ncp.verifyDestination = undefined;
 
     const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
     const result = await adapter.execute(
@@ -541,7 +551,10 @@ describe('daemon capacity-provisioning lifecycle', () => {
     );
 
     expect(result.status).toBe('failed');
-    expect(result.error).toContain('healthy');
+    expect(result.error).toContain('no destination verifier configured');
+
+    // Restore
+    ncp.verifyDestination = origVerify;
   });
 
   it('fails closed when no entitlement exists', async () => {

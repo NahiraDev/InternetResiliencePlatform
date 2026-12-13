@@ -46,7 +46,7 @@ import {
   type RoutingEngine,
 } from '@irp/routing';
 import type { TunnelConfiguration, TunnelProtocol, TunnelCapability } from '@irp/tunnel';
-import type { GatewayUsageLedger } from '@irp/resilience-runtime';
+import type { GatewayUsageLedger, PrivilegedMutationBoundary } from '@irp/resilience-runtime';
 
 /**
  * Maps a tunnel ID to its tunnel configuration so route installation/rollback can look up
@@ -55,7 +55,7 @@ import type { GatewayUsageLedger } from '@irp/resilience-runtime';
 interface TunnelRecord {
   tunnelId: string;
   tunnelConfig: CapacityProvisioningDependencies['establishTunnel'] extends (config: infer T) => unknown ? T : never;
-  destinationPrefix: string;
+  destinationPrefix: string | undefined;
 }
 
 /**
@@ -332,6 +332,8 @@ export interface CapacityDaemonIntegrationConfig {
   readonly registry?: GatewayRegistry;
   /** The canonical fleet manager used for live capacity checks and reservations. */
   readonly fleetManager?: GatewayFleetManager;
+  /** The canonical privileged mutation boundary for decision-epoch fencing. */
+  readonly mutationBoundary?: PrivilegedMutationBoundary | undefined;
 }
 
 /**
@@ -393,6 +395,7 @@ export function createCapacityDaemonIntegration(
     usageCounterReader: customCounterReader,
     registry,
     fleetManager,
+    mutationBoundary,
     // gatewaySelection is accepted for future gateway lifecycle integration but is not
     // yet wired into the capacity service flow. Acquisition uses authorizedGatewayIds
     // via SharedInfrastructureAdapter when registry/fleetManager are provided.
@@ -527,10 +530,16 @@ export function createCapacityDaemonIntegration(
       }
       const configuration = toTunnelConfiguration(tunnelConfig);
       const connection = await tunnelPlane.connect({ configuration });
+      // Store the destinationPrefix from tunnel config parameters only. Do not fall back to
+      // remoteEndpoint.host (the tunnel peer) — routing the peer through its own tunnel
+      // would be recursive. If no destinationPrefix is configured, provisioning fails closed.
       tunnelRecords.set(connection.tunnelId, {
         tunnelId: connection.tunnelId,
         tunnelConfig,
-        destinationPrefix: tunnelConfig.parameters.destinationPrefix as string ?? tunnelConfig.remoteEndpoint.host,
+        destinationPrefix:
+          typeof tunnelConfig.parameters.destinationPrefix === 'string'
+            ? tunnelConfig.parameters.destinationPrefix
+            : undefined,
       });
       return { success: true, tunnelId: connection.tunnelId };
     },
@@ -561,53 +570,40 @@ export function createCapacityDaemonIntegration(
       const plan = buildTunnelRoutePlan(tunnelId, interfaceName, destinationPrefix);
       return await routing.rollbackPlan(plan);
     },
-    verifyEgress: async (tunnelId, destination) => {
-      if (!tunnelPlane) {
-        return {
-          verified: false,
-          egressVerified: false,
-          verifiedAt: new Date().toISOString(),
-          failureReason: 'tunnel control plane is not configured',
-        };
-      }
-      // Verify the tunnel is healthy first.
-      const tunnelHealthy = await tunnelPlane.verify(tunnelId).catch(() => false);
-      if (!tunnelHealthy) {
-        return {
-          verified: false,
-          egressVerified: false,
-          verifiedAt: new Date().toISOString(),
-          failureReason: `tunnel ${tunnelId} is not healthy`,
-        };
-      }
+    verifyEgress: async (_tunnelId, destination) => {
       // Verify the external destination is reachable through the canonical verifier.
-      if (networkControlPlane.verifyDestination) {
-        const parsedDestination = parseDestination(destination);
-        const context = createRuntimeContext({
-          runtimeId,
-          correlationId: '',
-          mode: 'live',
-          deadline: new Date(Date.now() + 30_000).toISOString(),
-          securityContext: { trusted: true, principal: runtimeId },
-        });
-        const outcome = await networkControlPlane.verifyDestination(parsedDestination, context);
+      // Tunnel-peer reachability is a separate concern (checked at tunnel establishment)
+      // and must not gate external destination verification. Do not claim external egress
+      // based only on tunnel health or peer reachability.
+      if (!networkControlPlane.verifyDestination) {
         return {
-          verified: outcome.status === 'reachable',
-          egressVerified: outcome.status === 'reachable',
+          verified: false,
+          egressVerified: false,
           verifiedAt: new Date().toISOString(),
-          ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
-          ...(outcome.status !== 'reachable' ? { failureReason: outcome.reason } : {}),
+          failureReason: 'no destination verifier configured',
         };
       }
+      const parsedDestination = parseDestination(destination);
+      const context = createRuntimeContext({
+        runtimeId,
+        correlationId: '',
+        mode: 'live',
+        deadline: new Date(Date.now() + 30_000).toISOString(),
+        securityContext: { trusted: true, principal: runtimeId },
+      });
+      const outcome = await networkControlPlane.verifyDestination(parsedDestination, context);
       return {
-        verified: false,
-        egressVerified: false,
+        verified: outcome.status === 'reachable',
+        egressVerified: outcome.status === 'reachable',
         verifiedAt: new Date().toISOString(),
-        failureReason: 'no destination verifier configured',
+        ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
+        ...(outcome.status !== 'reachable' ? { failureReason: outcome.reason } : {}),
       };
     },
     usageCounterReader,
-    getDecisionEpoch: () => 1,
+    // Use the real decision epoch from the PrivilegedMutationBoundary, not a constant.
+    getDecisionEpoch: mutationBoundary ? () => mutationBoundary.currentEpoch() : () => 1,
+    mutationBoundary,
     generateFencingToken: () => randomUUID(),
     runtimeId,
   });

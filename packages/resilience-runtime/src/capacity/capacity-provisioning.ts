@@ -585,14 +585,33 @@ export class CapacityProvisioningService {
   /**
    * Rollback provisioning on failure.
    *
-   * Tears down the tunnel (if established), rolls back the route (if installed), releases the
+   * Rolls back the route (if installed) BEFORE tearing down the tunnel (if established), so
+   * that traffic stops flowing through the tunnel before the tunnel is destroyed. Releases the
    * acquisition and allocation. The original provisioning error is preserved; rollback failures
-   * are recorded separately and never silently treated as success.
+   * are recorded separately and never silently treated as success. Each cleanup step is
+   * attempted independently so one failure does not prevent another.
    */
   private async rollback(session: ProvisioningSession, error: Error): Promise<void> {
     const rollbackFailures: string[] = [];
     this.stopUsageMetering(session.sessionId);
     await this.transition(session, 'FAILED', error.message);
+
+    // Roll back the route if it was installed. Route removal happens BEFORE tunnel teardown
+    // so traffic stops flowing through the tunnel before it is destroyed. A false result or
+    // exception is a rollback failure; it must be surfaced alongside the original error.
+    if (session.tunnelId && session.tunnelConfig && this.deps.rollbackRoute) {
+      const destinationPrefix = session.destinationPrefix ?? session.tunnelConfig.remoteEndpoint.host;
+      try {
+        const routeRolledBack = await this.deps.rollbackRoute(session.tunnelId, destinationPrefix);
+        if (!routeRolledBack) {
+          rollbackFailures.push(`route-rollback-failed:${session.tunnelId}`);
+        }
+      } catch (routeRollbackError) {
+        rollbackFailures.push(
+          `route-rollback-threw:${routeRollbackError instanceof Error ? routeRollbackError.message : String(routeRollbackError)}`,
+        );
+      }
+    }
 
     // Teardown the tunnel if one was established. A tunnel that was created must be torn down
     // on failure; a failed teardown is a rollback failure, not a silent success.
@@ -605,22 +624,6 @@ export class CapacityProvisioningService {
       } catch (teardownError) {
         rollbackFailures.push(
           `tunnel-teardown-threw:${teardownError instanceof Error ? teardownError.message : String(teardownError)}`,
-        );
-      }
-    }
-
-    // Roll back the route if it was installed. A false result or exception is a rollback
-    // failure; it must be surfaced alongside the original error, not silently swallowed.
-    if (session.tunnelId && session.tunnelConfig && this.deps.rollbackRoute) {
-      const destinationPrefix = session.destinationPrefix ?? session.tunnelConfig.remoteEndpoint.host;
-      try {
-        const routeRolledBack = await this.deps.rollbackRoute(session.tunnelId, destinationPrefix);
-        if (!routeRolledBack) {
-          rollbackFailures.push(`route-rollback-failed:${session.tunnelId}`);
-        }
-      } catch (routeRollbackError) {
-        rollbackFailures.push(
-          `route-rollback-threw:${routeRollbackError instanceof Error ? routeRollbackError.message : String(routeRollbackError)}`,
         );
       }
     }

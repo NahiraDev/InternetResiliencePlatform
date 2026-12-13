@@ -63,6 +63,12 @@ import { ControlConflictError, ControlServer, type ControlPort } from './control
 import { resolveControlSocketPath, resolveRuntimeMode, resolveStateDirectory } from './daemon-config.js';
 import { destinationWithRouteIntent } from './destination-route-intent.js';
 import { createCapacityDaemonIntegration } from './capacity-daemon-integration.js';
+import {
+  GatewayFleetManager,
+  GatewayRegistry,
+  InMemoryGatewayFleetManager,
+  InMemoryGatewayRegistry,
+} from '@irp/gateway-registry';
 
 const execFileAsync = promisify(execFile);
 
@@ -157,21 +163,28 @@ export class RuntimeDaemonHost {
   /** The configured tunnel; absent when none is configured. */
   readonly tunnelPlane = this.linuxPlane?.wireGuard?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
+  /** Canonical gateway registry — no second inventory is maintained. */
+  readonly gatewayRegistry: GatewayRegistry = new InMemoryGatewayRegistry();
+  /** Canonical fleet manager for live capacity checks and reservations. */
+  readonly gatewayFleetManager: GatewayFleetManager = new InMemoryGatewayFleetManager(
+    this.gatewayRegistry,
+  );
+  /**
+   * Authorized gateway IDs for shared-infrastructure acquisition. Parsed from
+   * IRP_GATEWAY_TRUSTED_SOURCE_IDS. Empty means no authorized gateway; provisioning
+   * fails closed at acquisition.
+   */
+  readonly authorizedGatewayIds: readonly string[] = (() => {
+    const raw = process.env.IRP_GATEWAY_TRUSTED_SOURCE_IDS;
+    if (!raw || !raw.trim()) return [];
+    return raw.split(',').map((id) => id.trim()).filter(Boolean);
+  })();
   /**
    * Capacity-provisioning integration wired to the canonical Linux control planes.
-   * Registered in the RuntimeAdapterRegistry so the CoordinatedActionExecutor can
-   * discover and invoke it through the PrivilegedMutationBoundary.
+   * Initialized in the constructor after the runtime composition exists so it can
+   * access the real PrivilegedMutationBoundary for decision-epoch fencing.
    */
-  readonly capacityIntegration = createCapacityDaemonIntegration({
-    tunnelPlane: this.tunnelPlane ?? undefined,
-    routing: this.routing,
-    networkControlPlane: this.networkControlPlane,
-    gatewaySelection: this.gatewaySelection ?? undefined,
-    stateDirectory: this.stateDirectory ?? undefined,
-    runtimeId: 'daemon-capacity',
-    netns: undefined,
-    authorizedGatewayIds: [],
-  });
+  readonly capacityIntegration: ReturnType<typeof createCapacityDaemonIntegration>;
   /** The canonical adapter registry, including the capacity-provisioning adapter. */
   readonly adapterRegistry: RuntimeAdapterRegistry = createDefaultRuntimeAdapterRegistry(
     this.networkControlPlane,
@@ -282,6 +295,21 @@ export class RuntimeDaemonHost {
   private readonly closedLoopAbortController: AbortController;
 
   constructor(config: Partial<RuntimeSchedulerConfig> = {}) {
+    // Initialize capacity-provisioning integration after the runtime composition exists,
+    // so it can access the real PrivilegedMutationBoundary for decision-epoch fencing.
+    this.capacityIntegration = createCapacityDaemonIntegration({
+      tunnelPlane: this.tunnelPlane ?? undefined,
+      routing: this.routing,
+      networkControlPlane: this.networkControlPlane,
+      gatewaySelection: this.gatewaySelection ?? undefined,
+      stateDirectory: this.stateDirectory ?? undefined,
+      registry: this.gatewayRegistry,
+      fleetManager: this.gatewayFleetManager,
+      authorizedGatewayIds: this.authorizedGatewayIds,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      mutationBoundary: this.composition.runtime.mutationBoundary,
+    });
     // Register the capacity-provisioning adapter in the canonical adapter registry so
     // the CoordinatedActionExecutor can discover and invoke it through the
     // PrivilegedMutationBoundary.
