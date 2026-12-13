@@ -11,6 +11,7 @@ RUN apt-get update \
 FROM base AS deps
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml turbo.json tsconfig.base.json ./
 COPY .husky/install.mjs ./.husky/install.mjs
+COPY patches ./patches
 COPY apps ./apps
 COPY packages ./packages
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store pnpm install --frozen-lockfile

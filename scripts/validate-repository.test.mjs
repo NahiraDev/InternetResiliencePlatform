@@ -196,3 +196,48 @@ describe('CI Docker Compose step environment', () => {
     for (const [, url] of urls) expect(new URL(url).hostname.endsWith('.invalid')).toBe(true);
   });
 });
+
+describe('production Docker dependency inputs', () => {
+  const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
+
+  it('stages patched dependencies before every frozen production installation', () => {
+    const dockerfile = read('Dockerfile');
+    const deps = dockerfile.slice(
+      dockerfile.indexOf('FROM base AS deps'),
+      dockerfile.indexOf('FROM deps AS build'),
+    );
+    const prodDeps = dockerfile.slice(
+      dockerfile.indexOf('FROM build AS prod-deps'),
+      dockerfile.indexOf('FROM node:26-slim AS runtime'),
+    );
+
+    for (const [stage, text] of [
+      ['deps', deps],
+      ['prod-deps', prodDeps],
+    ]) {
+      expect(text, stage).toContain('pnpm install --frozen-lockfile');
+    }
+    expect(deps.indexOf('COPY patches ./patches')).toBeGreaterThan(-1);
+    expect(deps.indexOf('COPY patches ./patches')).toBeLessThan(
+      deps.indexOf('pnpm install --frozen-lockfile'),
+    );
+    expect(prodDeps).toContain('FROM build AS prod-deps');
+    expect(prodDeps).toContain('--offline');
+  });
+
+  it('does not ignore the lockfile patch required by pnpm-workspace.yaml', () => {
+    const patch = 'patches/get-uv-event-loop-napi-h@1.0.6.patch';
+    expect(read('pnpm-workspace.yaml')).toContain(patch);
+    expect(
+      read('.dockerignore')
+        .split(/\r?\n/)
+        .map((line) => line.trim()),
+    ).not.toContain('patches');
+    expect(
+      read('.dockerignore')
+        .split(/\r?\n/)
+        .map((line) => line.trim()),
+    ).not.toContain('patches/');
+    expect(read(patch).length).toBeGreaterThan(0);
+  });
+});
