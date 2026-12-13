@@ -41,7 +41,6 @@ import {
 } from '@irp/gateway-registry';
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
 import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
-import { createLinuxDestinationVerifier } from '@irp/linux-client';
 import { createLinuxHttpsDestinationVerifier, type LinuxHttpsDestinationProbeOptions } from '@irp/linux-client';
 import {
   type RoutePlan,
@@ -392,6 +391,12 @@ export interface CapacityDaemonIntegrationConfig {
   readonly fleetManager?: GatewayFleetManager;
   /** The canonical privileged mutation boundary for decision-epoch fencing. */
   readonly mutationBoundary?: PrivilegedMutationBoundary | undefined;
+  /**
+   * When true, provisioning requires durable session, allocation, and entitlement stores.
+   * Fails closed in the constructor if no durable implementations are available. Production
+   * live mode should set this to true; simulation/safe mode may use in-memory stores.
+   */
+  readonly requireDurableStores?: boolean;
 }
 
 /**
@@ -436,8 +441,9 @@ export interface CapacityDaemonIntegration {
  *
  * When stateDirectory is provided, a FileGatewayUsageLedger is used for durable usage
  * accounting. Session, allocation and entitlement stores remain in-memory because no
- * file-based implementations exist for those capacity-specific interfaces; this is a
- * documented blocker, not a silent fallback.
+ * file-based implementations exist for those capacity-specific interfaces. When
+ * requireDurableStores is true, the constructor throws instead of silently substituting
+ * in-memory state for durable state.
  */
 export function createCapacityDaemonIntegration(
   config: CapacityDaemonIntegrationConfig,
@@ -455,11 +461,24 @@ export function createCapacityDaemonIntegration(
     registry,
     fleetManager,
     mutationBoundary,
+    requireDurableStores = false,
     // gatewaySelection is accepted for future gateway lifecycle integration but is not
     // yet wired into the capacity service flow. Acquisition uses authorizedGatewayIds
     // via SharedInfrastructureAdapter when registry/fleetManager are provided.
     gatewaySelection: _gatewaySelection,
   } = config;
+
+  // Persistence boundary: session, allocation and entitlement stores are in-memory.
+  // No file-based or PostgreSQL implementations exist for these capacity-specific
+  // interfaces. When durable state is required (requireDurableStores), fail closed
+  // instead of silently substituting volatile state.
+  if (requireDurableStores) {
+    throw new Error(
+      'durable session, allocation and entitlement stores are required but no durable ' +
+        'implementations exist for these capacity-specific interfaces; provisioning cannot ' +
+        'safely use in-memory state in production mode',
+    );
+  }
 
   const tunnelRecords = new Map<string, TunnelRecord>();
   const entitlementStore = new InMemoryEntitlementStore();
@@ -615,6 +634,27 @@ export function createCapacityDaemonIntegration(
       }
       const configuration = toTunnelConfiguration(tunnelConfig);
       const connection = await tunnelPlane.connect({ configuration });
+
+      // Validate interface ownership from the authoritative tunnel control plane.
+      // The acquisition-supplied interfaceName is a request, not proof that the kernel
+      // interface exists or belongs to this tunnel. Without authoritative ownership we
+      // cannot safely bind byte counters or destination verification to an interface.
+      if (typeof tunnelPlane.inspectInterface === 'function') {
+        const interfaceStatus = await tunnelPlane.inspectInterface();
+        if (interfaceStatus !== 'owned') {
+          throw new Error(
+            `tunnel ${connection.tunnelId} interface is not owned by this tunnel (status: ${interfaceStatus}); refusing to bind counters or verification to an unowned interface`,
+          );
+        }
+      } else {
+        // The tunnel control plane cannot report interface ownership. Fail closed:
+        // we cannot verify that the interface name from the acquisition config matches
+        // the actual kernel interface.
+        throw new Error(
+          `tunnel control plane does not support interface inspection; cannot verify interface ownership for tunnel ${connection.tunnelId}`,
+        );
+      }
+
       // Store the destinationPrefix from tunnel config parameters only. Do not fall back to
       // remoteEndpoint.host (the tunnel peer) — routing the peer through its own tunnel
       // would be recursive. If no destinationPrefix is configured, provisioning fails closed.

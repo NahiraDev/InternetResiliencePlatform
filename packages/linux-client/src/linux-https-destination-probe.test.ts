@@ -6,16 +6,36 @@
  * HTTP response validation, and the verifyDestination mapping.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeContext } from '@irp/resilience-runtime';
-import type { RoutingDestination } from '@irp/routing';
 import {
   LinuxHttpsDestinationProbe,
   type HttpsProbeCommandRunner,
-  type HttpsProbeResult,
   type LinuxHttpsDestinationProbeOptions,
   type ProbeCommandResult,
 } from './linux-https-destination-probe.js';
+
+// Mock DNS resolution for hostname tests so we control resolved addresses without network.
+vi.mock('node:dns', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:dns')>();
+  return {
+    ...actual,
+    resolve4: vi.fn((hostname: string, callback?: (err: NodeJS.ErrnoException | null, addresses: string[]) => void) => {
+      if (callback) {
+        callback(null, hostname === 'example.com' ? ['198.51.100.10'] : []);
+        return;
+      }
+      return Promise.resolve(hostname === 'example.com' ? ['198.51.100.10'] : []);
+    }),
+    resolve6: vi.fn((hostname: string, callback?: (err: NodeJS.ErrnoException | null, addresses: string[]) => void) => {
+      if (callback) {
+        callback(null, []);
+        return;
+      }
+      return Promise.resolve([]);
+    }),
+  };
+});
 
 const context = {} as RuntimeContext;
 
@@ -71,7 +91,7 @@ function curlError(exitCode: number, stderr: string): ProbeCommandResult {
 }
 
 describe('LinuxHttpsDestinationProbe', () => {
-  it('resolves a hostname and passes --resolve to curl with the original hostname for SNI', async () => {
+  it('connects an IPv4 literal directly without --resolve', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
     runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
 
@@ -82,9 +102,25 @@ describe('LinuxHttpsDestinationProbe', () => {
     const args = runner.lastArgs()!;
     expect(args).toContain('--interface');
     expect(args).toContain('wg0');
-    // --resolve preserves the hostname for SNI while connecting to our resolved IP
-    expect(args.some((a) => a.startsWith('198.51.100.10:443:'))).toBe(true);
+    // IP literals connect directly; no --resolve needed.
+    expect(args.some((a) => a.startsWith('--resolve'))).toBe(false);
     expect(args).toContain('https://198.51.100.10/');
+  });
+
+  it('resolves a hostname and passes --resolve to curl with the original hostname for SNI', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    const result = await probe.probe('example.com', 443);
+
+    expect(result.outcome).toBe('ok');
+    expect(result.ip).toBe('198.51.100.10');
+    const args = runner.lastArgs()!;
+    expect(args).toContain('--interface');
+    expect(args).toContain('wg0');
+    // --resolve preserves the hostname for SNI while connecting to our resolved IP
+    expect(args.some((a) => a.startsWith('example.com:443:198.51.100.10'))).toBe(true);
+    expect(args).toContain('https://example.com/');
   });
 
   it('accepts an IPv4 literal directly', async () => {
@@ -129,18 +165,22 @@ describe('LinuxHttpsDestinationProbe', () => {
     expect(result.outcome).toBe('ok');
     expect(result.ip).toBe('198.51.100.10');
     const args = runner.lastArgs()!;
-    // --resolve should use the host address inside the /32 prefix
-    const resolveArg = args.find((a) => a.startsWith('198.51.100.10/32:443:'));
-    expect(resolveArg).toBeDefined();
-    expect(resolveArg!.split(':').pop()).toBe('198.51.100.10');
+    // CIDRs connect directly to the extracted IP; no --resolve needed.
+    expect(args.some((a) => a.startsWith('--resolve'))).toBe(false);
+    expect(args).toContain('https://198.51.100.10/');
   });
 
-  it('rejects a non-single-host CIDR (e.g. /24 without host)', async () => {
-    // /24 is not /32, so we cannot pick a single host address generically
-    const { probe } = makeProbe();
+  it('extracts the first usable host from a /24 CIDR for probing', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.1'));
+
     const result = await probe.probe('198.51.100.0/24', 443);
-    expect(result.outcome).toBe('unavailable');
-    expect(result.code).toBe('CIDR_NOT_PROBABLE');
+
+    expect(result.outcome).toBe('ok');
+    expect(result.ip).toBe('198.51.100.1');
+    const args = runner.lastArgs()!;
+    expect(args.some((a) => a.startsWith('--resolve'))).toBe(false);
+    expect(args).toContain('https://198.51.100.1/');
   });
 
   it('maps HTTP 2xx to reachable', async () => {
@@ -194,11 +234,10 @@ describe('LinuxHttpsDestinationProbe', () => {
   });
 
   it('reports DNS failure as unavailable', async () => {
-    const { probe, runner } = makeProbe();
+    const { probe } = makeProbe();
     // No script set for curl, but DNS resolution happens before curl is invoked.
     // We need to make the hostname resolve to nothing. Since we can't mock DNS,
     // use an invalid hostname that won't resolve.
-    // Instead, test with a hostname that has no A/AAAA records by using the runner.
     // DNS resolution uses Node's dns module which we can't easily mock here;
     // the test validates that a non-resolvable hostname returns unavailable.
     const result = await probe.probe('this-domain-definitely-does-not-exist-12345.invalid', 443);

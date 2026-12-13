@@ -69,7 +69,6 @@ import {
   InMemoryGatewayFleetManager,
   InMemoryGatewayRegistry,
 } from '@irp/gateway-registry';
-import type { GatewayRegistrySelectionPlane } from '@irp/resilience-runtime';
 
 const execFileAsync = promisify(execFile);
 
@@ -320,6 +319,9 @@ export class RuntimeDaemonHost {
       runtimeId: 'daemon-capacity',
       netns: undefined,
       mutationBoundary: this.composition.runtime.mutationBoundary,
+      // Production live mode requires durable session, allocation and entitlement stores.
+      // No durable implementations exist yet, so live mode fails closed here until they are built.
+      requireDurableStores: this.authorization.effectiveMode === 'live',
     });
     // Register the capacity-provisioning adapter in the canonical adapter registry so
     // the CoordinatedActionExecutor can discover and invoke it through the

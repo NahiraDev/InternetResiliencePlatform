@@ -20,6 +20,11 @@ import {
   type ActionExecution,
   type UsageCounterReader,
   type CanonicalDestinationOutcome,
+  type GatewayUsageState,
+  type ProvisioningSession,
+  type Allocation,
+  type ProvisioningSessionStore,
+  type AllocationStore,
 } from '@irp/resilience-runtime';
 import type { RoutingDestination } from '@irp/routing';
 import {
@@ -41,6 +46,7 @@ interface TunnelControlPlaneStub {
   ) => Promise<{ tunnelId: string; providerId: string; connectionId: string }>;
   verify: (tunnelId: string) => Promise<boolean>;
   rollback: () => Promise<boolean>;
+  inspectInterface: () => Promise<'absent' | 'owned' | 'foreign'>;
 }
 
 function makeTunnelControlPlane(overrides: {
@@ -65,6 +71,7 @@ function makeTunnelControlPlane(overrides: {
     },
     verify: async (_tunnelId: string) => stub.verifyResult,
     rollback: async () => true,
+    inspectInterface: async () => 'owned',
   };
   return stub;
 }
@@ -792,17 +799,21 @@ describe('daemon capacity-provisioning adapter verification and rollback', () =>
 
 describe('LedgerStoreAdapter usage accounting', () => {
   // An in-memory GatewayUsageLedger for testing without touching the filesystem.
-  class TestLedger {
-    public state: { schemaVersion: number; allocations: Record<string, any>; closedBytes: Record<string, number> };
+  class TestLedger implements GatewayUsageLedger {
+    public state: GatewayUsageState;
     constructor() {
       this.state = { schemaVersion: 1, allocations: {}, closedBytes: {} };
     }
-    read() { return this.state; }
-    write(state: { schemaVersion: number; allocations: Record<string, any>; closedBytes: Record<string, number> }) { this.state = state; }
+    read(): GatewayUsageState {
+      return this.state;
+    }
+    write(state: GatewayUsageState): void {
+      this.state = state;
+    }
   }
 
   function makeLedgerAdapter(ledger: TestLedger) {
-    return new LedgerStoreAdapter(ledger as any);
+    return new LedgerStoreAdapter(ledger);
   }
 
   it('accumulates cumulative bytesIn and bytesOut across entries', async () => {
@@ -819,7 +830,7 @@ describe('LedgerStoreAdapter usage accounting', () => {
       startedAt: '2026-01-01T00:00:00.000Z',
       counterResets: 0,
       entitlementId: 'ent-1',
-    } as any;
+    };
 
     const adapter = makeLedgerAdapter(ledger);
 
@@ -863,7 +874,7 @@ describe('LedgerStoreAdapter usage accounting', () => {
       startedAt: '2026-01-01T00:00:00.000Z',
       counterResets: 0,
       entitlementId: 'ent-1',
-    } as any;
+    };
 
     const adapter = makeLedgerAdapter(ledger);
 
@@ -922,7 +933,7 @@ describe('LedgerStoreAdapter usage accounting', () => {
       startedAt: '2026-01-01T00:00:00.000Z',
       counterResets: 0,
       entitlementId: 'ent-1',
-    } as any;
+    };
 
     const adapter = makeLedgerAdapter(ledger);
 
@@ -951,7 +962,7 @@ describe('LedgerStoreAdapter usage accounting', () => {
       startedAt: '2026-01-01T00:00:00.000Z',
       counterResets: 0,
       entitlementId: 'ent-1',
-    } as any;
+    };
 
     const adapter = makeLedgerAdapter(ledger);
 
@@ -986,7 +997,7 @@ describe('rollback RESERVED session releases allocation', () => {
     setupProvisioning(integration);
 
     // Insert a RESERVED session directly into the session store with an allocation.
-    const session: any = {
+    const session: ProvisioningSession = {
       sessionId: 'sess-reserved',
       tenantId: 'tenant-1',
       planId: 'plan-1',
@@ -994,23 +1005,29 @@ describe('rollback RESERVED session releases allocation', () => {
       allocation: {
         allocationId: 'alloc-reserved',
         status: 'reserved',
-      },
+      } as Allocation,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       correlationId: 'corr-reserved',
       decisionEpoch: 1,
     };
     await integration.service.getSession('sess-reserved'); // ensure store exists
-    await (integration.service as any).deps.sessionStore.put(session);
+    const svc = integration.service as unknown as {
+      deps: {
+        sessionStore: ProvisioningSessionStore;
+        allocationStore: AllocationStore;
+      };
+    };
+    await svc.deps.sessionStore.put(session);
 
     // Also put the allocation in the allocation store.
-    await (integration.service as any).deps.allocationStore.put(session.allocation);
+    await svc.deps.allocationStore.put(session.allocation);
 
-    const result = await (integration.service as any).rollbackProvisioning('sess-reserved');
+    const result = await integration.service.rollbackProvisioning('sess-reserved');
     expect(result.success).toBe(true);
 
     // The allocation should now be released.
-    const alloc = await (integration.service as any).deps.allocationStore.get('alloc-reserved');
+    const alloc = await svc.deps.allocationStore.get('alloc-reserved');
     expect(alloc.status).toBe('released');
   });
 });

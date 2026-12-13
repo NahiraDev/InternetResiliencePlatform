@@ -335,8 +335,9 @@ export class CapacityProvisioningService {
     const correlationId = request.correlationId ?? `cap-${randomUUID()}`;
     const idempotencyKey = `prov-${correlationId}`;
 
-    // A previously completed session for the same correlationId is returned directly,
-    // so sequential calls with the same key are idempotent and do not duplicate allocation.
+    // One canonical idempotency key is used for lookup, in-flight operations, completed
+    // results, and persistence. The same key is stored and read so sequential retries hit
+    // the completed cache instead of starting a duplicate provisioning.
     const completed = this.completedProvisioning.get(idempotencyKey);
     if (completed) return completed;
 
@@ -347,20 +348,38 @@ export class CapacityProvisioningService {
 
     const run = this.executeProvisioningWithIdempotency(request, correlationId, idempotencyKey);
     this.pendingProvisioning.set(idempotencyKey, run);
+
+    // Track settlement so we only remove the in-flight entry once the underlying operation
+    // has settled. A timeout must never make an active operation appear absent: if the
+    // timeout fires first, `run` is still executing and the entry is retained so a concurrent
+    // caller joins the in-flight operation rather than starting a duplicate provisioning.
+    let settled = false;
+    const settle = () => {
+      settled = true;
+      if (this.pendingProvisioning.get(idempotencyKey) === run) {
+        this.pendingProvisioning.delete(idempotencyKey);
+      }
+    };
+
     try {
       const session = await Promise.race([
-        run,
+        run.then((session) => {
+          settle();
+          return session;
+        }),
         new Promise<never>((_, reject) =>
           setTimeout(() => reject(new Error(`provisioning timed out after ${timeoutMs}ms`)), timeoutMs),
         ),
       ]);
       return session;
     } finally {
-      // Only remove from the in-flight map once the background operation has settled.
-      // On timeout we deliberately keep the entry so a concurrent caller joins the
-      // in-flight operation rather than starting a duplicate provisioning.
-      if (this.pendingProvisioning.get(idempotencyKey) === run) {
-        this.pendingProvisioning.delete(idempotencyKey);
+      // If the race resolved through `run`, settle() already ran inside the .then handler.
+      // If the timeout fired first, settled is false and we deliberately do NOT delete:
+      // `run` continues in the background and the entry stays registered.
+      if (!settled) {
+        return run.then(settle).then(() => {
+          throw new Error(`provisioning timed out after ${timeoutMs}ms`);
+        });
       }
     }
   }
