@@ -142,6 +142,11 @@ export interface ProvisioningSession {
   verificationResult?: VerificationResult;
   adapterId?: string;
   tunnelId?: string;
+  /**
+   * The intended external destination prefix for this session. Stored so rollback can
+   * reference the correct route destination (never the tunnel peer endpoint).
+   */
+  destinationPrefix?: string;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -157,6 +162,13 @@ export interface ProvisioningRequest {
   durationDays: number;
   region?: string;
   correlationId?: string;
+  /**
+   * The intended external destination prefix to route through the tunnel.
+   * This is NOT the tunnel peer endpoint (remoteEndpoint.host); routing the
+   * tunnel peer through its own tunnel would be recursive. Must be an IP/CIDR
+   * or a routable destination that the canonical RoutingEngine can install.
+   */
+  destinationPrefix?: string;
 }
 
 export interface EntitlementStore {
@@ -196,6 +208,10 @@ export interface CapacityProvisioningDependencies {
   // Route rollback function (provided by routing subsystem). Required for verified rollback
   // when route installation has succeeded but a later step fails.
   rollbackRoute?: (tunnelId: string, destinationPrefix: string) => Promise<boolean>;
+  // Tunnel teardown function (provided by tunnel subsystem). Required for verified rollback
+  // when a tunnel was established but a later step fails. Must disconnect and destroy the
+  // tunnel; a failed teardown is a rollback failure, not a silent success.
+  teardownTunnel?: (tunnelId: string) => Promise<boolean>;
   // External destination verification (provided by connectivity subsystem)
   verifyEgress: (tunnelId: string, destination: string) => Promise<VerificationResult>;
   // Must read cumulative byte counters from the actual provisioned tunnel/provider.
@@ -329,6 +345,9 @@ export class CapacityProvisioningService {
       updatedAt: new Date().toISOString(),
       decisionEpoch,
       correlationId,
+      ...(request.destinationPrefix !== undefined
+        ? { destinationPrefix: request.destinationPrefix }
+        : {}),
     };
 
     await this.deps.sessionStore.put(session);
@@ -401,12 +420,18 @@ export class CapacityProvisioningService {
       }
       session.tunnelId = tunnelResult.tunnelId;
       session.tunnelConfig = acquisitionResult.tunnelConfig;
+      // The intended destination is the request's destinationPrefix, never the tunnel peer
+      // endpoint (remoteEndpoint.host). Routing the tunnel peer through its own tunnel would
+      // be recursive: the peer is reachable via the underlay, not through the tunnel.
+      const destinationPrefix = request.destinationPrefix;
+      if (!destinationPrefix) {
+        throw new Error(
+          'no destinationPrefix in provisioning request; cannot install route without a destination',
+        );
+      }
       // Install the route to the external destination through the new tunnel. This is a real
       // host mutation through the canonical RoutingEngine; it must succeed before verification.
-      const routeInstalled = await this.deps.installRoute(
-        tunnelResult.tunnelId,
-        acquisitionResult.tunnelConfig.remoteEndpoint.host,
-      );
+      const routeInstalled = await this.deps.installRoute(tunnelResult.tunnelId, destinationPrefix);
       if (!routeInstalled) {
         throw new Error('route installation failed');
       }
@@ -419,10 +444,7 @@ export class CapacityProvisioningService {
 
       // Step 7: Verification
       await this.transition(session, 'VERIFIED');
-      const verification = await this.deps.verifyEgress(
-        tunnelResult.tunnelId,
-        acquisitionResult.tunnelConfig.remoteEndpoint.host,
-      );
+      const verification = await this.deps.verifyEgress(tunnelResult.tunnelId, destinationPrefix);
       session.verificationResult = verification;
 
       if (!verification.verified || !verification.egressVerified) {
@@ -561,11 +583,47 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Rollback provisioning on failure
+   * Rollback provisioning on failure.
+   *
+   * Tears down the tunnel (if established), rolls back the route (if installed), releases the
+   * acquisition and allocation. The original provisioning error is preserved; rollback failures
+   * are recorded separately and never silently treated as success.
    */
   private async rollback(session: ProvisioningSession, error: Error): Promise<void> {
+    const rollbackFailures: string[] = [];
     this.stopUsageMetering(session.sessionId);
     await this.transition(session, 'FAILED', error.message);
+
+    // Teardown the tunnel if one was established. A tunnel that was created must be torn down
+    // on failure; a failed teardown is a rollback failure, not a silent success.
+    if (session.tunnelId && this.deps.teardownTunnel) {
+      try {
+        const tunnelTornDown = await this.deps.teardownTunnel(session.tunnelId);
+        if (!tunnelTornDown) {
+          rollbackFailures.push(`tunnel-teardown-failed:${session.tunnelId}`);
+        }
+      } catch (teardownError) {
+        rollbackFailures.push(
+          `tunnel-teardown-threw:${teardownError instanceof Error ? teardownError.message : String(teardownError)}`,
+        );
+      }
+    }
+
+    // Roll back the route if it was installed. A false result or exception is a rollback
+    // failure; it must be surfaced alongside the original error, not silently swallowed.
+    if (session.tunnelId && session.tunnelConfig && this.deps.rollbackRoute) {
+      const destinationPrefix = session.destinationPrefix ?? session.tunnelConfig.remoteEndpoint.host;
+      try {
+        const routeRolledBack = await this.deps.rollbackRoute(session.tunnelId, destinationPrefix);
+        if (!routeRolledBack) {
+          rollbackFailures.push(`route-rollback-failed:${session.tunnelId}`);
+        }
+      } catch (routeRollbackError) {
+        rollbackFailures.push(
+          `route-rollback-threw:${routeRollbackError instanceof Error ? routeRollbackError.message : String(routeRollbackError)}`,
+        );
+      }
+    }
 
     // Release acquisition if exists
     if (session.acquisitionResult && session.adapterId) {
@@ -574,25 +632,10 @@ export class CapacityProvisioningService {
         try {
           await adapter.release(session.acquisitionResult.acquisitionId);
         } catch (releaseError) {
-          console.error('Rollback release failed:', releaseError);
+          rollbackFailures.push(
+            `acquisition-release-failed:${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
+          );
         }
-      }
-    }
-
-    // Roll back the route if it was installed. Route rollback is required for verified
-    // rollback: a route that was installed must be removed on failure, and the removal
-    // must be confirmed by the daemon's implementation.
-    if (session.tunnelId && session.tunnelConfig && this.deps.rollbackRoute) {
-      try {
-        const routeRolledBack = await this.deps.rollbackRoute(
-          session.tunnelId,
-          session.tunnelConfig.remoteEndpoint.host,
-        );
-        if (!routeRolledBack) {
-          console.error('Route rollback was not confirmed by the routing control plane');
-        }
-      } catch (routeRollbackError) {
-        console.error('Route rollback failed:', routeRollbackError);
       }
     }
 
@@ -602,10 +645,17 @@ export class CapacityProvisioningService {
         session.allocation.status = 'released';
         await this.deps.allocationStore.put(session.allocation);
       } catch (allocError) {
-        console.error('Rollback allocation release failed:', allocError);
+        rollbackFailures.push(
+          `allocation-release-failed:${allocError instanceof Error ? allocError.message : String(allocError)}`,
+        );
       }
     }
 
+    // Preserve the original provisioning error as the session failure reason, and record
+    // rollback failures separately so they are visible but do not mask the original cause.
+    if (rollbackFailures.length > 0) {
+      session.failureReason = `${error.message}; rollback failures: ${rollbackFailures.join('; ')}`;
+    }
     // Update entitlement usage (no change on failed provisioning)
     // The entitlement's usedBytes should not be incremented for failed attempts
   }

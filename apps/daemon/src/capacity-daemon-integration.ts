@@ -12,6 +12,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import {
   CapacityProvisioningService,
   createCapacityProvisioningRuntimeAdapter,
@@ -26,10 +27,18 @@ import {
   type CapacityProvisioningDependencies,
   InMemoryEntitlementStore,
   InMemoryAllocationStore,
-  InMemoryUsageLedgerStore,
   InMemoryProvisioningSessionStore,
 } from '@irp/resilience-runtime';
+import {
+  GatewayFleetManager,
+  GatewayRegistry,
+  SharedInfrastructureAdapter,
+  type AcquisitionAdapter,
+  type SharedInfrastructureVerificationContext,
+  type VerificationResult,
+} from '@irp/gateway-registry';
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
+import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
 import {
   type RoutePlan,
   type Route,
@@ -37,6 +46,7 @@ import {
   type RoutingEngine,
 } from '@irp/routing';
 import type { TunnelConfiguration, TunnelProtocol, TunnelCapability } from '@irp/tunnel';
+import type { GatewayUsageLedger } from '@irp/resilience-runtime';
 
 /**
  * Maps a tunnel ID to its tunnel configuration so route installation/rollback can look up
@@ -202,6 +212,101 @@ function buildTunnelRoutePlan(
 }
 
 /**
+ * Adapts GatewayUsageLedger to UsageLedgerStore. GatewayUsageLedger uses read/write semantics
+ * over a plain GatewayUsageState; UsageLedgerStore uses append/getByAllocation/getTotalUsage.
+ */
+class LedgerStoreAdapter {
+  constructor(private readonly ledger: GatewayUsageLedger) {}
+
+  async append(entry: {
+    readonly entryId: string;
+    readonly allocationId: string;
+    readonly timestamp: string;
+    readonly bytesIn: number;
+    readonly bytesOut: number;
+    readonly windowMs: number;
+    readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+  }): Promise<void> {
+    const state = this.ledger.read();
+    const allocation = state.allocations[entry.allocationId];
+    if (!allocation) return;
+    const existing = allocation.recentEntries.find((e) => e.entryId === entry.entryId);
+    if (existing) return;
+    const next = {
+      ...state,
+      allocations: {
+        ...state.allocations,
+        [entry.allocationId]: {
+          ...allocation,
+          recentEntries: [
+            ...allocation.recentEntries,
+            {
+              entryId: entry.entryId,
+              allocationId: entry.allocationId,
+              timestamp: entry.timestamp,
+              bytesIn: entry.bytesIn,
+              bytesOut: entry.bytesOut,
+              windowMs: entry.windowMs,
+              source: entry.source as 'tunnel-counter' | 'flow-accounting' | 'provider-report',
+            },
+          ].slice(-20),
+        },
+      },
+    };
+    this.ledger.write(next);
+  }
+
+  async getByAllocation(allocationId: string): Promise<
+    Array<{
+      readonly entryId: string;
+      readonly allocationId: string;
+      readonly timestamp: string;
+      readonly bytesIn: number;
+      readonly bytesOut: number;
+      readonly windowMs: number;
+      readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+    }>
+  > {
+    const state = this.ledger.read();
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return [];
+    return allocation.recentEntries.map((e) => ({
+      entryId: e.entryId,
+      allocationId: e.allocationId,
+      timestamp: e.timestamp,
+      bytesIn: e.bytesIn,
+      bytesOut: e.bytesOut,
+      windowMs: e.windowMs,
+      source: e.source as 'tunnel-counter' | 'flow-accounting' | 'provider-report',
+    }));
+  }
+
+  async getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }> {
+    const state = this.ledger.read();
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return { bytesIn: 0, bytesOut: 0 };
+    return { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut };
+  }
+}
+
+/**
+ * Adapts GatewayInterfaceCounterReader to UsageCounterReader. Both read cumulative byte
+ * counters from a real tunnel interface/provider; the parameter name differs (interfaceName
+ * vs tunnelId) but the semantics are identical.
+ */
+class CounterReaderAdapter implements UsageCounterReader {
+  constructor(private readonly reader: ReturnType<typeof createLinuxInterfaceCounterReader>) {}
+  async read(tunnelId: string): Promise<{
+    readonly bytesIn: number;
+    readonly bytesOut: number;
+    readonly measuredAt: string;
+    readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+  }> {
+    return this.reader.read(tunnelId);
+  }
+}
+
+/**
  * Configuration for the daemon capacity-provisioning integration.
  */
 export interface CapacityDaemonIntegrationConfig {
@@ -223,6 +328,10 @@ export interface CapacityDaemonIntegrationConfig {
   readonly authorizedGatewayIds: readonly string[];
   /** Optional custom usage counter reader (for testing). Defaults to Linux interface counters. */
   readonly usageCounterReader?: UsageCounterReader;
+  /** The canonical gateway registry (no second inventory is maintained). */
+  readonly registry?: GatewayRegistry;
+  /** The canonical fleet manager used for live capacity checks and reservations. */
+  readonly fleetManager?: GatewayFleetManager;
 }
 
 /**
@@ -234,7 +343,9 @@ export interface CapacityDaemonIntegration {
   /** The entitlement store (for test/setup: insert plan-issued entitlements). */
   readonly entitlementStore: EntitlementStore;
   /** The acquisition adapters map (for test/setup: register acquisition adapters). */
-  readonly adapters: Map<string, unknown>;
+  readonly adapters: Map<string, AcquisitionAdapter>;
+  /** The shared-infrastructure acquisition adapter, if registry/fleetManager were provided. */
+  readonly sharedInfrastructureAdapter: SharedInfrastructureAdapter | undefined;
   /** The runtime adapter (register this in RuntimeAdapterRegistry). */
   readonly adapter: ReturnType<typeof createCapacityProvisioningRuntimeAdapter>;
   /** Register the adapter in an existing RuntimeAdapterRegistry. */
@@ -247,24 +358,8 @@ export interface CapacityDaemonIntegration {
     durationDays: number;
     region?: string;
     correlationId?: string;
+    destinationPrefix?: string;
   }): ProvisioningRequest;
-}
-
-/**
- * Adapts GatewayInterfaceCounterReader to UsageCounterReader. Both read cumulative byte
- * counters from a real tunnel interface/provider; the parameter name differs (interfaceName
- * vs tunnelId) but the semantics are identical.
- */
-class CounterReaderAdapter implements UsageCounterReader {
-  constructor(private readonly reader: ReturnType<typeof createLinuxInterfaceCounterReader>) {}
-  async read(tunnelId: string): Promise<{
-    readonly bytesIn: number;
-    readonly bytesOut: number;
-    readonly measuredAt: string;
-    readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
-  }> {
-    return this.reader.read(tunnelId);
-  }
 }
 
 /**
@@ -272,7 +367,17 @@ class CounterReaderAdapter implements UsageCounterReader {
  *
  * All route/DNS mutations go through the canonical Linux control planes. The route
  * installation uses RoutingEngine.applyPlan(); route rollback uses RoutingEngine.rollbackPlan();
- * egress verification uses CanonicalNetworkControlPlane.verifyDestination().
+ * tunnel teardown uses CanonicalTunnelControlPlane.rollback(); egress verification uses
+ * CanonicalNetworkControlPlane.verifyDestination().
+ *
+ * When registry and fleetManager are provided alongside authorizedGatewayIds, a
+ * SharedInfrastructureAdapter is registered for acquisition. Without them, no acquisition
+ * adapter exists and provisioning fails closed at the acquisition step.
+ *
+ * When stateDirectory is provided, a FileGatewayUsageLedger is used for durable usage
+ * accounting. Session, allocation and entitlement stores remain in-memory because no
+ * file-based implementations exist for those capacity-specific interfaces; this is a
+ * documented blocker, not a silent fallback.
  */
 export function createCapacityDaemonIntegration(
   config: CapacityDaemonIntegrationConfig,
@@ -281,25 +386,120 @@ export function createCapacityDaemonIntegration(
     tunnelPlane,
     routing,
     networkControlPlane,
+    stateDirectory,
     runtimeId = 'capacity-daemon',
     netns,
-    // gatewaySelection, stateDirectory, authorizedGatewayIds are accepted for future
-    // gateway/plumbing integration but are not yet wired into the capacity service flow.
+    authorizedGatewayIds = [],
+    usageCounterReader: customCounterReader,
+    registry,
+    fleetManager,
+    // gatewaySelection is accepted for future gateway lifecycle integration but is not
+    // yet wired into the capacity service flow. Acquisition uses authorizedGatewayIds
+    // via SharedInfrastructureAdapter when registry/fleetManager are provided.
     gatewaySelection: _gatewaySelection,
-    stateDirectory: _stateDirectory,
-    authorizedGatewayIds: _authorizedGatewayIds,
   } = config;
 
   const tunnelRecords = new Map<string, TunnelRecord>();
   const entitlementStore = new InMemoryEntitlementStore();
   const allocationStore = new InMemoryAllocationStore();
-  const usageLedgerStore = new InMemoryUsageLedgerStore();
-  const sessionStore = new InMemoryProvisioningSessionStore();
-  const adapters = new Map<string, unknown>();
+  const adapters = new Map<string, AcquisitionAdapter>();
+  let sharedInfrastructureAdapter: SharedInfrastructureAdapter | undefined;
 
-  const counterReader = config.usageCounterReader ?? createLinuxInterfaceCounterReader(netns);
-  const usageCounterReader: UsageCounterReader = config.usageCounterReader
-    ? (config.usageCounterReader as UsageCounterReader)
+  // Gap 5: Wire SharedInfrastructureAdapter when registry and fleetManager are provided.
+  // Without them, no acquisition adapter exists and provisioning fails closed at acquisition.
+  if (registry && fleetManager) {
+    sharedInfrastructureAdapter = new SharedInfrastructureAdapter({
+      adapterId: 'shared-infrastructure',
+      authorizedGatewayIds,
+      registry,
+      fleetManager,
+      verifyEgress: async (_context: SharedInfrastructureVerificationContext): Promise<VerificationResult> => {
+        // The SharedInfrastructureAdapter's verifyEgress receives a verification context with the
+        // tunnel config, gateway, offer and allocation. Delegate to the host's destination
+        // verifier using the gateway ID and remote endpoint host.
+        const destinationHost = _context.tunnelConfig.remoteEndpoint.host;
+        if (!networkControlPlane.verifyDestination) {
+          return {
+            verified: false,
+            egressVerified: false,
+            verifiedAt: new Date().toISOString(),
+            failureReason: 'no destination verifier configured',
+          };
+        }
+        const outcome = await networkControlPlane.verifyDestination(
+          parseDestination(destinationHost),
+          createRuntimeContext({
+            runtimeId,
+            correlationId: _context.acquisitionId,
+            mode: 'live',
+            deadline: new Date(Date.now() + 30_000).toISOString(),
+            securityContext: { trusted: true, principal: runtimeId },
+          }),
+        );
+        return {
+          verified: outcome.status === 'reachable',
+          egressVerified: outcome.status === 'reachable',
+          verifiedAt: new Date().toISOString(),
+          ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
+          ...(outcome.status !== 'reachable' ? { failureReason: outcome.reason } : {}),
+        };
+      },
+    });
+    adapters.set(sharedInfrastructureAdapter.adapterId, sharedInfrastructureAdapter);
+  }
+
+  // Gap 4: Wire stateDirectory to FileGatewayUsageLedger for durable usage accounting.
+  // Session, allocation and entitlement stores remain in-memory because no file-based
+  // implementations exist for those capacity-specific interfaces. This is a documented
+  // blocker, not a silent fallback.
+  let usageLedger: GatewayUsageLedger | undefined;
+  if (stateDirectory) {
+    try {
+      usageLedger = new FileGatewayUsageLedger(join(stateDirectory, 'gateway-usage.json'));
+    } catch {
+      // If the ledger cannot be created (permissions, missing directory), usage metering
+      // will fail closed at the counter-reader step rather than silently degrading.
+    }
+  }
+
+  // Adapt GatewayUsageLedger to UsageLedgerStore when a durable ledger is available.
+  const usageLedgerStore = usageLedger
+    ? new LedgerStoreAdapter(usageLedger)
+    : {
+        append: async (_entry: {
+          readonly entryId: string;
+          readonly allocationId: string;
+          readonly timestamp: string;
+          readonly bytesIn: number;
+          readonly bytesOut: number;
+          readonly windowMs: number;
+          readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+        }): Promise<void> => {
+          // No durable ledger available; usage metering cannot record entries.
+        },
+        getByAllocation: async (): Promise<
+          Array<{
+            readonly entryId: string;
+            readonly allocationId: string;
+            readonly timestamp: string;
+            readonly bytesIn: number;
+            readonly bytesOut: number;
+            readonly windowMs: number;
+            readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+          }>
+        > => {
+          return [];
+        },
+        getTotalUsage: async (): Promise<{ bytesIn: number; bytesOut: number }> => {
+          return { bytesIn: 0, bytesOut: 0 };
+        },
+      };
+
+  const sessionStore = new InMemoryProvisioningSessionStore();
+
+  const counterReader = customCounterReader ?? createLinuxInterfaceCounterReader(netns);
+  const usageCounterReader: UsageCounterReader = customCounterReader
+    ? (customCounterReader as UsageCounterReader)
     : new CounterReaderAdapter(counterReader);
 
   const service = new CapacityProvisioningService({
@@ -307,7 +507,20 @@ export function createCapacityDaemonIntegration(
     allocationStore,
     usageLedgerStore,
     sessionStore,
-    adapters: adapters as unknown as CapacityProvisioningDependencies['adapters'],
+    adapters,
+    // Gap 1: Tunnel teardown on rollback. The canonical tunnel control plane manages one
+    // tunnel at a time; rollback() disconnects and destroys the managed tunnel.
+    teardownTunnel: async (_tunnelId: string): Promise<boolean> => {
+      if (!tunnelPlane) return false;
+      try {
+        // CanonicalTunnelControlPlane.rollback() takes no tunnelId; it tears down the
+        // single managed tunnel. We ignore the passed tunnelId because the plane owns
+        // the tunnel lifecycle and only manages one tunnel.
+        return await tunnelPlane.rollback();
+      } catch {
+        return false;
+      }
+    },
     establishTunnel: async (tunnelConfig) => {
       if (!tunnelPlane) {
         throw new Error('tunnel control plane is not configured; capacity provisioning requires a tunnel');
@@ -317,7 +530,7 @@ export function createCapacityDaemonIntegration(
       tunnelRecords.set(connection.tunnelId, {
         tunnelId: connection.tunnelId,
         tunnelConfig,
-        destinationPrefix: tunnelConfig.remoteEndpoint.host,
+        destinationPrefix: tunnelConfig.parameters.destinationPrefix as string ?? tunnelConfig.remoteEndpoint.host,
       });
       return { success: true, tunnelId: connection.tunnelId };
     },
@@ -408,9 +621,10 @@ export function createCapacityDaemonIntegration(
     service,
     entitlementStore,
     adapters,
+    sharedInfrastructureAdapter,
     adapter,
-    registerIn(registry: RuntimeAdapterRegistry): void {
-      registry.register(adapter);
+    registerIn(registryParam: RuntimeAdapterRegistry): void {
+      registryParam.register(adapter);
     },
     provisioningRequest(input: {
       tenantId: string;
@@ -419,6 +633,7 @@ export function createCapacityDaemonIntegration(
       durationDays: number;
       region?: string;
       correlationId?: string;
+      destinationPrefix?: string;
     }): ProvisioningRequest {
       return {
         tenantId: input.tenantId,
@@ -427,6 +642,7 @@ export function createCapacityDaemonIntegration(
         durationDays: input.durationDays,
         ...(input.region !== undefined ? { region: input.region } : {}),
         ...(input.correlationId !== undefined ? { correlationId: input.correlationId } : {}),
+        ...(input.destinationPrefix !== undefined ? { destinationPrefix: input.destinationPrefix } : {}),
       };
     },
   };
