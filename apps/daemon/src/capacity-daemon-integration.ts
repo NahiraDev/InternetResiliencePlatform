@@ -418,9 +418,19 @@ export function createCapacityDaemonIntegration(
       fleetManager,
       verifyEgress: async (_context: SharedInfrastructureVerificationContext): Promise<VerificationResult> => {
         // The SharedInfrastructureAdapter's verifyEgress receives a verification context with the
-        // tunnel config, gateway, offer and allocation. Delegate to the host's destination
-        // verifier using the gateway ID and remote endpoint host.
-        const destinationHost = _context.tunnelConfig.remoteEndpoint.host;
+        // tunnel config, gateway, offer and allocation. The external destination is the
+        // requested destinationPrefix, NOT the tunnel peer endpoint (remoteEndpoint.host).
+        // Tunnel-peer reachability is checked at tunnel establishment; external egress
+        // verification must prove the requested destination is reachable through the tunnel.
+        const destinationPrefix = _context.tunnelConfig.parameters.destinationPrefix as string | undefined;
+        if (!destinationPrefix) {
+          return {
+            verified: false,
+            egressVerified: false,
+            verifiedAt: new Date().toISOString(),
+            failureReason: 'no destinationPrefix in tunnel config; cannot verify external egress',
+          };
+        }
         if (!networkControlPlane.verifyDestination) {
           return {
             verified: false,
@@ -430,7 +440,7 @@ export function createCapacityDaemonIntegration(
           };
         }
         const outcome = await networkControlPlane.verifyDestination(
-          parseDestination(destinationHost),
+          parseDestination(destinationPrefix),
           createRuntimeContext({
             runtimeId,
             correlationId: _context.acquisitionId,

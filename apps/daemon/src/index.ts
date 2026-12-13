@@ -69,6 +69,7 @@ import {
   InMemoryGatewayFleetManager,
   InMemoryGatewayRegistry,
 } from '@irp/gateway-registry';
+import type { GatewayRegistrySelectionPlane } from '@irp/resilience-runtime';
 
 const execFileAsync = promisify(execFile);
 
@@ -163,12 +164,19 @@ export class RuntimeDaemonHost {
   /** The configured tunnel; absent when none is configured. */
   readonly tunnelPlane = this.linuxPlane?.wireGuard?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
-  /** Canonical gateway registry — no second inventory is maintained. */
-  readonly gatewayRegistry: GatewayRegistry = new InMemoryGatewayRegistry();
+  /**
+   * Canonical gateway registry — no second inventory is maintained.
+   * Reuses the registry from the gateway selection plane, which is the canonical
+   * source of gateway metadata. If gateway selection is not configured, falls back
+   * to an empty registry (provisioning will fail closed at acquisition).
+   */
+  readonly gatewayRegistry: GatewayRegistry =
+    this.gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry();
   /** Canonical fleet manager for live capacity checks and reservations. */
-  readonly gatewayFleetManager: GatewayFleetManager = new InMemoryGatewayFleetManager(
-    this.gatewayRegistry,
-  );
+  readonly gatewayFleetManager: GatewayFleetManager =
+    this.gatewaySelection?.gatewayFleetManager ?? new InMemoryGatewayFleetManager(
+      this.gatewayRegistry,
+    );
   /**
    * Authorized gateway IDs for shared-infrastructure acquisition. Parsed from
    * IRP_GATEWAY_TRUSTED_SOURCE_IDS. Empty means no authorized gateway; provisioning
@@ -297,14 +305,19 @@ export class RuntimeDaemonHost {
   constructor(config: Partial<RuntimeSchedulerConfig> = {}) {
     // Initialize capacity-provisioning integration after the runtime composition exists,
     // so it can access the real PrivilegedMutationBoundary for decision-epoch fencing.
+    // Reuse the canonical gateway registry and fleet manager from the gateway selection plane.
+    const gatewaySelection = this.gatewaySelection as GatewayRegistrySelectionPlane | undefined;
+    const gatewayRegistry = gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry();
+    const gatewayFleetManager = gatewaySelection?.gatewayFleetManager ?? new InMemoryGatewayFleetManager(gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry());
+
     this.capacityIntegration = createCapacityDaemonIntegration({
       tunnelPlane: this.tunnelPlane ?? undefined,
       routing: this.routing,
       networkControlPlane: this.networkControlPlane,
       gatewaySelection: this.gatewaySelection ?? undefined,
       stateDirectory: this.stateDirectory ?? undefined,
-      registry: this.gatewayRegistry,
-      fleetManager: this.gatewayFleetManager,
+      registry: gatewayRegistry,
+      fleetManager: gatewayFleetManager,
       authorizedGatewayIds: this.authorizedGatewayIds,
       runtimeId: 'daemon-capacity',
       netns: undefined,
