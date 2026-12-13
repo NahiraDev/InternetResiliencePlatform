@@ -98,6 +98,14 @@ export function usageLedgerEntryFromCounterSnapshots(
   return entry;
 }
 
+/**
+ * Returns true when a session is in a terminal state and should not be selected
+ * for verification, rollback, or re-provisioning.
+ */
+function isTerminalSessionState(state: ProvisioningState): boolean {
+  return state === 'RELEASED' || state === 'FAILED' || state === 'EXPIRED' || state === 'REVOKED';
+}
+
 export type ProvisioningState =
   | 'REQUESTED'
   | 'AUTHORIZED'
@@ -209,6 +217,7 @@ export interface UsageLedgerStore {
 export interface ProvisioningSessionStore {
   get(sessionId: string): Promise<ProvisioningSession | undefined>;
   put(session: ProvisioningSession): Promise<void>;
+  findByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined>;
 }
 
 export interface CapacityProvisioningDependencies {
@@ -253,6 +262,8 @@ export class CapacityProvisioningService {
   private readonly usageInFlight = new Map<string, Promise<void>>();
   private readonly usageStopped = new Set<string>();
   private readonly pendingProvisioning = new Map<string, Promise<ProvisioningSession>>();
+  /** Completed sessions keyed by correlationId for idempotent repeat lookups. */
+  private readonly completedProvisioning = new Map<string, ProvisioningSession>();
 
   constructor(deps: CapacityProvisioningDependencies) {
     this.deps = deps;
@@ -324,6 +335,13 @@ export class CapacityProvisioningService {
     const correlationId = request.correlationId ?? `cap-${randomUUID()}`;
     const idempotencyKey = `prov-${correlationId}`;
 
+    // A previously completed session for the same correlationId is returned directly,
+    // so sequential calls with the same key are idempotent and do not duplicate allocation.
+    const completed = this.completedProvisioning.get(idempotencyKey);
+    if (completed) return completed;
+
+    // Join an in-flight operation with the same key. The get→set sequence below is
+    // synchronous (no awaits), so concurrent callers cannot race past the check.
     const existing = this.pendingProvisioning.get(idempotencyKey);
     if (existing) return existing;
 
@@ -338,7 +356,12 @@ export class CapacityProvisioningService {
       ]);
       return session;
     } finally {
-      this.pendingProvisioning.delete(idempotencyKey);
+      // Only remove from the in-flight map once the background operation has settled.
+      // On timeout we deliberately keep the entry so a concurrent caller joins the
+      // in-flight operation rather than starting a duplicate provisioning.
+      if (this.pendingProvisioning.get(idempotencyKey) === run) {
+        this.pendingProvisioning.delete(idempotencyKey);
+      }
     }
   }
 
@@ -349,7 +372,7 @@ export class CapacityProvisioningService {
   private async executeProvisioningWithIdempotency(
     request: ProvisioningRequest,
     correlationId: string,
-    _idempotencyKey: string,
+    idempotencyKey: string,
   ): Promise<ProvisioningSession> {
     const sessionId = `prov-${randomUUID()}`;
     const decisionEpoch = this.deps.getDecisionEpoch();
@@ -381,6 +404,14 @@ export class CapacityProvisioningService {
 
     const result = await this.deps.sessionStore.get(sessionId);
     if (!result) throw new Error('session was not persisted after provisioning');
+
+    // Store the completed session for idempotent repeat lookups by correlationId.
+    // Terminal sessions (ACTIVE or FAILED) are returned directly for repeat calls
+    // with the same correlationId, preventing duplicate allocation.
+    if (result.state === 'ACTIVE' || result.state === 'FAILED') {
+      this.completedProvisioning.set(correlationId, result);
+    }
+
     return result;
   }
 
@@ -733,15 +764,34 @@ export class CapacityProvisioningService {
   async rollbackProvisioning(sessionId: string): Promise<RollbackResult> {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) {
+      // No session recorded: nothing was provisioned for this session ID, so there is nothing
+      // to roll back. This is not proof that no route, tunnel or allocation remains - it means
+      // this process has no record of having created them.
       return { success: true, failures: [] };
     }
 
     // If the session never reached a mutating state, there is nothing network-facing to undo.
+    // Release any allocation that was reserved, since no tunnel or route was ever established.
     if (
       session.state === 'REQUESTED' ||
       session.state === 'AUTHORIZED' ||
       session.state === 'RESERVED'
     ) {
+      if (session.allocation) {
+        try {
+          session.allocation.status = 'released';
+          await this.deps.allocationStore.put(session.allocation);
+        } catch (allocError) {
+          const errorMsg = allocError instanceof Error ? allocError.message : String(allocError);
+          await this.transition(session, 'FAILED', `allocation-release-failed:${errorMsg}`);
+          await this.deps.sessionStore.put(session);
+          return {
+            success: false,
+            failures: [`allocation-release-failed:${errorMsg}`],
+            session,
+          };
+        }
+      }
       await this.transition(session, 'RELEASED');
       await this.deps.sessionStore.put(session);
       this.activeSessions.delete(session.sessionId);
@@ -749,7 +799,16 @@ export class CapacityProvisioningService {
     }
 
     const error = new Error(session.failureReason ?? 'rollback requested');
-    return this.performRollback(session, error);
+    const result = await this.performRollback(session, error);
+    // Persist the rollback result on the session (without the circular back-reference) so that
+    // rollback verification can confirm the exact session that was compensated.
+    session.rollbackResult = {
+      success: result.success,
+      failures: [...result.failures],
+      ...(result.session ? { session: { ...result.session } } : {}),
+    };
+    await this.deps.sessionStore.put(session);
+    return result;
   }
 
   /**
@@ -757,7 +816,12 @@ export class CapacityProvisioningService {
    */
   private async handleFailure(session: ProvisioningSession, error: Error): Promise<void> {
     const result = await this.performRollback(session, error);
-    session.rollbackResult = result;
+    // Persist rollback result without the circular back-reference (session -> result -> session).
+    session.rollbackResult = {
+      success: result.success,
+      failures: [...result.failures],
+      ...(result.session ? { session: { ...result.session } } : {}),
+    };
     await this.deps.sessionStore.put(session);
   }
 
@@ -867,16 +931,19 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Find the active session for a tenant and plan. Used by the runtime adapter for verification
-   * and rollback. Returns undefined when no matching session exists.
+   * Find the session for a tenant and plan. Queries the durable session store first, then the
+   * in-flight active sessions map. Tenant/plan equality alone must not select an arbitrary old
+   * session: the caller is responsible for disambiguating by correlationId or sessionId when
+   * multiple sessions exist for the same tenant/plan.
    */
   async getSessionByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined> {
+    // First check the durable session store so sessions survive daemon restart.
+    const stored = await this.deps.sessionStore.findByTenantAndPlan(tenantId, planId);
+    if (stored && !isTerminalSessionState(stored.state)) return stored;
+    // Fall back to in-flight sessions keyed by sessionId; scan for matching tenant/plan.
     for (const session of this.activeSessions.values()) {
-      if (session.tenantId === tenantId && session.planId === planId) return session;
+      if (session.tenantId === tenantId && session.planId === planId && !isTerminalSessionState(session.state)) return session;
     }
-    // Also check the persistent store for sessions not in the active map.
-    // Note: this is a best-effort scan; stores that support querying by tenant/plan should
-    // override this behavior.
     return undefined;
   }
 
@@ -1005,5 +1072,12 @@ export class InMemoryProvisioningSessionStore implements ProvisioningSessionStor
 
   async put(session: ProvisioningSession): Promise<void> {
     this.sessions.set(session.sessionId, { ...session });
+  }
+
+  async findByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined> {
+    for (const session of this.sessions.values()) {
+      if (session.tenantId === tenantId && session.planId === planId) return { ...session };
+    }
+    return undefined;
   }
 }

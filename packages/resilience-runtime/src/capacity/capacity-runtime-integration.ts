@@ -250,6 +250,7 @@ export function createCapacityRuntimeIntegration(
     sessionStore: {
       get: async () => undefined,
       put: async () => undefined,
+      findByTenantAndPlan: async () => undefined,
     },
     adapters,
     establishTunnel: async () => ({ success: false, tunnelId: '' }),

@@ -25,6 +25,7 @@ import type { RoutingDestination } from '@irp/routing';
 import {
   createCapacityDaemonIntegration,
   type CapacityDaemonIntegration,
+  LedgerStoreAdapter,
 } from './capacity-daemon-integration.js';
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
@@ -786,5 +787,230 @@ describe('daemon capacity-provisioning adapter verification and rollback', () =>
 
     const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
     await expect(adapter.commit!(makePlan({}), makeContext())).resolves.toBeUndefined();
+  });
+});
+
+describe('LedgerStoreAdapter usage accounting', () => {
+  // An in-memory GatewayUsageLedger for testing without touching the filesystem.
+  class TestLedger {
+    public state: { schemaVersion: number; allocations: Record<string, any>; closedBytes: Record<string, number> };
+    constructor() {
+      this.state = { schemaVersion: 1, allocations: {}, closedBytes: {} };
+    }
+    read() { return this.state; }
+    write(state: { schemaVersion: number; allocations: Record<string, any>; closedBytes: Record<string, number> }) { this.state = state; }
+  }
+
+  function makeLedgerAdapter(ledger: TestLedger) {
+    return new LedgerStoreAdapter(ledger as any);
+  }
+
+  it('accumulates cumulative bytesIn and bytesOut across entries', async () => {
+    const ledger = new TestLedger();
+    ledger.state.allocations['alloc-1'] = {
+      allocationId: 'alloc-1',
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+      recentEntries: [],
+      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      gatewayId: 'gw-1',
+      interfaceName: 'wg0',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      counterResets: 0,
+      entitlementId: 'ent-1',
+    } as any;
+
+    const adapter = makeLedgerAdapter(ledger);
+
+    await adapter.append({
+      entryId: 'e-1',
+      allocationId: 'alloc-1',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      bytesIn: 100,
+      bytesOut: 200,
+      windowMs: 60_000,
+      source: 'tunnel-counter',
+    });
+    await adapter.append({
+      entryId: 'e-2',
+      allocationId: 'alloc-1',
+      timestamp: '2026-01-01T00:02:00.000Z',
+      bytesIn: 300,
+      bytesOut: 400,
+      windowMs: 60_000,
+      source: 'tunnel-counter',
+    });
+
+    const total = await adapter.getTotalUsage('alloc-1');
+    expect(total).toEqual({ bytesIn: 400, bytesOut: 600 });
+
+    const entries = await adapter.getByAllocation('alloc-1');
+    expect(entries).toHaveLength(2);
+  });
+
+  it('is idempotent: same entryId is not applied twice', async () => {
+    const ledger = new TestLedger();
+    ledger.state.allocations['alloc-1'] = {
+      allocationId: 'alloc-1',
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+      recentEntries: [],
+      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      gatewayId: 'gw-1',
+      interfaceName: 'wg0',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      counterResets: 0,
+      entitlementId: 'ent-1',
+    } as any;
+
+    const adapter = makeLedgerAdapter(ledger);
+
+    await adapter.append({
+      entryId: 'e-1',
+      allocationId: 'alloc-1',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      bytesIn: 100,
+      bytesOut: 200,
+      windowMs: 60_000,
+      source: 'tunnel-counter',
+    });
+    // Same entryId again: must be ignored.
+    await adapter.append({
+      entryId: 'e-1',
+      allocationId: 'alloc-1',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      bytesIn: 100,
+      bytesOut: 200,
+      windowMs: 60_000,
+      source: 'tunnel-counter',
+    });
+
+    const total = await adapter.getTotalUsage('alloc-1');
+    expect(total).toEqual({ bytesIn: 100, bytesOut: 200 });
+    const entries = await adapter.getByAllocation('alloc-1');
+    expect(entries).toHaveLength(1);
+  });
+
+  it('rejects missing allocation', async () => {
+    const ledger = new TestLedger();
+    const adapter = makeLedgerAdapter(ledger);
+
+    await expect(adapter.append({
+      entryId: 'e-1',
+      allocationId: 'missing-alloc',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      bytesIn: 100,
+      bytesOut: 200,
+      windowMs: 60_000,
+      source: 'tunnel-counter',
+    })).rejects.toThrow(/no usage allocation/);
+  });
+
+  it('rejects invalid counter snapshot (negative bytes)', async () => {
+    const ledger = new TestLedger();
+    ledger.state.allocations['alloc-1'] = {
+      allocationId: 'alloc-1',
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+      recentEntries: [],
+      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      gatewayId: 'gw-1',
+      interfaceName: 'wg0',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      counterResets: 0,
+      entitlementId: 'ent-1',
+    } as any;
+
+    const adapter = makeLedgerAdapter(ledger);
+
+    await expect(adapter.append({
+      entryId: 'e-1',
+      allocationId: 'alloc-1',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      bytesIn: -1,
+      bytesOut: 200,
+      windowMs: 60_000,
+      source: 'tunnel-counter',
+    })).rejects.toThrow(/bytesIn/);
+  });
+
+  it('rejects invalid counter snapshot (unsafe bytes)', async () => {
+    const ledger = new TestLedger();
+    ledger.state.allocations['alloc-1'] = {
+      allocationId: 'alloc-1',
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+      recentEntries: [],
+      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      gatewayId: 'gw-1',
+      interfaceName: 'wg0',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      counterResets: 0,
+      entitlementId: 'ent-1',
+    } as any;
+
+    const adapter = makeLedgerAdapter(ledger);
+
+    await expect(adapter.append({
+      entryId: 'e-1',
+      allocationId: 'alloc-1',
+      timestamp: '2026-01-01T00:01:00.000Z',
+      bytesIn: Number.MAX_SAFE_INTEGER + 1,
+      bytesOut: 200,
+      windowMs: 60_000,
+      source: 'tunnel-counter',
+    })).rejects.toThrow(/bytesIn/);
+  });
+});
+
+describe('rollback RESERVED session releases allocation', () => {
+  it('releases a reserved allocation on rollbackProvisioning', async () => {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    });
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+
+    setupProvisioning(integration);
+
+    // Insert a RESERVED session directly into the session store with an allocation.
+    const session: any = {
+      sessionId: 'sess-reserved',
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      state: 'RESERVED',
+      allocation: {
+        allocationId: 'alloc-reserved',
+        status: 'reserved',
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      correlationId: 'corr-reserved',
+      decisionEpoch: 1,
+    };
+    await integration.service.getSession('sess-reserved'); // ensure store exists
+    await (integration.service as any).deps.sessionStore.put(session);
+
+    // Also put the allocation in the allocation store.
+    await (integration.service as any).deps.allocationStore.put(session.allocation);
+
+    const result = await (integration.service as any).rollbackProvisioning('sess-reserved');
+    expect(result.success).toBe(true);
+
+    // The allocation should now be released.
+    const alloc = await (integration.service as any).deps.allocationStore.get('alloc-reserved');
+    expect(alloc.status).toBe('released');
   });
 });

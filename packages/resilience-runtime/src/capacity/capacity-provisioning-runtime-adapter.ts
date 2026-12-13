@@ -225,6 +225,25 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
       return createAdapterExecution(plan, context, context.mode !== 'live', 'failed');
     }
 
+    // Rollback is a privileged live mutation. Simulation and safe modes must not perform live
+    // teardown of routes or tunnels. Fail closed instead.
+    if (context.mode !== 'live') {
+      return deepFreeze({
+        id: nextId('exec'),
+        schemaVersion: 1,
+        createdAt: nowIso(),
+        correlationId: context.correlationId,
+        source: 'resilience-runtime',
+        metadata: {},
+        status: 'failed',
+        simulated: true,
+        actionId: plan.selectedAction.id,
+        beforeState: { mode: context.mode },
+        afterState: { applied: false },
+        error: `rollback is not available in ${context.mode} mode; live mutation required`,
+      });
+    }
+
     // Find the session for this tenant/plan. Rollback must remove the route before tearing down
     // the tunnel, then release acquisition and allocation, each independently. A failed or
     // unconfirmed cleanup step is a rollback failure, never reported as success.
@@ -289,7 +308,8 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     const session = await this.service.getSessionByTenantAndPlan(request.tenantId, request.planId);
     if (!session) {
       // No session recorded: nothing was provisioned for this tenant/plan, so there is nothing
-      // to verify as rolled back.
+      // to verify as rolled back. This is not proof that no route, tunnel or allocation remains;
+      // it only means this process has no record of having created them.
       return createAdapterVerification(plan, _context, 'success');
     }
 
@@ -305,9 +325,7 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     // Rollback is verified only when the persisted rollback result confirms the exact session
     // was compensated and all cleanup succeeded. Never interpret a missing session as proof that
     // no network mutation remains.
-    const verified =
-      session.state === 'RELEASED' ||
-      (session.rollbackResult !== undefined && session.rollbackResult.success === true);
+    const verified = session.state === 'RELEASED' || (session.rollbackResult !== undefined && session.rollbackResult.success === true);
     return createAdapterVerification(plan, _context, verified ? 'success' : 'failed');
   }
 }

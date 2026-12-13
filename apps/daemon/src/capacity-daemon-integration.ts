@@ -42,6 +42,7 @@ import {
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
 import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
 import { createLinuxDestinationVerifier } from '@irp/linux-client';
+import { createLinuxHttpsDestinationVerifier, type LinuxHttpsDestinationProbeOptions } from '@irp/linux-client';
 import {
   type RoutePlan,
   type Route,
@@ -218,8 +219,13 @@ function buildTunnelRoutePlan(
 /**
  * Adapts GatewayUsageLedger to UsageLedgerStore. GatewayUsageLedger uses read/write semantics
  * over a plain GatewayUsageState; UsageLedgerStore uses append/getByAllocation/getTotalUsage.
+ *
+ * Every append is validated against the durable ledger state: missing allocations are rejected,
+ * invalid counter snapshots are rejected, duplicate entryIds are idempotently ignored, and
+ * cumulative bytesIn/bytesOut are updated atomically with the ledger write. Usage is never
+ * silently dropped; a failed write throws so the caller cannot mistake a no-op for success.
  */
-class LedgerStoreAdapter {
+export class LedgerStoreAdapter {
   constructor(private readonly ledger: GatewayUsageLedger) {}
 
   async append(entry: {
@@ -233,27 +239,52 @@ class LedgerStoreAdapter {
   }): Promise<void> {
     const state = this.ledger.read();
     const allocation = state.allocations[entry.allocationId];
-    if (!allocation) return;
+    if (!allocation) {
+      throw new Error(`no usage allocation ${entry.allocationId}; cannot append usage entry`);
+    }
+    if (!Number.isSafeInteger(entry.bytesIn) || entry.bytesIn < 0) {
+      throw new Error(`invalid bytesIn ${entry.bytesIn} for entry ${entry.entryId}`);
+    }
+    if (!Number.isSafeInteger(entry.bytesOut) || entry.bytesOut < 0) {
+      throw new Error(`invalid bytesOut ${entry.bytesOut} for entry ${entry.entryId}`);
+    }
+    if (!Number.isFinite(Date.parse(entry.timestamp))) {
+      throw new Error(`invalid timestamp ${entry.timestamp} for entry ${entry.entryId}`);
+    }
+    if (entry.windowMs <= 0) {
+      throw new Error(`invalid windowMs ${entry.windowMs} for entry ${entry.entryId}`);
+    }
+
+    // Idempotent: the same entryId is never applied twice.
     const existing = allocation.recentEntries.find((e) => e.entryId === entry.entryId);
     if (existing) return;
+
+    const ledgerEntry = {
+      entryId: entry.entryId,
+      allocationId: entry.allocationId,
+      timestamp: entry.timestamp,
+      bytesIn: entry.bytesIn,
+      bytesOut: entry.bytesOut,
+      windowMs: entry.windowMs,
+      source: entry.source,
+    };
+
     const next = {
       ...state,
       allocations: {
         ...state.allocations,
         [entry.allocationId]: {
           ...allocation,
-          recentEntries: [
-            ...allocation.recentEntries,
-            {
-              entryId: entry.entryId,
-              allocationId: entry.allocationId,
-              timestamp: entry.timestamp,
-              bytesIn: entry.bytesIn,
-              bytesOut: entry.bytesOut,
-              windowMs: entry.windowMs,
-              source: entry.source as 'tunnel-counter' | 'flow-accounting' | 'provider-report',
-            },
-          ].slice(-20),
+          bytesIn: allocation.bytesIn + entry.bytesIn,
+          bytesOut: allocation.bytesOut + entry.bytesOut,
+          samples: allocation.samples + 1,
+          lastSnapshot: {
+            bytesIn: entry.bytesIn,
+            bytesOut: entry.bytesOut,
+            measuredAt: entry.timestamp,
+            source: entry.source,
+          },
+          recentEntries: [...allocation.recentEntries, ledgerEntry].slice(-20),
         },
       },
     };
@@ -288,7 +319,9 @@ class LedgerStoreAdapter {
   async getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }> {
     const state = this.ledger.read();
     const allocation = state.allocations[allocationId];
-    if (!allocation) return { bytesIn: 0, bytesOut: 0 };
+    if (!allocation) {
+      throw new Error(`no usage allocation ${allocationId}; cannot report totals`);
+    }
     return { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut };
   }
 }
@@ -502,6 +535,8 @@ export function createCapacityDaemonIntegration(
   }
 
   // Adapt GatewayUsageLedger to UsageLedgerStore when a durable ledger is available.
+  // When no durable ledger exists, usage metering cannot record entries, so provisioning
+  // fails closed rather than silently accepting traffic without metering.
   const usageLedgerStore = usageLedger
     ? new LedgerStoreAdapter(usageLedger)
     : {
@@ -514,7 +549,9 @@ export function createCapacityDaemonIntegration(
           readonly windowMs: number;
           readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
         }): Promise<void> => {
-          // No durable ledger available; usage metering cannot record entries.
+          throw new Error(
+            'no durable usage ledger available; provisioning cannot record usage and must fail closed',
+          );
         },
         getByAllocation: async (): Promise<
           Array<{
@@ -527,10 +564,14 @@ export function createCapacityDaemonIntegration(
             readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
           }>
         > => {
-          return [];
+          throw new Error(
+            'no durable usage ledger available; cannot report per-allocation usage',
+          );
         },
         getTotalUsage: async (): Promise<{ bytesIn: number; bytesOut: number }> => {
-          return { bytesIn: 0, bytesOut: 0 };
+          throw new Error(
+            'no durable usage ledger available; cannot report total usage',
+          );
         },
       };
 
@@ -651,27 +692,25 @@ export function createCapacityDaemonIntegration(
         };
       }
 
-      // The interface-bound probe supports IPv4/IPv6 IP literals only. A hostname or CIDR cannot
-      // be bound to a single interface through SO_BINDTODEVICE without first resolving it, which
-      // would itself touch DNS state. Fail closed rather than probing an unspecified path.
-      if (parsedDestination.kind !== 'ip' || parsedDestination.value === undefined) {
-        return {
-          verified: false,
-          egressVerified: false,
-          verifiedAt: new Date().toISOString(),
-          failureReason: `destination ${destination} is not an IP literal; tunnel-bound verification requires an IP destination`,
-        };
-      }
-
-      const probe = createLinuxDestinationVerifier({
+      // HTTPS destination verification bound to the actual tunnel interface via SO_BINDTODEVICE.
+      // The probe resolves hostnames through the system DNS resolver, passes the resolved IP to
+      // curl via --resolve (preserving the original hostname for SNI and the Host header), and
+      // binds the socket to the named interface. CIDRs are probed at a usable host address within
+      // the prefix. Certificate validation, SNI and an HTTP response are all required; only
+      // `reachable` counts as verified egress. There is no silent fallback to an unbound
+      // connection.
+      const probeOptions: LinuxHttpsDestinationProbeOptions = {
         port: parsedDestination.port ?? 443,
         interfaceName,
+        path: '/',
         ...(netns !== undefined ? { netns } : {}),
-      });
-      const outcome = await probe(parsedDestination, context);
+      };
+      const httpsVerify = createLinuxHttpsDestinationVerifier(probeOptions);
+      const outcome = await httpsVerify(parsedDestination, context);
+
       // Fail closed: only a proven `reachable` result through the bound interface counts as
-      // verified egress. `degraded` (service refused), `failed`, `unknown` all mean egress is
-      // not proven through the intended path.
+      // verified egress. `degraded` (non-2xx), `failed` (TLS/connection), `unknown` (probe
+      // could not run) all mean egress is not proven through the intended path.
       return {
         verified: outcome.status === 'reachable',
         egressVerified: outcome.status === 'reachable',

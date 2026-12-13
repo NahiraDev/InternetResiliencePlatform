@@ -645,6 +645,7 @@ export * from './route-journal.js';
 export * from './linux-network-control-plane.js';
 export * from './linux-route-executor.js';
 export * from './linux-destination-probe.js';
+export { createLinuxHttpsDestinationVerifier, type LinuxHttpsDestinationProbeOptions, type HttpsProbeOutcome, type HttpsProbeResult } from './linux-https-destination-probe.js';
 export * from './linux-uplink-failover.js';
 export * from './linux-gateway-selection.js';
 

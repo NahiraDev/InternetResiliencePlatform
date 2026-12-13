@@ -305,19 +305,17 @@ export class RuntimeDaemonHost {
   constructor(config: Partial<RuntimeSchedulerConfig> = {}) {
     // Initialize capacity-provisioning integration after the runtime composition exists,
     // so it can access the real PrivilegedMutationBoundary for decision-epoch fencing.
-    // Reuse the canonical gateway registry and fleet manager from the gateway selection plane.
-    const gatewaySelection = this.gatewaySelection as GatewayRegistrySelectionPlane | undefined;
-    const gatewayRegistry = gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry();
-    const gatewayFleetManager = gatewaySelection?.gatewayFleetManager ?? new InMemoryGatewayFleetManager(gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry());
-
+    // Reuse the canonical gateway registry and fleet manager from the gateway selection plane
+    // (this.gatewayRegistry / this.gatewayFleetManager). Never create a second registry
+    // when one already exists.
     this.capacityIntegration = createCapacityDaemonIntegration({
       tunnelPlane: this.tunnelPlane ?? undefined,
       routing: this.routing,
       networkControlPlane: this.networkControlPlane,
       gatewaySelection: this.gatewaySelection ?? undefined,
       stateDirectory: this.stateDirectory ?? undefined,
-      registry: gatewayRegistry,
-      fleetManager: gatewayFleetManager,
+      registry: this.gatewayRegistry,
+      fleetManager: this.gatewayFleetManager,
       authorizedGatewayIds: this.authorizedGatewayIds,
       runtimeId: 'daemon-capacity',
       netns: undefined,

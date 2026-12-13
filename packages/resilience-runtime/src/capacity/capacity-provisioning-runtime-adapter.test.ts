@@ -83,6 +83,12 @@ function makeSessionStore() {
   return {
     get: async (sessionId: string) => sessions.get(sessionId),
     put: async (session: ProvisioningSession) => { sessions.set(session.sessionId, { ...session }); },
+    findByTenantAndPlan: async (tenantId: string, planId: string) => {
+      for (const session of sessions.values()) {
+        if (session.tenantId === tenantId && session.planId === planId) return { ...session };
+      }
+      return undefined;
+    },
     sessions,
   };
 }
@@ -538,6 +544,39 @@ describe('idempotency through the service (no recursive transactionEngine.execut
     const second = await adapter.execute(plan, makeContext());
     expect(second.status).toBe('success');
     expect(transactionEngine.execute).not.toHaveBeenCalled();
+  });
+
+  it('concurrent calls with the same correlationId create a single session', async () => {
+    const sessionStore = makeSessionStore();
+    const service = makeService({ sessionStore });
+    const transactionEngine = { execute: vi.fn() } as unknown as ActionTransactionEngine;
+    const adapter = new CapacityProvisioningRuntimeAdapter({ service, transactionEngine, runtimeId: 'test' });
+
+    const plan = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+      correlationId: 'corr-concurrent',
+    });
+
+    // Launch both calls concurrently. Only one session and one tunnel should be created.
+    const [first, second] = await Promise.all([
+      adapter.execute(plan, makeContext()),
+      adapter.execute(plan, makeContext()),
+    ]);
+
+    expect(first.status).toBe('success');
+    expect(second.status).toBe('success');
+    expect(transactionEngine.execute).not.toHaveBeenCalled();
+
+    // Both executions should reference the same session (single provisioning).
+    const firstState = first.afterState as { sessionId?: string; tunnelId?: string };
+    const secondState = second.afterState as { sessionId?: string; tunnelId?: string };
+    expect(firstState.sessionId).toBe(secondState.sessionId);
+    expect(firstState.tunnelId).toBe(secondState.tunnelId);
   });
 
   it('treats different correlationIds as distinct sessions', async () => {
