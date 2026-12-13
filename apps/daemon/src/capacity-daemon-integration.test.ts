@@ -19,7 +19,9 @@ import {
   type ActionPlan,
   type ActionExecution,
   type UsageCounterReader,
+  type CanonicalDestinationOutcome,
 } from '@irp/resilience-runtime';
+import type { RoutingDestination } from '@irp/routing';
 import {
   createCapacityDaemonIntegration,
   type CapacityDaemonIntegration,
@@ -328,6 +330,10 @@ describe('daemon capacity-provisioning adapter registration', () => {
       netns: undefined,
       authorizedGatewayIds: [],
       usageCounterReader: makeUsageCounterReader(),
+      customDestinationProbe: async () => ({
+        status: 'reachable' as const,
+        latencyMs: 5,
+      }),
     });
 
     const registry = new RuntimeAdapterRegistry();
@@ -394,8 +400,12 @@ describe('daemon capacity-provisioning lifecycle', () => {
   let tunnelPlane!: TunnelControlPlaneStub;
   let networkControlPlane!: NetworkControlPlaneStub;
   let routing!: RoutingEngineStub;
+  // Mutable probe impl so individual lifecycle tests can make egress verification fail or be absent.
+  let customDestinationProbeImpl: (destination: RoutingDestination, context: RuntimeContext) => Promise<CanonicalDestinationOutcome> =
+    async () => ({ status: 'reachable' as const, latencyMs: 5 });
 
   beforeEach(() => {
+    customDestinationProbeImpl = async () => ({ status: 'reachable' as const, latencyMs: 5 });
     tunnelPlane = makeTunnelControlPlane();
     networkControlPlane = makeNetworkControlPlane();
     routing = makeRoutingEngine();
@@ -409,6 +419,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
       netns: undefined,
       authorizedGatewayIds: [],
       usageCounterReader: makeUsageCounterReader(),
+      customDestinationProbe: async (destination, context) => customDestinationProbeImpl(destination, context),
     });
     registry = new RuntimeAdapterRegistry();
     integration.registerIn(registry);
@@ -501,10 +512,10 @@ describe('daemon capacity-provisioning lifecycle', () => {
 
   it('fails closed when egress verification fails', async () => {
     setupProvisioning(integration);
-    networkControlPlane.verifyDestinationResult = {
-      status: 'failed',
+    customDestinationProbeImpl = async () => ({
+      status: 'failed' as const,
       reason: 'destination unreachable',
-    };
+    });
 
     const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
     const result = await adapter.execute(
@@ -525,17 +536,10 @@ describe('daemon capacity-provisioning lifecycle', () => {
 
   it('fails closed when no external destination verifier is configured', async () => {
     setupProvisioning(integration);
-    // Remove the verifier so external egress cannot be proven
-    type NcpWithOptionalVerify = {
-      verifyDestination?: ((destination: unknown, context: unknown) => Promise<{
-        status: 'reachable' | 'failed' | 'unknown';
-        reason?: string;
-        latencyMs?: number;
-      }>) | undefined;
-    };
-    const ncp = networkControlPlane as NcpWithOptionalVerify;
-    const origVerify = ncp.verifyDestination;
-    ncp.verifyDestination = undefined;
+    customDestinationProbeImpl = async () => ({
+      status: 'unknown' as const,
+      reason: 'no destination verifier configured',
+    });
 
     const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
     const result = await adapter.execute(
@@ -552,9 +556,6 @@ describe('daemon capacity-provisioning lifecycle', () => {
 
     expect(result.status).toBe('failed');
     expect(result.error).toContain('no destination verifier configured');
-
-    // Restore
-    ncp.verifyDestination = origVerify;
   });
 
   it('fails closed when no entitlement exists', async () => {

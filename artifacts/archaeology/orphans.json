@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
+  "generatedAt": "06a66f7243a82a4fbff370dba3a079d9a172b87b3ca8a7d7cf5fe3b88fe17ca1",
   "vitestIncludeGlobs": [
     "packages/resilience-runtime/tests/**/*.test.ts",
     "packages/resilience-runtime/tests/**/*.integration.test.ts"
@@ -234,21 +234,6 @@
       "symbol": "GENESIS_HASH",
       "kind": "const",
       "declaredIn": "packages/resilience-runtime/src/governance/immutable-history.ts"
-    },
-    {
-      "symbol": "InMemoryAllocationStore",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
-    },
-    {
-      "symbol": "InMemoryEntitlementStore",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
-    },
-    {
-      "symbol": "InMemoryProvisioningSessionStore",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
     },
     {
       "symbol": "InMemoryUsageLedgerStore",
@@ -1092,7 +1077,7 @@
   "summary": {
     "orphanTests": 6,
     "orphanModules": 9,
-    "orphanExports": 59,
+    "orphanExports": 56,
     "duplicateContracts": 108,
     "unreferencedPersistenceModels": 0
   }

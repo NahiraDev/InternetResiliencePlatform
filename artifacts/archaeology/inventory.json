@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
+  "generatedAt": "06a66f7243a82a4fbff370dba3a079d9a172b87b3ca8a7d7cf5fe3b88fe17ca1",
   "packages": [
     {
       "group": "apps",
@@ -187,6 +187,7 @@
         "@irp/config",
         "@irp/connectivity",
         "@irp/core",
+        "@irp/gateway-registry",
         "@irp/linux-client",
         "@irp/logger",
         "@irp/network",
@@ -197,8 +198,8 @@
         "@irp/security",
         "@irp/tunnel"
       ],
-      "sourceFiles": 23,
-      "testFiles": 14,
+      "sourceFiles": 25,
+      "testFiles": 15,
       "hasTests": true
     },
     {

@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
+  "generatedAt": "06a66f7243a82a4fbff370dba3a079d9a172b87b3ca8a7d7cf5fe3b88fe17ca1",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
       "composesCanonicalRuntime": true,
       "constructsRuntimeDirectly": false,
-      "reachesSafetyKernel": false,
+      "reachesSafetyKernel": true,
       "reachesVerification": true
     },
     {
@@ -46,6 +46,14 @@
   "verificationSites": [
     {
       "marker": "destination-verification",
+      "path": "apps/daemon/src/capacity-daemon-integration.test.ts"
+    },
+    {
+      "marker": "destination-verification",
+      "path": "apps/daemon/src/capacity-daemon-integration.ts"
+    },
+    {
+      "marker": "destination-verification",
       "path": "apps/daemon/src/index.ts"
     },
     {
@@ -67,6 +75,10 @@
     {
       "marker": "postcondition-check",
       "path": "apps/daemon/src/auto-optimization-host.test.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "apps/daemon/src/capacity-daemon-integration.test.ts"
     },
     {
       "marker": "postcondition-check",
@@ -136,7 +148,7 @@
   "summary": {
     "entrypoints": 2,
     "mutationSites": 6,
-    "verificationSites": 22,
+    "verificationSites": 25,
     "everyEntrypointComposesCanonically": true,
     "noDirectRuntimeConstruction": true
   }

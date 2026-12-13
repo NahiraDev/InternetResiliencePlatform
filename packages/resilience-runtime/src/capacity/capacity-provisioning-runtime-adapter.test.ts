@@ -170,6 +170,8 @@ function makeService(stubs: {
     adapters,
     establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1' }),
     installRoute: async () => true,
+    rollbackRoute: async () => true,
+    teardownTunnel: async () => true,
     verifyEgress: async () => ({ verified: true, egressVerified: true, measuredThroughputMbps: 10, latencyMs: 5, verifiedAt: new Date().toISOString() }),
     usageCounterReader: {
       read: async () => ({ bytesIn: 1000, bytesOut: 2000, measuredAt: new Date().toISOString(), source: 'tunnel-counter' }),
@@ -315,7 +317,7 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
     expect(result.error).toBeDefined();
   });
 
-  it('supports simulation mode', async () => {
+  it('fails closed in simulation mode: no acquisition, tunnel, route or usage mutation', async () => {
     const sessionStore = makeSessionStore();
     const service = makeService({ sessionStore });
     const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
@@ -330,8 +332,33 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
     });
     const result = await adapter.execute(plan, makeContext({ mode: 'simulation' }));
 
-    expect(result.status).toBe('success');
+    expect(result.status).toBe('failed');
     expect(result.simulated).toBe(true);
+    expect(result.error).toContain('not available in simulation mode');
+
+    // No session may have been created by a simulation-mode call.
+    const session = await service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+    expect(session).toBeUndefined();
+  });
+
+  it('fails closed in safe mode', async () => {
+    const sessionStore = makeSessionStore();
+    const service = makeService({ sessionStore });
+    const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
+
+    const plan = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+    });
+    const result = await adapter.execute(plan, makeContext({ mode: 'safe' }));
+
+    expect(result.status).toBe('failed');
+    expect(result.simulated).toBe(true);
+    expect(result.error).toContain('not available in safe mode');
   });
 });
 
@@ -485,26 +512,12 @@ describe('createCapacityProvisioningRuntimeAdapter', () => {
   });
 });
 
-describe('idempotency through ActionTransactionEngine', () => {
-  it('returns duplicate execution for the same idempotency key', async () => {
+describe('idempotency through the service (no recursive transactionEngine.execute)', () => {
+  it('does not call transactionEngine.execute from the adapter (no recursion)', async () => {
     const sessionStore = makeSessionStore();
     const service = makeService({ sessionStore });
     const transactionEngine = {
-      execute: vi.fn(async (_plan: ActionPlan, _context: RuntimeContext, _idempotencyKey: string) => {
-        return {
-          id: 'exec-dup',
-          schemaVersion: 1,
-          createdAt: new Date().toISOString(),
-          correlationId: 'corr-1',
-          source: 'test',
-          metadata: {},
-          status: 'duplicate',
-          simulated: false,
-          actionId: 'action-1',
-          beforeState: { mode: 'live' },
-          afterState: { applied: true, duplicate: true },
-        } as ActionExecution;
-      }),
+      execute: vi.fn(),
     } as unknown as ActionTransactionEngine;
     const adapter = new CapacityProvisioningRuntimeAdapter({ service, transactionEngine, runtimeId: 'test' });
 
@@ -515,15 +528,45 @@ describe('idempotency through ActionTransactionEngine', () => {
       durationDays: 7,
       region: 'us',
       destinationPrefix: '198.51.100.0/24',
+      correlationId: 'corr-idempotent',
     });
-    const result = await adapter.execute(plan, makeContext());
+    const first = await adapter.execute(plan, makeContext());
+    expect(first.status).toBe('success');
 
-    expect(result.status).toBe('duplicate');
-    expect(transactionEngine.execute).toHaveBeenCalledWith(
-      plan,
-      expect.anything(),
-      `prov-plan-1`,
-    );
+    // A second call with the same correlationId is idempotent through the service's in-flight
+    // provisioning map, not through a recursive transactionEngine.execute call.
+    const second = await adapter.execute(plan, makeContext());
+    expect(second.status).toBe('success');
+    expect(transactionEngine.execute).not.toHaveBeenCalled();
+  });
+
+  it('treats different correlationIds as distinct sessions', async () => {
+    const sessionStore = makeSessionStore();
+    const service = makeService({ sessionStore });
+    const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
+
+    const planA = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+      correlationId: 'corr-a',
+    });
+    const planB = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+      correlationId: 'corr-b',
+    });
+    const resultA = await adapter.execute(planA, makeContext());
+    const resultB = await adapter.execute(planB, makeContext());
+    expect(resultA.status).toBe('success');
+    expect(resultB.status).toBe('success');
   });
 });
 

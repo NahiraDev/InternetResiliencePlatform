@@ -20,11 +20,13 @@ import {
   type ProvisioningRequest,
   type UsageCounterReader,
   type RuntimeAdapterRegistry,
+  type RuntimeContext,
   type CanonicalNetworkControlPlane,
   type CanonicalTunnelControlPlane,
   type GatewayRegistrySelectionPlane,
   type EntitlementStore,
   type CapacityProvisioningDependencies,
+  type CanonicalDestinationOutcome,
   InMemoryEntitlementStore,
   InMemoryAllocationStore,
   InMemoryProvisioningSessionStore,
@@ -39,9 +41,11 @@ import {
 } from '@irp/gateway-registry';
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
 import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
+import { createLinuxDestinationVerifier } from '@irp/linux-client';
 import {
   type RoutePlan,
   type Route,
+  type RoutingDestination,
   parseDestination,
   type RoutingEngine,
 } from '@irp/routing';
@@ -290,19 +294,31 @@ class LedgerStoreAdapter {
 }
 
 /**
- * Adapts GatewayInterfaceCounterReader to UsageCounterReader. Both read cumulative byte
- * counters from a real tunnel interface/provider; the parameter name differs (interfaceName
- * vs tunnelId) but the semantics are identical.
+ * Reads cumulative byte counters from the actual kernel tunnel interface.
+ *
+ * Maintains the validated `tunnelId -> actual tunnel interface name` mapping obtained from the
+ * tunnel control-plane result (authoritative tunnel record). The interface name is never inferred
+ * from a tunnel ID. A missing mapping fails closed: byte counters are never read from an
+ * unspecified host interface.
  */
-class CounterReaderAdapter implements UsageCounterReader {
-  constructor(private readonly reader: ReturnType<typeof createLinuxInterfaceCounterReader>) {}
+class TunnelBoundCounterReader implements UsageCounterReader {
+  constructor(
+    private readonly reader: ReturnType<typeof createLinuxInterfaceCounterReader>,
+    private readonly resolveInterfaceName: (tunnelId: string) => string | undefined,
+  ) {}
   async read(tunnelId: string): Promise<{
     readonly bytesIn: number;
     readonly bytesOut: number;
     readonly measuredAt: string;
     readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
   }> {
-    return this.reader.read(tunnelId);
+    const interfaceName = this.resolveInterfaceName(tunnelId);
+    if (!interfaceName) {
+      throw new Error(
+        `no interface name recorded for tunnel ${tunnelId}; byte counters cannot be read from an unspecified interface`,
+      );
+    }
+    return this.reader.read(interfaceName);
   }
 }
 
@@ -328,6 +344,15 @@ export interface CapacityDaemonIntegrationConfig {
   readonly authorizedGatewayIds: readonly string[];
   /** Optional custom usage counter reader (for testing). Defaults to Linux interface counters. */
   readonly usageCounterReader?: UsageCounterReader;
+  /**
+   * Optional custom destination probe (for testing). Defaults to a tunnel-interface-bound
+   * `createLinuxDestinationVerifier` that proves the requested destination was reached through
+   * the provisioned tunnel interface, not merely some host route.
+   */
+  readonly customDestinationProbe?: (
+    destination: RoutingDestination,
+    context: RuntimeContext,
+  ) => Promise<CanonicalDestinationOutcome>;
   /** The canonical gateway registry (no second inventory is maintained). */
   readonly registry?: GatewayRegistry;
   /** The canonical fleet manager used for live capacity checks and reservations. */
@@ -393,6 +418,7 @@ export function createCapacityDaemonIntegration(
     netns,
     authorizedGatewayIds = [],
     usageCounterReader: customCounterReader,
+    customDestinationProbe,
     registry,
     fleetManager,
     mutationBoundary,
@@ -511,9 +537,17 @@ export function createCapacityDaemonIntegration(
   const sessionStore = new InMemoryProvisioningSessionStore();
 
   const counterReader = customCounterReader ?? createLinuxInterfaceCounterReader(netns);
+  const resolveInterfaceName = (tunnelId: string): string | undefined => {
+    const record = tunnelRecords.get(tunnelId);
+    const interfaceName =
+      record && typeof record.tunnelConfig.parameters.interfaceName === 'string'
+        ? record.tunnelConfig.parameters.interfaceName
+        : undefined;
+    return interfaceName;
+  };
   const usageCounterReader: UsageCounterReader = customCounterReader
     ? (customCounterReader as UsageCounterReader)
-    : new CounterReaderAdapter(counterReader);
+    : new TunnelBoundCounterReader(counterReader, resolveInterfaceName);
 
   const service = new CapacityProvisioningService({
     entitlementStore,
@@ -580,19 +614,7 @@ export function createCapacityDaemonIntegration(
       const plan = buildTunnelRoutePlan(tunnelId, interfaceName, destinationPrefix);
       return await routing.rollbackPlan(plan);
     },
-    verifyEgress: async (_tunnelId, destination) => {
-      // Verify the external destination is reachable through the canonical verifier.
-      // Tunnel-peer reachability is a separate concern (checked at tunnel establishment)
-      // and must not gate external destination verification. Do not claim external egress
-      // based only on tunnel health or peer reachability.
-      if (!networkControlPlane.verifyDestination) {
-        return {
-          verified: false,
-          egressVerified: false,
-          verifiedAt: new Date().toISOString(),
-          failureReason: 'no destination verifier configured',
-        };
-      }
+    verifyEgress: async (tunnelId, destination) => {
       const parsedDestination = parseDestination(destination);
       const context = createRuntimeContext({
         runtimeId,
@@ -601,13 +623,63 @@ export function createCapacityDaemonIntegration(
         deadline: new Date(Date.now() + 30_000).toISOString(),
         securityContext: { trusted: true, principal: runtimeId },
       });
-      const outcome = await networkControlPlane.verifyDestination(parsedDestination, context);
+
+      // Use an injected probe when available (testing), otherwise bind verification to the
+      // actual provisioned tunnel interface so the result proves the requested destination was
+      // reached through the intended path, not merely some host route. Tunnel-peer reachability
+      // is checked at tunnel establishment and must not gate external destination verification.
+      if (customDestinationProbe) {
+        const outcome = await customDestinationProbe(parsedDestination, context);
+        return {
+          verified: outcome.status === 'reachable',
+          egressVerified: outcome.status === 'reachable',
+          verifiedAt: new Date().toISOString(),
+          ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
+          ...(outcome.status !== 'reachable' ? { failureReason: outcome.reason } : {}),
+        };
+      }
+
+      // Tunnel-interface-bound production verification. The interface name is resolved from the
+      // authoritative tunnel record, never inferred from a tunnel ID.
+      const interfaceName = resolveInterfaceName(tunnelId);
+      if (!interfaceName) {
+        return {
+          verified: false,
+          egressVerified: false,
+          verifiedAt: new Date().toISOString(),
+          failureReason: `no interface name recorded for tunnel ${tunnelId}; cannot bind destination verification to the provisioned path`,
+        };
+      }
+
+      // The interface-bound probe supports IPv4/IPv6 IP literals only. A hostname or CIDR cannot
+      // be bound to a single interface through SO_BINDTODEVICE without first resolving it, which
+      // would itself touch DNS state. Fail closed rather than probing an unspecified path.
+      if (parsedDestination.kind !== 'ip' || parsedDestination.value === undefined) {
+        return {
+          verified: false,
+          egressVerified: false,
+          verifiedAt: new Date().toISOString(),
+          failureReason: `destination ${destination} is not an IP literal; tunnel-bound verification requires an IP destination`,
+        };
+      }
+
+      const probe = createLinuxDestinationVerifier({
+        port: parsedDestination.port ?? 443,
+        interfaceName,
+        ...(netns !== undefined ? { netns } : {}),
+      });
+      const outcome = await probe(parsedDestination, context);
+      // Fail closed: only a proven `reachable` result through the bound interface counts as
+      // verified egress. `degraded` (service refused), `failed`, `unknown` all mean egress is
+      // not proven through the intended path.
       return {
         verified: outcome.status === 'reachable',
         egressVerified: outcome.status === 'reachable',
         verifiedAt: new Date().toISOString(),
         ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
-        ...(outcome.status !== 'reachable' ? { failureReason: outcome.reason } : {}),
+        ...(outcome.status !== 'reachable'
+          ? { failureReason: outcome.reason ?? `destination ${destination} not reachable through tunnel interface ${interfaceName}` }
+          : {}),
       };
     },
     usageCounterReader,

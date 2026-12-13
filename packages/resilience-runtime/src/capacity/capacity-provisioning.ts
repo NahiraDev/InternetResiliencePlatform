@@ -129,6 +129,17 @@ export interface UsageCounterReader {
   read(tunnelId: string): Promise<UsageCounterSnapshot>;
 }
 
+export interface RollbackResult {
+  readonly success: boolean;
+  /** Every cleanup failure, preserved alongside the original provisioning error. */
+  readonly failures: string[];
+  /**
+   * The compensated session, when one existed and was rolled back. Absent when no session was
+   * recorded (nothing to roll back).
+   */
+  readonly session?: ProvisioningSession;
+}
+
 export interface ProvisioningSession {
   sessionId: string;
   tenantId: string;
@@ -147,6 +158,11 @@ export interface ProvisioningSession {
    * reference the correct route destination (never the tunnel peer endpoint).
    */
   destinationPrefix?: string;
+  /**
+   * The persisted outcome of the most recent rollback attempt, when one was performed.
+   * Absent when no rollback has been attempted for this session.
+   */
+  rollbackResult?: RollbackResult;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -279,6 +295,9 @@ export class CapacityProvisioningService {
       state: 'REQUESTED',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
+      ...(request.destinationPrefix !== undefined
+        ? { destinationPrefix: request.destinationPrefix }
+        : {}),
       decisionEpoch,
       correlationId,
     };
@@ -604,7 +623,7 @@ export class CapacityProvisioningService {
    * are recorded separately and never silently treated as success. Each cleanup step is
    * attempted independently so one failure does not prevent another.
    */
-  private async rollback(session: ProvisioningSession, error: Error): Promise<void> {
+  private async performRollback(session: ProvisioningSession, error: Error): Promise<RollbackResult> {
     const rollbackFailures: string[] = [];
     this.stopUsageMetering(session.sessionId);
     await this.transition(session, 'FAILED', error.message);
@@ -628,6 +647,10 @@ export class CapacityProvisioningService {
           );
         }
       }
+    } else if (session.tunnelId && session.tunnelConfig && !this.deps.rollbackRoute) {
+      // A route was installed (tunnel established) but no rollback function exists: a mandatory
+      // cleanup dependency missing after a mutation occurred is a rollback failure.
+      rollbackFailures.push(`route-rollback-failed:${session.tunnelId}: no rollbackRoute configured`);
     }
 
     // Teardown the tunnel if one was established. A tunnel that was created must be torn down
@@ -643,6 +666,8 @@ export class CapacityProvisioningService {
           `tunnel-teardown-threw:${teardownError instanceof Error ? teardownError.message : String(teardownError)}`,
         );
       }
+    } else if (session.tunnelId && !this.deps.teardownTunnel) {
+      rollbackFailures.push(`tunnel-teardown-failed:${session.tunnelId}: no teardownTunnel configured`);
     }
 
     // Release acquisition if exists
@@ -678,13 +703,62 @@ export class CapacityProvisioningService {
     }
     // Update entitlement usage (no change on failed provisioning)
     // The entitlement's usedBytes should not be incremented for failed attempts
+
+    await this.deps.sessionStore.put(session);
+
+    // A rolled-back session is terminal; remove it from the active map so lookup by
+    // tenant/plan no longer returns it as an active session.
+    this.activeSessions.delete(session.sessionId);
+
+    return {
+      success: rollbackFailures.length === 0,
+      failures: rollbackFailures,
+      session,
+    };
+  }
+
+  /**
+   * Public, truthful rollback for a session by ID. Used by the runtime adapter when an
+   * operator or the privileged boundary requests compensation after a mutation has occurred.
+   *
+   * Attempts route removal (before tunnel teardown), tunnel teardown, acquisition release and
+   * allocation release independently. Returns a `RollbackResult` whose `success` is false if any
+   * cleanup step failed or a mandatory cleanup dependency was missing. The original provisioning
+   * error (if any) is preserved in `session.failureReason`. The result is persisted to the
+   * session so rollback verification can confirm the exact session that was compensated.
+   *
+   * A missing session with no recorded mutation is treated as success (nothing to roll back).
+   * Sessions that never reached a mutating state are released without network changes.
+   */
+  async rollbackProvisioning(sessionId: string): Promise<RollbackResult> {
+    const session = await this.deps.sessionStore.get(sessionId);
+    if (!session) {
+      return { success: true, failures: [] };
+    }
+
+    // If the session never reached a mutating state, there is nothing network-facing to undo.
+    if (
+      session.state === 'REQUESTED' ||
+      session.state === 'AUTHORIZED' ||
+      session.state === 'RESERVED'
+    ) {
+      await this.transition(session, 'RELEASED');
+      await this.deps.sessionStore.put(session);
+      this.activeSessions.delete(session.sessionId);
+      return { success: true, failures: [], session };
+    }
+
+    const error = new Error(session.failureReason ?? 'rollback requested');
+    return this.performRollback(session, error);
   }
 
   /**
    * Handle failure after async execution started
    */
   private async handleFailure(session: ProvisioningSession, error: Error): Promise<void> {
-    await this.rollback(session, error);
+    const result = await this.performRollback(session, error);
+    session.rollbackResult = result;
+    await this.deps.sessionStore.put(session);
   }
 
   /**

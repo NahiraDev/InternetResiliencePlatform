@@ -117,33 +117,30 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
       });
     }
 
-    // Idempotency through the canonical transaction engine.
-    if (this.transactionEngine) {
-      try {
-        return await this.transactionEngine.execute(
-          plan,
-          context,
-          `prov-${request.correlationId ?? plan.id}`,
-        );
-      } catch (error) {
-        return deepFreeze({
-          id: nextId('exec'),
-          schemaVersion: 1,
-          createdAt: nowIso(),
-          correlationId: context.correlationId,
-          source: 'resilience-runtime',
-          metadata: {},
-          status: 'failed',
-          simulated: context.mode !== 'live',
-          actionId: plan.selectedAction.id,
-          beforeState: { mode: context.mode },
-          afterState: { applied: false },
-          error: error instanceof Error ? error.message : 'provisioning failed',
-        });
-      }
+    // Provisioning is a privileged live mutation. Simulation and safe modes are observe-and-decide
+    // only: they must not acquire resources, establish tunnels, install routes, or perform any
+    // live mutation. Fail closed instead of executing through a second path.
+    if (context.mode !== 'live') {
+      return deepFreeze({
+        id: nextId('exec'),
+        schemaVersion: 1,
+        createdAt: nowIso(),
+        correlationId: context.correlationId,
+        source: 'resilience-runtime',
+        metadata: {},
+        status: 'failed',
+        simulated: true,
+        actionId: plan.selectedAction.id,
+        beforeState: { mode: context.mode },
+        afterState: { applied: false },
+        error: `capacity provisioning is not available in ${context.mode} mode; live mutation required`,
+      });
     }
 
-    // Execute the full provisioning lifecycle through the service.
+    // Idempotency is handled by the service's in-flight provisioning map keyed on correlationId.
+    // The adapter must not re-enter the transaction engine: this adapter is itself invoked by the
+    // CoordinatedActionExecutor that the transaction engine wraps, so calling
+    // transactionEngine.execute() here would recurse through the same boundary.
     let session: ProvisioningSession;
     try {
       session = await this.service.provisionAndWait(request);
@@ -156,7 +153,7 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
         source: 'resilience-runtime',
         metadata: {},
         status: 'failed',
-        simulated: context.mode !== 'live',
+        simulated: false,
         actionId: plan.selectedAction.id,
         beforeState: { mode: context.mode },
         afterState: { applied: false },
@@ -173,7 +170,7 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
         source: 'resilience-runtime',
         metadata: {},
         status: 'failed',
-        simulated: context.mode !== 'live',
+        simulated: false,
         actionId: plan.selectedAction.id,
         beforeState: { mode: context.mode },
         afterState: { applied: false },
@@ -189,7 +186,7 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
       source: 'resilience-runtime',
       metadata: { sessionId: session.sessionId, allocationId: session.allocation?.allocationId },
       status: 'success',
-      simulated: context.mode !== 'live',
+      simulated: false,
       actionId: plan.selectedAction.id,
       beforeState: { mode: context.mode },
       afterState: {
@@ -228,15 +225,49 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
       return createAdapterExecution(plan, context, context.mode !== 'live', 'failed');
     }
 
-    // Find the session for this tenant/plan and release it. Release stops metering, releases
-    // the adapter acquisition, releases the allocation and marks the session RELEASED.
+    // Find the session for this tenant/plan. Rollback must remove the route before tearing down
+    // the tunnel, then release acquisition and allocation, each independently. A failed or
+    // unconfirmed cleanup step is a rollback failure, never reported as success.
     const session = await this.service.getSessionByTenantAndPlan(request.tenantId, request.planId);
-    if (session) {
-      try {
-        await this.service.release(session.sessionId);
-      } catch {
-        // Best-effort release; the error is recorded in the execution result.
-      }
+    if (!session) {
+      return createAdapterExecution(plan, context, context.mode !== 'live', 'success');
+    }
+
+    let result;
+    try {
+      result = await this.service.rollbackProvisioning(session.sessionId);
+    } catch (error) {
+      return deepFreeze({
+        id: nextId('exec'),
+        schemaVersion: 1,
+        createdAt: nowIso(),
+        correlationId: context.correlationId,
+        source: 'resilience-runtime',
+        metadata: {},
+        status: 'failed',
+        simulated: false,
+        actionId: plan.selectedAction.id,
+        beforeState: { mode: context.mode },
+        afterState: { applied: false },
+        error: `rollback threw: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+
+    if (!result.success) {
+      return deepFreeze({
+        id: nextId('exec'),
+        schemaVersion: 1,
+        createdAt: nowIso(),
+        correlationId: context.correlationId,
+        source: 'resilience-runtime',
+        metadata: {},
+        status: 'failed',
+        simulated: false,
+        actionId: plan.selectedAction.id,
+        beforeState: { mode: context.mode },
+        afterState: { applied: false },
+        error: `rollback incomplete: ${result.failures.join('; ')}`,
+      });
     }
 
     return createAdapterExecution(plan, context, context.mode !== 'live', 'success');
@@ -256,8 +287,27 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     if (!request) return createAdapterVerification(plan, _context, 'failed');
 
     const session = await this.service.getSessionByTenantAndPlan(request.tenantId, request.planId);
-    // Rollback is verified when the session is RELEASED (or never existed).
-    const verified = !session || session.state === 'RELEASED' || session.state === 'FAILED';
+    if (!session) {
+      // No session recorded: nothing was provisioned for this tenant/plan, so there is nothing
+      // to verify as rolled back.
+      return createAdapterVerification(plan, _context, 'success');
+    }
+
+    // A session that never reached a mutating state is released; nothing network-facing remains.
+    if (
+      session.state === 'REQUESTED' ||
+      session.state === 'AUTHORIZED' ||
+      session.state === 'RESERVED'
+    ) {
+      return createAdapterVerification(plan, _context, 'success');
+    }
+
+    // Rollback is verified only when the persisted rollback result confirms the exact session
+    // was compensated and all cleanup succeeded. Never interpret a missing session as proof that
+    // no network mutation remains.
+    const verified =
+      session.state === 'RELEASED' ||
+      (session.rollbackResult !== undefined && session.rollbackResult.success === true);
     return createAdapterVerification(plan, _context, verified ? 'success' : 'failed');
   }
 }

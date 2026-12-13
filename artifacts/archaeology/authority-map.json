@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "43287b92682474120cad071bfd3b6a46413159a07272a6c2e2d66242a81e6e74",
+  "generatedAt": "06a66f7243a82a4fbff370dba3a079d9a172b87b3ca8a7d7cf5fe3b88fe17ca1",
   "contractAuthorities": {
     "runtime": "@irp/resilience-runtime",
     "decision": "@irp/resilience-runtime",
@@ -29,11 +29,23 @@
       "role": "host-composition"
     },
     {
+      "path": "apps/daemon/src/capacity-daemon-integration.ts",
+      "owner": "@irp/daemon",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
       "path": "apps/daemon/src/index.ts",
       "owner": "@irp/daemon",
       "composesCanonicalRuntime": true,
       "constructsRuntimeDirectly": false,
       "role": "host-composition"
+    },
+    {
+      "path": "apps/daemon/src/index.ts",
+      "owner": "@irp/daemon",
+      "composesCanonicalRuntime": true,
+      "role": "privileged-mutation-boundary"
     },
     {
       "path": "packages/linux-client/src/index.ts",
@@ -144,12 +156,12 @@
   ],
   "violations": [],
   "summary": {
-    "hosts": 20,
+    "hosts": 22,
     "violations": 0,
     "singleProductionAuthority": true,
     "authoritiesByRole": {
       "host-composition": 7,
-      "privileged-mutation-boundary": 10,
+      "privileged-mutation-boundary": 12,
       "safety-kernel-host": 3
     },
     "authorityOwners": [
