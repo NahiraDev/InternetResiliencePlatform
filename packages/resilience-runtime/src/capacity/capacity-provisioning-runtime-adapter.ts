@@ -44,6 +44,7 @@ function extractProvisioningRequest(plan: ActionPlan): ProvisioningRequest | und
   const durationDays = meta['durationDays'] as number | undefined;
   const region = meta['region'];
   const correlationId = meta['correlationId'] as string | undefined;
+  const destinationPrefix = meta['destinationPrefix'] as string | undefined;
 
   if (typeof tenantId !== 'string' || typeof planId !== 'string') return undefined;
   if (typeof targetThroughputMbps !== 'number' || !Number.isFinite(targetThroughputMbps))
@@ -58,6 +59,7 @@ function extractProvisioningRequest(plan: ActionPlan): ProvisioningRequest | und
     durationDays,
     ...(region !== undefined ? { region: String(region) } : {}),
     ...(correlationId !== undefined ? { correlationId } : {}),
+    ...(destinationPrefix !== undefined ? { destinationPrefix } : {}),
   };
 }
 

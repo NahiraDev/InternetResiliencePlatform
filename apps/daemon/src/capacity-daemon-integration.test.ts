@@ -189,14 +189,17 @@ function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
   } as unknown as RuntimeContext;
 }
 
-function makePlan(metadata?: Record<string, unknown>): ActionPlan {
+function makePlan(metadata?: Record<string, unknown>, destinationPrefix?: string): ActionPlan {
   return {
     id: 'plan-1',
     schemaVersion: 1,
     createdAt: new Date().toISOString(),
     correlationId: 'corr-1',
     source: 'test',
-    metadata: metadata ?? {},
+    metadata: {
+      ...(metadata ?? {}),
+      ...(destinationPrefix !== undefined ? { destinationPrefix } : {}),
+    },
     selectedAction: {
       id: 'action-1',
       schemaVersion: 1,
@@ -427,11 +430,11 @@ describe('daemon capacity-provisioning lifecycle', () => {
         targetThroughputMbps: 10,
         durationDays: 7,
         region: 'us',
+        destinationPrefix: '198.51.100.0/24',
       }),
       makeContext(),
     );
 
-    console.log('DEBUG result:', JSON.stringify({ status: result.status, error: result.error, afterState: result.afterState }, null, 2));
     expect(result.status).toBe('success');
     expect(result.afterState).toMatchObject({ applied: true, state: 'ACTIVE' });
   });
@@ -511,6 +514,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
         targetThroughputMbps: 10,
         durationDays: 7,
         region: 'us',
+        destinationPrefix: '198.51.100.0/24',
       }),
       makeContext(),
     );
@@ -531,6 +535,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
         targetThroughputMbps: 10,
         durationDays: 7,
         region: 'us',
+        destinationPrefix: '198.51.100.0/24',
       }),
       makeContext(),
     );
@@ -569,6 +574,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
         targetThroughputMbps: 10,
         durationDays: 7,
         region: 'us',
+        destinationPrefix: '198.51.100.0/24',
       }),
       makeContext(),
     );
@@ -594,6 +600,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
         targetThroughputMbps: 10,
         durationDays: 7,
         region: 'us',
+        destinationPrefix: '198.51.100.0/24',
       }),
       execution,
       makeContext(),
@@ -612,6 +619,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
         targetThroughputMbps: 10,
         durationDays: 7,
         region: 'us',
+        destinationPrefix: '198.51.100.0/24',
       }),
       makeContext(),
     );
@@ -624,6 +632,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
         targetThroughputMbps: 10,
         durationDays: 7,
         region: 'us',
+        destinationPrefix: '198.51.100.0/24',
       }),
       makeContext(),
     );
@@ -672,6 +681,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
       correlationId: 'corr-idempotent',
     });
 

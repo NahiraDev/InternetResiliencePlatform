@@ -198,14 +198,17 @@ function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
   };
 }
 
-function makePlan(metadata?: Record<string, unknown>): ActionPlan {
+function makePlan(metadata?: Record<string, unknown>, destinationPrefix?: string): ActionPlan {
   return {
     id: 'plan-1',
     schemaVersion: 1,
     createdAt: new Date().toISOString(),
     correlationId: 'corr-1',
     source: 'test',
-    metadata: metadata ?? {},
+    metadata: {
+      ...(metadata ?? {}),
+      ...(destinationPrefix !== undefined ? { destinationPrefix } : {}),
+    },
     selectedAction: {
       id: 'action-1',
       schemaVersion: 1,
@@ -262,6 +265,7 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     const result = await adapter.execute(plan, makeContext());
 
@@ -303,6 +307,7 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     const result = await adapter.execute(plan, makeContext());
 
@@ -321,6 +326,7 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     const result = await adapter.execute(plan, makeContext({ mode: 'simulation' }));
 
@@ -341,6 +347,7 @@ describe('CapacityProvisioningRuntimeAdapter.verify', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     const execution: ActionExecution = {
       id: 'exec-1', schemaVersion: 1, createdAt: new Date().toISOString(),
@@ -386,6 +393,7 @@ describe('CapacityProvisioningRuntimeAdapter.rollback', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     await adapter.execute(plan, makeContext());
 
@@ -443,6 +451,7 @@ describe('CapacityProvisioningRuntimeAdapter.verifyRollback', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     await adapter.execute(plan, makeContext());
 
@@ -505,6 +514,7 @@ describe('idempotency through ActionTransactionEngine', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     const result = await adapter.execute(plan, makeContext());
 
@@ -532,6 +542,7 @@ describe('decision-epoch fencing through PrivilegedMutationBoundary', () => {
       targetThroughputMbps: 10,
       durationDays: 7,
       region: 'us',
+      destinationPrefix: '198.51.100.0/24',
     });
     const result = await adapter.execute(plan, makeContext());
 
