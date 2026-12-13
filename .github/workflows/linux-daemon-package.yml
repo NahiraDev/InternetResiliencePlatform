@@ -58,7 +58,7 @@ jobs:
           cache-dependency-path: pnpm-lock.yaml
 
       - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --filter=!@irp/windows-client --filter=!@irp/macos-client
 
       - name: Test package assembly
         run: pnpm daemon-package:test
@@ -75,7 +75,7 @@ jobs:
           second="$(mktemp -d)/checkout"
           git clone --quiet "$PWD" "$second"
           cd "$second"
-          pnpm install --frozen-lockfile
+          pnpm install --frozen-lockfile --filter=!@irp/windows-client --filter=!@irp/macos-client
           bash scripts/build-linux-daemon-deb.sh
           sha256sum dist/linux/irp-daemon_*.deb "$GITHUB_WORKSPACE"/dist/linux/irp-daemon_*.deb
           cmp dist/linux/irp-daemon_*.deb "$GITHUB_WORKSPACE"/dist/linux/irp-daemon_*.deb

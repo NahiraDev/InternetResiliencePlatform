@@ -13,6 +13,10 @@ overrides:
   '@fastify/static': 10.1.5
   effect: 3.22.5
   deepmerge-ts: 8.0.0
+  node-addon-api: 8.9.2
+
+patchedDependencies:
+  get-uv-event-loop-napi-h@1.0.6: a8b43243cf29cee6017637870f2c4923222e16a5fd5be98120f0cd71072cd10d
 
 importers:
 
@@ -2827,8 +2831,9 @@ packages:
   natural-compare@1.4.0:
     resolution: {integrity: sha512-OWND8ei3VtNC9h7V60qff3SVobHr996CTwgxubgyQYEpg290h9J0buyECNNJexkFm5sOajh5G116RYA1c8ZMSw==}
 
-  node-addon-api@3.2.1:
-    resolution: {integrity: sha512-mmcei9JghVNDYydghQmeDX8KoAm0FAiYyIcUt/N4nhyAipB17pllZQDOJD2fotxABnt4Mdz+dKTO7eftLg4d0A==}
+  node-addon-api@8.9.2:
+    resolution: {integrity: sha512-VijLXbi3UACN69I0JVXJsX4tjACjNoQDgv2gTF6sx2wWEi8tkSg2eX8p5gSIFi8z2+DL3oHmY6OyKce38SDolg==}
+    engines: {node: ^18 || ^20 || >= 21}
 
   node-fetch-native@1.6.7:
     resolution: {integrity: sha512-g9yhqoedzIUm0nTnTqAQvueMPVOuIY16bqgAJJC8XOOubYFNwz6IER9qs0Gq2Xd0+CecCKFjtdDTMA4u4xG06Q==}
@@ -4881,8 +4886,8 @@ snapshots:
   ffi-napi@4.0.3(supports-color@7.2.0):
     dependencies:
       debug: 4.4.3(supports-color@7.2.0)
-      get-uv-event-loop-napi-h: 1.0.6
-      node-addon-api: 3.2.1
+      get-uv-event-loop-napi-h: 1.0.6(patch_hash=a8b43243cf29cee6017637870f2c4923222e16a5fd5be98120f0cd71072cd10d)
+      node-addon-api: 8.9.2
       node-gyp-build: 4.8.4
       ref-napi: 3.0.3(supports-color@7.2.0)
       ref-struct-di: 1.1.1(supports-color@7.2.0)
@@ -4928,7 +4933,7 @@ snapshots:
   get-symbol-from-current-process-h@1.0.2:
     optional: true
 
-  get-uv-event-loop-napi-h@1.0.6:
+  get-uv-event-loop-napi-h@1.0.6(patch_hash=a8b43243cf29cee6017637870f2c4923222e16a5fd5be98120f0cd71072cd10d):
     dependencies:
       get-symbol-from-current-process-h: 1.0.2
     optional: true
@@ -5170,7 +5175,7 @@ snapshots:
 
   natural-compare@1.4.0: {}
 
-  node-addon-api@3.2.1:
+  node-addon-api@8.9.2:
     optional: true
 
   node-fetch-native@1.6.7: {}
@@ -5403,7 +5408,7 @@ snapshots:
     dependencies:
       debug: 4.4.3(supports-color@7.2.0)
       get-symbol-from-current-process-h: 1.0.2
-      node-addon-api: 3.2.1
+      node-addon-api: 8.9.2
       node-gyp-build: 4.8.4
     transitivePeerDependencies:
       - supports-color

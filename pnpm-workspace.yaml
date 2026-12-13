@@ -11,6 +11,10 @@ overrides:
   '@fastify/static': 10.1.5
   effect: 3.22.5
   deepmerge-ts: 8.0.0
+  # ffi-napi 4.0.3 depends on node-addon-api 3.x, which cannot compile on Node 24
+  # (napi_finalize -> node_api_basic_finalize). Pin the addon headers to a
+  # Node 24-capable release so the native clients can still be built from source.
+  node-addon-api: 8.9.2
 
 # pnpm 11 uses allowBuilds for explicit lifecycle-script permissions.
 # Keep this allowlist minimal and deterministic for CI.
@@ -22,3 +26,9 @@ allowBuilds:
   ffi-napi: true
   ref-napi: true
   '@prisma/client': true
+
+# ffi-napi's header helper assigns napi_get_uv_event_loop without the cast required by
+# the N-API version in Node 24 headers. The patch applies that cast; CI still builds the
+# native clients from source on every platform, never from an ABI-incompatible prebuild.
+patchedDependencies:
+  get-uv-event-loop-napi-h@1.0.6: patches/get-uv-event-loop-napi-h@1.0.6.patch
