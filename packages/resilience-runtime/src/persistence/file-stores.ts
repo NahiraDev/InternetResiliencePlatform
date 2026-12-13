@@ -44,7 +44,7 @@ export interface DurableLogOptions {
 }
 
 /** Keyed, append-only JSON-lines log: the last line for a key wins. */
-class KeyedJsonlLog<T> {
+export class KeyedJsonlLog<T> {
   private readonly rows = new Map<string, T>();
   private lines = 0;
   private skipped = 0;

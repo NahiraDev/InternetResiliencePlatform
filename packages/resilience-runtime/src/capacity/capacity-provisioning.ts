@@ -219,6 +219,12 @@ export interface ProvisioningSessionStore {
   get(sessionId: string): Promise<ProvisioningSession | undefined>;
   put(session: ProvisioningSession): Promise<void>;
   findByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined>;
+  /**
+   * Exact-execution lookup used by recovery after a restart. When a store can provide it,
+   * the service prefers it over the tenant/plan fallback and never mistakes another
+   * session for the one the caller is compensating.
+   */
+  findByCorrelationId?(correlationId: string): Promise<ProvisioningSession | undefined>;
 }
 
 export interface CapacityProvisioningDependencies {
@@ -298,6 +304,13 @@ export class CapacityProvisioningService {
     }
 
     // No transaction engine: fall back to the existing fire-and-forget behavior.
+    const persisted = await this.getSessionByCorrelationId(
+      correlationId,
+      request.tenantId,
+      request.planId,
+    );
+    if (persisted?.state === 'ACTIVE') return persisted;
+
     const sessionId = `prov-${randomUUID()}`;
     const decisionEpoch = this.deps.getDecisionEpoch();
     const fencingToken = this.deps.generateFencingToken();
@@ -410,6 +423,19 @@ export class CapacityProvisioningService {
     correlationId: string,
     idempotencyKey: string,
   ): Promise<ProvisioningSession> {
+    // Acknowledged ACTIVE work outlives the process. Reusing its correlation id after a
+    // restart returns that session instead of acquiring a second allocation or tunnel.
+    const persisted = await this.getSessionByCorrelationId(
+      correlationId,
+      request.tenantId,
+      request.planId,
+    );
+    if (persisted?.state === 'ACTIVE') {
+      this.activeSessions.set(persisted.sessionId, persisted);
+      this.completedProvisioning.set(idempotencyKey, persisted);
+      return persisted;
+    }
+
     const sessionId = `prov-${randomUUID()}`;
     const decisionEpoch = this.deps.getDecisionEpoch();
     const fencingToken = this.deps.generateFencingToken();
@@ -1120,6 +1146,12 @@ export class CapacityProvisioningService {
       if (matches(session)) return session;
     }
 
+    // Exact-execution lookup, including terminal sessions, survives a daemon restart.
+    // The tenant/plan fallback below is only an index hint and must never substitute a
+    // different session for the correlation the caller supplied.
+    const byCorrelation = await this.deps.sessionStore.findByCorrelationId?.(correlationId);
+    if (byCorrelation && matches(byCorrelation)) return byCorrelation;
+
     if (tenantId !== undefined && planId !== undefined) {
       const stored = await this.deps.sessionStore.findByTenantAndPlan(tenantId, planId);
       if (stored && matches(stored)) return stored;
@@ -1279,6 +1311,13 @@ export class InMemoryProvisioningSessionStore implements ProvisioningSessionStor
   ): Promise<ProvisioningSession | undefined> {
     for (const session of this.sessions.values()) {
       if (session.tenantId === tenantId && session.planId === planId) return { ...session };
+    }
+    return undefined;
+  }
+
+  async findByCorrelationId(correlationId: string): Promise<ProvisioningSession | undefined> {
+    for (const session of this.sessions.values()) {
+      if (session.correlationId === correlationId) return { ...session };
     }
     return undefined;
   }

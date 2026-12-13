@@ -30,6 +30,9 @@ import {
   InMemoryEntitlementStore,
   InMemoryAllocationStore,
   InMemoryProvisioningSessionStore,
+  FileEntitlementStore,
+  FileAllocationStore,
+  FileProvisioningSessionStore,
 } from '@irp/resilience-runtime';
 import {
   GatewayFleetManager,
@@ -457,11 +460,11 @@ export interface CapacityDaemonIntegration {
  * SharedInfrastructureAdapter is registered for acquisition. Without them, no acquisition
  * adapter exists and provisioning fails closed at the acquisition step.
  *
- * When stateDirectory is provided, a FileGatewayUsageLedger is used for durable usage
- * accounting. Session, allocation and entitlement stores remain in-memory because no
- * file-based implementations exist for those capacity-specific interfaces. When
- * requireDurableStores is true, the constructor throws instead of silently substituting
- * in-memory state for durable state.
+ * When stateDirectory is provided, the usage ledger and the capacity-specific session,
+ * allocation and entitlement stores are all file-backed, so a reservation acknowledged
+ * before a crash is still visible after restart. Without a state directory the stores are
+ * in-memory; when requireDurableStores is true the constructor throws instead of silently
+ * substituting volatile state for durable state.
  */
 export function createCapacityDaemonIntegration(
   config: CapacityDaemonIntegrationConfig,
@@ -486,21 +489,23 @@ export function createCapacityDaemonIntegration(
     gatewaySelection: _gatewaySelection,
   } = config;
 
-  // Persistence boundary: session, allocation and entitlement stores are in-memory.
-  // No file-based or PostgreSQL implementations exist for these capacity-specific
-  // interfaces. When durable state is required (requireDurableStores), fail closed
-  // instead of silently substituting volatile state.
-  if (requireDurableStores) {
+  // Persistence boundary: with a state directory, capacity state is durable and survives a
+  // restart. Without one, state is in-memory; requireDurableStores makes that volatile
+  // substitution an explicit startup failure instead of a production surprise.
+  if (requireDurableStores && !stateDirectory) {
     throw new Error(
-      'durable session, allocation and entitlement stores are required but no durable ' +
-        'implementations exist for these capacity-specific interfaces; provisioning cannot ' +
-        'safely use in-memory state in production mode',
+      'durable session, allocation and entitlement stores are required but no state directory ' +
+        'is configured; provisioning cannot safely use in-memory state in production mode',
     );
   }
 
   const tunnelRecords = new Map<string, TunnelRecord>();
-  const entitlementStore = new InMemoryEntitlementStore();
-  const allocationStore = new InMemoryAllocationStore();
+  const entitlementStore = stateDirectory
+    ? new FileEntitlementStore(join(stateDirectory, 'capacity-entitlements.jsonl'))
+    : new InMemoryEntitlementStore();
+  const allocationStore = stateDirectory
+    ? new FileAllocationStore(join(stateDirectory, 'capacity-allocations.jsonl'))
+    : new InMemoryAllocationStore();
   const adapters = new Map<string, AcquisitionAdapter>();
   let sharedInfrastructureAdapter: SharedInfrastructureAdapter | undefined;
 
@@ -560,10 +565,9 @@ export function createCapacityDaemonIntegration(
     adapters.set(sharedInfrastructureAdapter.adapterId, sharedInfrastructureAdapter);
   }
 
-  // Gap 4: Wire stateDirectory to FileGatewayUsageLedger for durable usage accounting.
-  // Session, allocation and entitlement stores remain in-memory because no file-based
-  // implementations exist for those capacity-specific interfaces. This is a documented
-  // blocker, not a silent fallback.
+  // Wire stateDirectory to FileGatewayUsageLedger for durable usage accounting.
+  // The usage ledger is independent of the capacity stores above; all four are file-backed
+  // when a state directory is configured.
   let usageLedger: GatewayUsageLedger | undefined;
   if (stateDirectory) {
     try {
@@ -611,7 +615,9 @@ export function createCapacityDaemonIntegration(
         },
       };
 
-  const sessionStore = new InMemoryProvisioningSessionStore();
+  const sessionStore = stateDirectory
+    ? new FileProvisioningSessionStore(join(stateDirectory, 'capacity-sessions.jsonl'))
+    : new InMemoryProvisioningSessionStore();
 
   const counterReader = customCounterReader ?? createLinuxInterfaceCounterReader(netns);
   const resolveInterfaceName = (tunnelId: string): string | undefined => {

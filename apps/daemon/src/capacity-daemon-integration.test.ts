@@ -10,6 +10,9 @@
  * entitlement, adapter, tunnel or counter reader.
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import {
   RuntimeAdapterRegistry,
@@ -1259,5 +1262,59 @@ describe('capacity tunnel interface identity', () => {
     expect(second.success).toBe(true);
     expect(tunnelPlane.rollbackCalls).toBe(1);
     await expect(integration.service.verifyRollback(sessionId)).resolves.toBe(true);
+  });
+});
+
+describe('daemon capacity-provisioning durable state', () => {
+  const config = (stateDirectory: string | undefined) => ({
+    tunnelPlane: makeTunnelControlPlane(),
+    routing: makeRoutingEngine() as never,
+    networkControlPlane: makeNetworkControlPlane() as never,
+    gatewaySelection: undefined,
+    stateDirectory,
+    runtimeId: 'daemon-capacity',
+    netns: undefined,
+    authorizedGatewayIds: [],
+    usageCounterReader: makeUsageCounterReader(),
+    customDestinationProbe: async () => ({ status: 'reachable' as const, latencyMs: 5 }),
+  });
+
+  it('fails closed when durable stores are required but no state directory is configured', () => {
+    expect(() =>
+      createCapacityDaemonIntegration({ ...config(undefined), requireDurableStores: true }),
+    ).toThrow(/state directory/);
+  });
+
+  it('keeps the acknowledged session and entitlement across a daemon restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-'));
+    try {
+      const first = createCapacityDaemonIntegration({ ...config(dir), requireDurableStores: true });
+      setupProvisioning(first);
+      const plan = makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+        correlationId: 'corr-durable-restart',
+      });
+      const firstResult = await first.adapter.execute(plan, makeContext());
+      expect(firstResult.status).toBe('success');
+
+      // A new process on the same state directory must resolve the persisted session
+      // without a second acquisition (no adapter or tunnel plane state is carried over).
+      const restartedTunnelPlane = makeTunnelControlPlane();
+      const second = createCapacityDaemonIntegration({
+        ...config(dir),
+        tunnelPlane: restartedTunnelPlane,
+        requireDurableStores: true,
+      });
+      const secondResult = await second.adapter.execute(plan, makeContext());
+      expect(secondResult.status, secondResult.error).toBe('success');
+      expect(restartedTunnelPlane.connectCalls).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
