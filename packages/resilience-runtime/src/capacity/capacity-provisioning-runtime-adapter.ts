@@ -63,6 +63,12 @@ function extractProvisioningRequest(plan: ActionPlan): ProvisioningRequest | und
   };
 }
 
+function sessionIdFromRecord(record: unknown): string | undefined {
+  if (!record || typeof record !== 'object') return undefined;
+  const sessionId = (record as Record<string, unknown>)['sessionId'];
+  return typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : undefined;
+}
+
 export interface CapacityProvisioningRuntimeAdapterConfig {
   readonly service: CapacityProvisioningService;
   readonly mutationBoundary?: PrivilegedMutationBoundary | undefined;
@@ -96,6 +102,38 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     this.mutationBoundary = config.mutationBoundary;
     this.transactionEngine = config.transactionEngine;
     this.runtimeId = config.runtimeId;
+  }
+
+  /**
+   * Resolves the exact session belonging to this execution, never an arbitrary tenant/plan
+   * match. An explicit session ID (from the execution result or plan metadata) wins and must
+   * match the request's tenant/plan; otherwise the execution correlation (plan metadata or
+   * runtime context) identifies the session, including terminal sessions whose persisted
+   * rollback outcome must remain visible. Returns undefined when no exact session can be
+   * established, which callers must treat as failure rather than success.
+   */
+  private async resolveExactSession(
+    plan: ActionPlan,
+    request: ProvisioningRequest,
+    context: RuntimeContext,
+    execution?: ActionExecution,
+  ): Promise<ProvisioningSession | undefined> {
+    const explicitSessionId =
+      sessionIdFromRecord(execution?.metadata) ??
+      sessionIdFromRecord(execution?.afterState) ??
+      sessionIdFromRecord(plan.metadata as Record<string, unknown>);
+
+    if (explicitSessionId !== undefined) {
+      const session = await this.service.getSession(explicitSessionId);
+      if (!session) return undefined;
+      if (session.tenantId !== request.tenantId || session.planId !== request.planId) {
+        return undefined;
+      }
+      return session;
+    }
+
+    const correlationId = request.correlationId ?? context.correlationId;
+    return this.service.getSessionByCorrelationId(correlationId, request.tenantId, request.planId);
   }
 
   async execute(plan: ActionPlan, context: RuntimeContext): Promise<ActionExecution> {
@@ -140,10 +178,15 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     // Idempotency is handled by the service's in-flight provisioning map keyed on correlationId.
     // The adapter must not re-enter the transaction engine: this adapter is itself invoked by the
     // CoordinatedActionExecutor that the transaction engine wraps, so calling
-    // transactionEngine.execute() here would recurse through the same boundary.
+    // transactionEngine.execute() here would recurse through the same boundary. When the plan
+    // carries no explicit correlationId, the runtime context correlation identifies this exact
+    // execution so later verify/rollback calls can resolve the same session.
+    const effectiveRequest: ProvisioningRequest = request.correlationId
+      ? request
+      : { ...request, correlationId: context.correlationId };
     let session: ProvisioningSession;
     try {
-      session = await this.service.provisionAndWait(request);
+      session = await this.service.provisionAndWait(effectiveRequest);
     } catch (error) {
       return deepFreeze({
         id: nextId('exec'),
@@ -209,9 +252,10 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
       return createAdapterVerification(plan, context, 'failed');
     }
 
-    // The session state is the source of truth for verification. A session that is ACTIVE
-    // means the tunnel is established, the route is installed and egress was verified.
-    const session = await this.service.getSessionByTenantAndPlan(request.tenantId, request.planId);
+    // The exact session belonging to this execution is the source of truth for verification.
+    // An ACTIVE session means the tunnel is established, the route is installed and egress
+    // was verified. A different session for the same tenant/plan must never satisfy this.
+    const session = await this.resolveExactSession(plan, request, context, execution);
     if (!session || session.state !== 'ACTIVE') {
       return createAdapterVerification(plan, context, 'failed');
     }
@@ -244,12 +288,28 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
       });
     }
 
-    // Find the session for this tenant/plan. Rollback must remove the route before tearing down
-    // the tunnel, then release acquisition and allocation, each independently. A failed or
-    // unconfirmed cleanup step is a rollback failure, never reported as success.
-    const session = await this.service.getSessionByTenantAndPlan(request.tenantId, request.planId);
+    // Find the exact session for this execution. Rollback must remove the route before tearing
+    // down the tunnel, then release acquisition and allocation, each independently. A failed
+    // or unconfirmed cleanup step is a rollback failure, never reported as success; and when
+    // no exact session can be established, rollback cannot be claimed successful because
+    // there is no proof that nothing from this execution remains applied.
+    const session = await this.resolveExactSession(plan, request, context);
     if (!session) {
-      return createAdapterExecution(plan, context, context.mode !== 'live', 'success');
+      return deepFreeze({
+        id: nextId('exec'),
+        schemaVersion: 1,
+        createdAt: nowIso(),
+        correlationId: context.correlationId,
+        source: 'resilience-runtime',
+        metadata: {},
+        status: 'failed',
+        simulated: false,
+        actionId: plan.selectedAction.id,
+        beforeState: { mode: context.mode },
+        afterState: { applied: false },
+        error:
+          'rollback incomplete: no exact provisioning session found for this execution; cannot verify that no route, tunnel or allocation remains',
+      });
     }
 
     let result;
@@ -298,34 +358,21 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     return undefined;
   }
 
-  async verifyRollback(
-    plan: ActionPlan,
-    _context: RuntimeContext,
-  ): Promise<ActionVerification> {
+  async verifyRollback(plan: ActionPlan, _context: RuntimeContext): Promise<ActionVerification> {
     const request = extractProvisioningRequest(plan);
     if (!request) return createAdapterVerification(plan, _context, 'failed');
 
-    const session = await this.service.getSessionByTenantAndPlan(request.tenantId, request.planId);
+    // Rollback is verified only for the exact session of this execution, and only when its
+    // persisted rollback result confirms successful compensation (with any allocation
+    // verifiably released). A missing session, a session in a non-mutating state without a
+    // persisted result, a RELEASED state alone, or a persisted failed rollback are all
+    // failures — including for terminal sessions removed from the active map.
+    const session = await this.resolveExactSession(plan, request, _context);
     if (!session) {
-      // No session recorded: nothing was provisioned for this tenant/plan, so there is nothing
-      // to verify as rolled back. This is not proof that no route, tunnel or allocation remains;
-      // it only means this process has no record of having created them.
-      return createAdapterVerification(plan, _context, 'success');
+      return createAdapterVerification(plan, _context, 'failed');
     }
 
-    // A session that never reached a mutating state is released; nothing network-facing remains.
-    if (
-      session.state === 'REQUESTED' ||
-      session.state === 'AUTHORIZED' ||
-      session.state === 'RESERVED'
-    ) {
-      return createAdapterVerification(plan, _context, 'success');
-    }
-
-    // Rollback is verified only when the persisted rollback result confirms the exact session
-    // was compensated and all cleanup succeeded. Never interpret a missing session as proof that
-    // no network mutation remains.
-    const verified = session.state === 'RELEASED' || (session.rollbackResult !== undefined && session.rollbackResult.success === true);
+    const verified = await this.service.verifyRollback(session.sessionId);
     return createAdapterVerification(plan, _context, verified ? 'success' : 'failed');
   }
 }

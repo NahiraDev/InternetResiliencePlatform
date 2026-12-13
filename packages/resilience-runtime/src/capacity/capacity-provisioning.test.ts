@@ -30,15 +30,30 @@ describe('estimateProvisioningBytes', () => {
   });
 
   it('rejects invalid or unsafe reservation estimates', () => {
-    expect(() => estimateProvisioningBytes({
-      tenantId: 'tenant-1', planId: 'plan-1', targetThroughputMbps: 0, durationDays: 1,
-    })).toThrow(/targetThroughputMbps/);
-    expect(() => estimateProvisioningBytes({
-      tenantId: 'tenant-1', planId: 'plan-1', targetThroughputMbps: 1, durationDays: 0,
-    })).toThrow(/durationDays/);
-    expect(() => estimateProvisioningBytes({
-      tenantId: 'tenant-1', planId: 'plan-1', targetThroughputMbps: Number.MAX_SAFE_INTEGER, durationDays: 365,
-    })).toThrow(/safe integer/);
+    expect(() =>
+      estimateProvisioningBytes({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 0,
+        durationDays: 1,
+      }),
+    ).toThrow(/targetThroughputMbps/);
+    expect(() =>
+      estimateProvisioningBytes({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 1,
+        durationDays: 0,
+      }),
+    ).toThrow(/durationDays/);
+    expect(() =>
+      estimateProvisioningBytes({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: Number.MAX_SAFE_INTEGER,
+        durationDays: 365,
+      }),
+    ).toThrow(/safe integer/);
   });
 });
 
@@ -50,8 +65,12 @@ describe('assertUsageCounterSnapshot', () => {
   it('rejects negative, fractional, unsafe or undated counters', () => {
     expect(() => assertUsageCounterSnapshot({ ...previous, bytesIn: -1 })).toThrow(/bytesIn/);
     expect(() => assertUsageCounterSnapshot({ ...previous, bytesOut: 1.5 })).toThrow(/bytesOut/);
-    expect(() => assertUsageCounterSnapshot({ ...previous, bytesOut: Number.MAX_SAFE_INTEGER + 1 })).toThrow(/bytesOut/);
-    expect(() => assertUsageCounterSnapshot({ ...previous, measuredAt: 'not-a-date' })).toThrow(/measuredAt/);
+    expect(() =>
+      assertUsageCounterSnapshot({ ...previous, bytesOut: Number.MAX_SAFE_INTEGER + 1 }),
+    ).toThrow(/bytesOut/);
+    expect(() => assertUsageCounterSnapshot({ ...previous, measuredAt: 'not-a-date' })).toThrow(
+      /measuredAt/,
+    );
   });
 });
 
@@ -79,27 +98,43 @@ describe('usageLedgerEntryFromCounterSnapshots', () => {
   });
 
   it('fails closed when counters reset, source changes or timestamps do not advance', () => {
-    expect(() => usageLedgerEntryFromCounterSnapshots(
-      'alloc-1', previous, { ...previous, bytesIn: 999, measuredAt: '2026-12-07T00:01:00.000Z' },
-    )).toThrow(/reset or regressed/);
-    expect(() => usageLedgerEntryFromCounterSnapshots(
-      'alloc-1', previous, { ...previous, source: 'provider-report', measuredAt: '2026-12-07T00:01:00.000Z' },
-    )).toThrow(/source changed/);
-    expect(() => usageLedgerEntryFromCounterSnapshots(
-      'alloc-1', previous, { ...previous, measuredAt: previous.measuredAt },
-    )).toThrow(/time did not advance/);
+    expect(() =>
+      usageLedgerEntryFromCounterSnapshots('alloc-1', previous, {
+        ...previous,
+        bytesIn: 999,
+        measuredAt: '2026-12-07T00:01:00.000Z',
+      }),
+    ).toThrow(/reset or regressed/);
+    expect(() =>
+      usageLedgerEntryFromCounterSnapshots('alloc-1', previous, {
+        ...previous,
+        source: 'provider-report',
+        measuredAt: '2026-12-07T00:01:00.000Z',
+      }),
+    ).toThrow(/source changed/);
+    expect(() =>
+      usageLedgerEntryFromCounterSnapshots('alloc-1', previous, {
+        ...previous,
+        measuredAt: previous.measuredAt,
+      }),
+    ).toThrow(/time did not advance/);
   });
 });
-
 
 const activeSession = (): ProvisioningSession => ({
   sessionId: 'session-metering',
   tenantId: 'tenant-1',
   planId: 'plan-1',
   state: 'ACTIVE',
-  allocation: { allocationId: 'allocation-1', status: 'active' } as NonNullable<ProvisioningSession['allocation']>,
-  entitlement: { entitlementId: 'entitlement-1' } as NonNullable<ProvisioningSession['entitlement']>,
-  acquisitionResult: { acquisitionId: 'acquisition-1' } as NonNullable<ProvisioningSession['acquisitionResult']>,
+  allocation: { allocationId: 'allocation-1', status: 'active' } as NonNullable<
+    ProvisioningSession['allocation']
+  >,
+  entitlement: { entitlementId: 'entitlement-1' } as NonNullable<
+    ProvisioningSession['entitlement']
+  >,
+  acquisitionResult: { acquisitionId: 'acquisition-1' } as NonNullable<
+    ProvisioningSession['acquisitionResult']
+  >,
   adapterId: 'provider',
   tunnelId: 'tunnel-1',
   createdAt: '2026-12-07T00:00:00.000Z',
@@ -115,12 +150,14 @@ type MeteringTestAccess = {
   stopUsageMetering(sessionId: string): void;
 };
 
-const deferred = <T,>() => {
+const deferred = <T>() => {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 };
 
 describe('CapacityProvisioningService usage metering lifecycle', () => {
@@ -182,20 +219,38 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
     const session = activeSession();
     const service = new CapacityProvisioningService({
       usageCounterReader: { read: async () => pendingRead.promise },
-      usageLedgerStore: { append: async () => { order.push('ledger'); } },
-      entitlementStore: { updateUsage: async () => { order.push('entitlement'); } },
-      allocationStore: { put: async () => { order.push('allocation'); } },
+      usageLedgerStore: {
+        append: async () => {
+          order.push('ledger');
+        },
+      },
+      entitlementStore: {
+        updateUsage: async () => {
+          order.push('entitlement');
+        },
+      },
+      allocationStore: {
+        put: async () => {
+          order.push('allocation');
+        },
+      },
       sessionStore: {
         get: async () => session,
-        put: async () => { order.push('session'); },
+        put: async () => {
+          order.push('session');
       },
-      adapters: new Map([[
+      },
+      adapters: new Map([
+        [
         'provider',
         {
           adapterId: 'provider',
-          release: async () => { order.push('provider-release'); },
+            release: async () => {
+              order.push('provider-release');
+            },
         },
-      ]]),
+        ],
+      ]),
     } as unknown as CapacityProvisioningDependencies);
     const internals = service as unknown as MeteringTestAccess;
     internals.usageBaselines.set(session.sessionId, previous);
@@ -234,7 +289,8 @@ describe('CapacityProvisioningService destination prefix recording', () => {
   const baseDeps = (overrides: Partial<CapacityProvisioningDependencies> = {}) => {
     const entitlementStore = {
       get: async () => undefined as never,
-      getByTenantAndScope: async () => ({
+      getByTenantAndScope: async () =>
+        ({
         entitlementId: 'ent-1',
         tenantId: 'tenant-1',
         planId: 'plan-1',
@@ -263,6 +319,12 @@ describe('CapacityProvisioningService destination prefix recording', () => {
       get: async (id: string) => sessionStore.sessions.get(id),
       put: async (s: ProvisioningSession) => {
         sessionStore.sessions.set(s.sessionId, { ...s });
+      },
+      findByTenantAndPlan: async (tenantId: string, planId: string) => {
+        for (const s of sessionStore.sessions.values()) {
+          if (s.tenantId === tenantId && s.planId === planId) return { ...s };
+        }
+        return undefined;
       },
     };
     const adapters: Map<string, AcquisitionAdapter> = new Map([
@@ -309,7 +371,11 @@ describe('CapacityProvisioningService destination prefix recording', () => {
               providerMetadata: {},
             },
           ],
-          verify: async () => ({ verified: true, egressVerified: true, verifiedAt: new Date().toISOString() }),
+          verify: async () => ({
+            verified: true,
+            egressVerified: true,
+            verifiedAt: new Date().toISOString(),
+          }),
         },
       ],
     ]);
@@ -321,9 +387,18 @@ describe('CapacityProvisioningService destination prefix recording', () => {
       adapters,
       establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1' }),
       installRoute: async () => true,
-      verifyEgress: async () => ({ verified: false, egressVerified: false, failureReason: 'no egress' }),
+      verifyEgress: async () => ({
+        verified: false,
+        egressVerified: false,
+        failureReason: 'no egress',
+      }),
       usageCounterReader: {
-        read: async () => ({ bytesIn: 1000, bytesOut: 2000, measuredAt: new Date().toISOString(), source: 'tunnel-counter' }),
+        read: async () => ({
+          bytesIn: 1000,
+          bytesOut: 2000,
+          measuredAt: new Date().toISOString(),
+          source: 'tunnel-counter',
+        }),
       },
       getDecisionEpoch: () => 1,
       generateFencingToken: () => 'fence-1',
@@ -406,7 +481,13 @@ describe('CapacityProvisioningService truthful rollback', () => {
       protocol: 'wireguard',
       localEndpoint: { host: '10.0.0.1', port: 51820, family: 'ipv4' },
       remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
-      parameters: { gatewayId: 'gateway-1', offerId: 'offer-1', allocationId: 'alloc-1', credentialRef: 'cred-1', interfaceName: 'wg-test' },
+      parameters: {
+        gatewayId: 'gateway-1',
+        offerId: 'offer-1',
+        allocationId: 'alloc-1',
+        credentialRef: 'cred-1',
+        interfaceName: 'wg-test',
+      },
     } as never,
     destinationPrefix: '198.51.100.0/24',
     createdAt: new Date().toISOString(),
@@ -418,6 +499,7 @@ describe('CapacityProvisioningService truthful rollback', () => {
 
   const baseDeps = (overrides: Partial<CapacityProvisioningDependencies> = {}) => {
     const sessions = new Map<string, ProvisioningSession>();
+    const allocations = new Map<string, { allocationId: string; status: string }>();
     return {
       entitlementStore: {
         get: async () => undefined,
@@ -426,9 +508,14 @@ describe('CapacityProvisioningService truthful rollback', () => {
         updateUsage: async () => undefined,
       },
       allocationStore: {
-        get: async () => undefined,
-        put: async () => undefined,
-        release: async () => undefined,
+        get: async (id: string) => allocations.get(id) as never,
+        put: async (a: { allocationId: string; status: string }) => {
+          allocations.set(a.allocationId, { ...a });
+        },
+        release: async (id: string) => {
+          const stored = allocations.get(id);
+          if (stored) stored.status = 'released';
+        },
       },
       usageLedgerStore: {
         append: async () => undefined,
@@ -439,6 +526,12 @@ describe('CapacityProvisioningService truthful rollback', () => {
         sessions,
         get: async (id: string) => sessions.get(id),
         put: async (s: ProvisioningSession) => sessions.set(s.sessionId, { ...s }),
+        findByTenantAndPlan: async (tenantId: string, planId: string) => {
+          for (const s of sessions.values()) {
+            if (s.tenantId === tenantId && s.planId === planId) return { ...s };
+          }
+          return undefined;
+        },
       },
     adapters: new Map([
       [
@@ -456,7 +549,12 @@ describe('CapacityProvisioningService truthful rollback', () => {
     installRoute: async () => true,
     verifyEgress: async () => ({ verified: false, egressVerified: false }),
     usageCounterReader: {
-      read: async () => ({ bytesIn: 1000, bytesOut: 2000, measuredAt: new Date().toISOString(), source: 'tunnel-counter' }),
+        read: async () => ({
+          bytesIn: 1000,
+          bytesOut: 2000,
+          measuredAt: new Date().toISOString(),
+          source: 'tunnel-counter',
+        }),
     },
     getDecisionEpoch: () => 1,
     generateFencingToken: () => 'fence-1',
@@ -489,7 +587,11 @@ describe('CapacityProvisioningService truthful rollback', () => {
   });
 
   it('treats rollbackRoute throwing as a rollback failure', async () => {
-    const deps = baseDeps({ rollbackRoute: async () => { throw new Error('ip route del failed'); } });
+    const deps = baseDeps({
+      rollbackRoute: async () => {
+        throw new Error('ip route del failed');
+      },
+    });
     const service = new CapacityProvisioningService(deps);
     await storeSession(deps, session({ state: 'ACTIVE' }));
     const result = await service.rollbackProvisioning('session-rollback');
@@ -509,7 +611,9 @@ describe('CapacityProvisioningService truthful rollback', () => {
 
   it('preserves the original provisioning error and all cleanup failures', async () => {
     const deps = baseDeps({
-      rollbackRoute: async () => { throw new Error('route del failed'); },
+      rollbackRoute: async () => {
+        throw new Error('route del failed');
+      },
       teardownTunnel: async () => false,
       adapters: new Map([
         [
@@ -525,14 +629,26 @@ describe('CapacityProvisioningService truthful rollback', () => {
                 protocol: 'wireguard',
                 localEndpoint: { host: '10.0.0.1', port: 51820, family: 'ipv4' },
                 remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
-                parameters: { gatewayId: 'gateway-1', offerId: 'offer-1', allocationId: 'alloc-1', credentialRef: 'cred-1', interfaceName: 'wg-test' },
+                parameters: {
+                  gatewayId: 'gateway-1',
+                  offerId: 'offer-1',
+                  allocationId: 'alloc-1',
+                  credentialRef: 'cred-1',
+                  interfaceName: 'wg-test',
+                },
               },
               acquiredAt: new Date().toISOString(),
               providerMetadata: {},
             }),
-            release: async () => { throw new Error('release failed'); },
+            release: async () => {
+              throw new Error('release failed');
+            },
             discoverOffers: async () => [],
-            verify: async () => ({ verified: true, egressVerified: true, verifiedAt: new Date().toISOString() }),
+            verify: async () => ({
+              verified: true,
+              egressVerified: true,
+              verifiedAt: new Date().toISOString(),
+            }),
           },
         ],
       ]),
@@ -552,8 +668,14 @@ describe('CapacityProvisioningService truthful rollback', () => {
   it('rolls back route before tunnel and releases acquisition/allocation independently', async () => {
     const order: string[] = [];
     const deps = baseDeps({
-      rollbackRoute: async () => { order.push('route-removed'); return true; },
-      teardownTunnel: async () => { order.push('tunnel-torn-down'); return true; },
+      rollbackRoute: async () => {
+        order.push('route-removed');
+        return true;
+      },
+      teardownTunnel: async () => {
+        order.push('tunnel-torn-down');
+        return true;
+      },
       adapters: new Map([
         [
           'shared-infrastructure',
@@ -568,22 +690,44 @@ describe('CapacityProvisioningService truthful rollback', () => {
                 protocol: 'wireguard',
                 localEndpoint: { host: '10.0.0.1', port: 51820, family: 'ipv4' },
                 remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
-                parameters: { gatewayId: 'gateway-1', offerId: 'offer-1', allocationId: 'alloc-1', credentialRef: 'cred-1', interfaceName: 'wg-test' },
+                parameters: {
+                  gatewayId: 'gateway-1',
+                  offerId: 'offer-1',
+                  allocationId: 'alloc-1',
+                  credentialRef: 'cred-1',
+                  interfaceName: 'wg-test',
+                },
               },
               acquiredAt: new Date().toISOString(),
               providerMetadata: {},
             }),
-            release: async () => { order.push('acquisition-released'); return { released: true, releasedAt: new Date().toISOString() }; },
+            release: async () => {
+              order.push('acquisition-released');
+              return { released: true, releasedAt: new Date().toISOString() };
+            },
             discoverOffers: async () => [],
-            verify: async () => ({ verified: true, egressVerified: true, verifiedAt: new Date().toISOString() }),
+            verify: async () => ({
+              verified: true,
+              egressVerified: true,
+              verifiedAt: new Date().toISOString(),
+            }),
           },
         ],
       ]),
-      allocationStore: {
-        get: async () => undefined,
-        put: async () => { order.push('allocation-released'); },
-        release: async () => undefined,
+      allocationStore: (() => {
+        const allocations = new Map<string, { allocationId: string; status: string }>();
+        return {
+          get: async (id: string) => allocations.get(id) as never,
+          put: async (a: { allocationId: string; status: string }) => {
+            allocations.set(a.allocationId, { ...a });
+            order.push('allocation-released');
+          },
+          release: async (id: string) => {
+            const stored = allocations.get(id);
+            if (stored) stored.status = 'released';
       },
+        };
+      })(),
     });
     const service = new CapacityProvisioningService(deps);
     await storeSession(deps, session({ state: 'ACTIVE' }));
@@ -597,7 +741,10 @@ describe('CapacityProvisioningService truthful rollback', () => {
   it('never falls back to remoteEndpoint.host when destinationPrefix is missing', async () => {
     const deps = baseDeps({ rollbackRoute: async () => true, teardownTunnel: async () => true });
     const service = new CapacityProvisioningService(deps);
-    await storeSession(deps, session({ state: 'ACTIVE', destinationPrefix: '' as unknown as string }));
+    await storeSession(
+      deps,
+      session({ state: 'ACTIVE', destinationPrefix: '' as unknown as string }),
+    );
     const result = await service.rollbackProvisioning('session-rollback');
     expect(result.success).toBe(false);
     expect(result.failures.some((f) => f.includes('missing destinationPrefix'))).toBe(true);
@@ -614,13 +761,368 @@ describe('CapacityProvisioningService truthful rollback', () => {
     expect(result.failures).toEqual([]);
     const stored = await deps.sessionStore!.get('session-rollback');
     expect(stored!.state).toBe('RELEASED');
+    // The successful rollback outcome is persisted on the exact session, and the
+    // RESERVED allocation is verifiably released before success is reported.
+    expect(stored!.rollbackResult?.success).toBe(true);
+    const allocation = await deps.allocationStore!.get('alloc-1');
+    expect(allocation!.status).toBe('released');
   });
 
-  it('treats a missing session as success (nothing to roll back)', async () => {
+  it('fails RESERVED rollback when the allocation release cannot be verified', async () => {
+    const deps = baseDeps({
+      allocationStore: {
+        // The store never reflects a release, so success must not be claimed.
+        get: async () => ({ allocationId: 'alloc-1', status: 'reserved' }) as never,
+        put: async () => undefined,
+        release: async () => undefined,
+      },
+    });
+    const service = new CapacityProvisioningService(deps);
+    await storeSession(deps, session({ state: 'RESERVED' }));
+    const result = await service.rollbackProvisioning('session-rollback');
+    expect(result.success).toBe(false);
+    expect(result.failures.some((f) => f.includes('allocation-release-failed'))).toBe(true);
+    const stored = await deps.sessionStore!.get('session-rollback');
+    expect(stored!.rollbackResult?.success).toBe(false);
+  });
+
+  it('fails closed for a missing session instead of claiming rollback succeeded', async () => {
     const deps = baseDeps();
     const service = new CapacityProvisioningService(deps);
     const result = await service.rollbackProvisioning('does-not-exist');
-    expect(result.success).toBe(true);
-    expect(result.failures).toEqual([]);
+    expect(result.success).toBe(false);
+    expect(result.failures.some((f) => f.includes('session not found'))).toBe(true);
+  });
+
+  it('makes repeated rollback of a terminal session idempotent', async () => {
+    let teardownCalls = 0;
+    const deps = baseDeps({
+      rollbackRoute: async () => true,
+      teardownTunnel: async () => {
+        teardownCalls += 1;
+        return true;
+      },
+    });
+    const service = new CapacityProvisioningService(deps);
+    await storeSession(deps, session({ state: 'ACTIVE' }));
+
+    const first = await service.rollbackProvisioning('session-rollback');
+    expect(first.success).toBe(true);
+    const second = await service.rollbackProvisioning('session-rollback');
+    expect(second.success).toBe(true);
+    expect(second.failures).toEqual([]);
+    // Destructive cleanup ran exactly once; the repeat returned the persisted result.
+    expect(teardownCalls).toBe(1);
+  });
+
+  it('verifyRollback requires a persisted successful result for the exact session', async () => {
+    const deps = baseDeps({
+      rollbackRoute: async () => true,
+      teardownTunnel: async () => true,
+    });
+    const service = new CapacityProvisioningService(deps);
+
+    // Missing session: never verified.
+    await expect(service.verifyRollback('does-not-exist')).resolves.toBe(false);
+
+    // Active session with no rollback attempt: never verified.
+    await storeSession(deps, session({ state: 'ACTIVE' }));
+    await expect(service.verifyRollback('session-rollback')).resolves.toBe(false);
+
+    // After a successful rollback the terminal session verifies.
+    await service.rollbackProvisioning('session-rollback');
+    await expect(service.verifyRollback('session-rollback')).resolves.toBe(true);
+  });
+
+  it('preserves a failed rollback outcome for a terminal session', async () => {
+    const deps = baseDeps({
+      rollbackRoute: async () => false,
+      teardownTunnel: async () => true,
+    });
+    const service = new CapacityProvisioningService(deps);
+    await storeSession(deps, session({ state: 'ACTIVE' }));
+
+    const result = await service.rollbackProvisioning('session-rollback');
+    expect(result.success).toBe(false);
+
+    const stored = await deps.sessionStore!.get('session-rollback');
+    expect(stored!.state).toBe('FAILED');
+    expect(stored!.rollbackResult?.success).toBe(false);
+    // The session is terminal and out of the active map, yet verification still
+    // reports the preserved failure instead of defaulting to success.
+    await expect(service.verifyRollback('session-rollback')).resolves.toBe(false);
+    await expect(
+      service.getSessionByCorrelationId('corr-1', 'tenant-1', 'plan-1'),
+    ).resolves.toMatchObject({
+      sessionId: 'session-rollback',
+    });
+  });
+});
+
+describe('CapacityProvisioningService idempotency and timeout', () => {
+  type ProvisioningInternals = {
+    readonly pendingProvisioning: Map<string, Promise<ProvisioningSession>>;
+    readonly completedProvisioning: Map<string, ProvisioningSession>;
+  };
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+  };
+
+  function makeHarness(
+    establishImpl: () => Promise<{ success: boolean; tunnelId: string }> = async () => ({
+      success: true,
+      tunnelId: 'tunnel-1',
+    }),
+  ) {
+    const counts = {
+      acquire: 0,
+      establish: 0,
+      allocationIds: new Set<string>(),
+    };
+    const allocations = new Map<string, { allocationId: string; status: string }>();
+    const sessions = new Map<string, ProvisioningSession>();
+
+    const adapters: Map<string, AcquisitionAdapter> = new Map([
+      [
+        'shared-infrastructure',
+        {
+          adapterId: 'shared-infrastructure',
+          model: 'shared-infrastructure',
+          acquire: async () => {
+            counts.acquire += 1;
+            return {
+              acquisitionId: 'acq-1',
+              providerResourceId: 'gateway-1',
+              credentialsRef: 'cred-1',
+              tunnelConfig: {
+                protocol: 'wireguard',
+                localEndpoint: { host: '10.0.0.1', port: 51820, family: 'ipv4' },
+                remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
+                parameters: {
+                  gatewayId: 'gateway-1',
+                  offerId: 'offer-1',
+                  allocationId: 'alloc-1',
+                  credentialRef: 'cred-1',
+                  interfaceName: 'wg-test',
+                },
+              },
+              acquiredAt: new Date().toISOString(),
+              providerMetadata: {},
+            };
+          },
+          release: async () => ({ released: true, releasedAt: new Date().toISOString() }),
+          discoverOffers: async () => [
+            {
+              offerId: 'offer-1',
+              providerId: 'provider-1',
+              region: 'us',
+              model: 'shared-infrastructure',
+              protocols: ['wireguard'],
+              throughputClassMbps: 10,
+              quotaBytes: 0,
+              expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+              termsRef: 'terms-1',
+              trust: 0.9,
+              failureDomain: 'domain-1',
+              entitlementScope: 'bandwidth.mbps.10.region.us',
+              validatedAt: new Date().toISOString(),
+              providerMetadata: {},
+            },
+          ],
+          verify: async () => ({
+            verified: true,
+            egressVerified: true,
+            verifiedAt: new Date().toISOString(),
+          }),
+        },
+      ],
+    ]);
+
+    const deps = {
+      entitlementStore: {
+        get: async () => undefined as never,
+        getByTenantAndScope: async () =>
+          ({
+            entitlementId: 'ent-1',
+            tenantId: 'tenant-1',
+            planId: 'plan-1',
+            scope: 'bandwidth.mbps.10.region.us',
+            quotaBytes: 10_000_000_000_000,
+            usedBytes: 0,
+            expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+            renewal: { autoRenew: false },
+            status: 'active',
+          }) as never,
+        put: async () => undefined,
+        updateUsage: async () => undefined,
+      },
+      allocationStore: {
+        get: async (id: string) => allocations.get(id) as never,
+        put: async (a: { allocationId: string; status: string }) => {
+          counts.allocationIds.add(a.allocationId);
+          allocations.set(a.allocationId, { ...a });
+        },
+        release: async (id: string) => {
+          const stored = allocations.get(id);
+          if (stored) stored.status = 'released';
+        },
+      },
+      usageLedgerStore: {
+        append: async () => undefined,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+      },
+      sessionStore: {
+        get: async (id: string) => sessions.get(id),
+        put: async (s: ProvisioningSession) => {
+          sessions.set(s.sessionId, { ...s });
+        },
+        findByTenantAndPlan: async (tenantId: string, planId: string) => {
+          for (const s of sessions.values()) {
+            if (s.tenantId === tenantId && s.planId === planId) return { ...s };
+          }
+          return undefined;
+        },
+      },
+      adapters,
+      establishTunnel: async () => {
+        counts.establish += 1;
+        return establishImpl();
+      },
+      installRoute: async () => true,
+      rollbackRoute: async () => true,
+      teardownTunnel: async () => true,
+      verifyEgress: async () => ({
+        verified: true,
+        egressVerified: true,
+        verifiedAt: new Date().toISOString(),
+      }),
+      usageCounterReader: {
+        read: async () => ({
+          bytesIn: 1000,
+          bytesOut: 2000,
+          measuredAt: new Date().toISOString(),
+          source: 'tunnel-counter',
+        }),
+      },
+      getDecisionEpoch: () => 1,
+      generateFencingToken: () => 'fence-1',
+    } as unknown as CapacityProvisioningDependencies;
+
+    const service = new CapacityProvisioningService(deps);
+    return { service, counts, internals: service as unknown as ProvisioningInternals };
+  }
+
+  const request = (correlationId: string): ProvisioningRequest => ({
+    tenantId: 'tenant-1',
+    planId: 'plan-1',
+    targetThroughputMbps: 10,
+    durationDays: 7,
+    region: 'us',
+    destinationPrefix: '198.51.100.0/24',
+    correlationId,
+  });
+
+  it('returns the same completed session on sequential retry without a second allocation or tunnel', async () => {
+    const { service, counts, internals } = makeHarness();
+
+    const first = await service.provisionAndWait(request('corr-sequential'), 5_000);
+    expect(first.state).toBe('ACTIVE');
+
+    const second = await service.provisionAndWait(request('corr-sequential'), 5_000);
+    expect(second.sessionId).toBe(first.sessionId);
+    expect(second.tunnelId).toBe(first.tunnelId);
+
+    // The completed result is stored under the same canonical idempotency key that
+    // the lookup reads, so the retry never re-runs allocation or tunnel setup.
+    expect(internals.completedProvisioning.has('prov-corr-sequential')).toBe(true);
+    expect(counts.acquire).toBe(1);
+    expect(counts.establish).toBe(1);
+    expect(counts.allocationIds.size).toBe(1);
+  });
+
+  it('joins a single in-flight operation for concurrent retries', async () => {
+    const gate = deferred<{ success: boolean; tunnelId: string }>();
+    const { service, counts } = makeHarness(() => gate.promise);
+
+    const first = service.provisionAndWait(request('corr-concurrent'), 5_000);
+    const second = service.provisionAndWait(request('corr-concurrent'), 5_000);
+    await flushMicrotasks();
+    expect(counts.establish).toBe(1);
+
+    gate.resolve({ success: true, tunnelId: 'tunnel-1' });
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.sessionId).toBe(b.sessionId);
+    expect(a.state).toBe('ACTIVE');
+    expect(counts.acquire).toBe(1);
+    expect(counts.establish).toBe(1);
+    expect(counts.allocationIds.size).toBe(1);
+  });
+
+  it('releases the caller at the timeout deadline while a retry joins the same in-flight operation', async () => {
+    const gate = deferred<{ success: boolean; tunnelId: string }>();
+    const { service, counts, internals } = makeHarness(() => gate.promise);
+    const key = 'prov-corr-timeout';
+
+    // The caller must receive the timeout without waiting for the underlying
+    // tunnel establishment to settle.
+    await expect(service.provisionAndWait(request('corr-timeout'), 30)).rejects.toThrow(
+      /timed out after 30ms/,
+    );
+    expect(internals.pendingProvisioning.has(key)).toBe(true);
+    expect(counts.establish).toBe(1);
+
+    // A retry during the still-running operation joins it instead of duplicating work.
+    const retry = service.provisionAndWait(request('corr-timeout'), 5_000);
+    await flushMicrotasks();
+    expect(counts.acquire).toBe(1);
+    expect(counts.establish).toBe(1);
+
+    gate.resolve({ success: true, tunnelId: 'tunnel-1' });
+    const session = await retry;
+    expect(session.state).toBe('ACTIVE');
+
+    // Settlement — and only settlement — removes the in-flight entry, and the late
+    // success is cached under the canonical key for sequential retries.
+    expect(internals.pendingProvisioning.has(key)).toBe(false);
+    expect(internals.completedProvisioning.has(key)).toBe(true);
+    const again = await service.provisionAndWait(request('corr-timeout'), 5_000);
+    expect(again.sessionId).toBe(session.sessionId);
+    expect(counts.establish).toBe(1);
+  });
+
+  it('cleans up after a late failure without stale entries and lets a retry start fresh', async () => {
+    const gate = deferred<{ success: boolean; tunnelId: string }>();
+    let establishCalls = 0;
+    const { service, counts, internals } = makeHarness(() => {
+      establishCalls += 1;
+      return establishCalls === 1
+        ? gate.promise
+        : Promise.resolve({ success: true, tunnelId: 'tunnel-2' });
+    });
+    const key = 'prov-corr-late-failure';
+
+    await expect(service.provisionAndWait(request('corr-late-failure'), 30)).rejects.toThrow(
+      /timed out after 30ms/,
+    );
+    expect(internals.pendingProvisioning.has(key)).toBe(true);
+
+    // The operation fails after its only caller already timed out. The rejection is
+    // handled by settlement tracking, the entry is removed, and nothing stale is cached.
+    gate.reject(new Error('tunnel establishment exploded'));
+    await vi.waitFor(() => {
+      expect(internals.pendingProvisioning.has(key)).toBe(false);
+    });
+    await flushMicrotasks();
+    expect(internals.completedProvisioning.has(key)).toBe(false);
+
+    // A retry after settlement starts a fresh provisioning operation.
+    const session = await service.provisionAndWait(request('corr-late-failure'), 5_000);
+    expect(session.state).toBe('ACTIVE');
+    expect(counts.acquire).toBe(2);
+    expect(counts.establish).toBe(2);
   });
 });

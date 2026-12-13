@@ -79,7 +79,8 @@ export function usageLedgerEntryFromCounterSnapshots(
   const previousAt = Date.parse(previous.measuredAt);
   const currentAt = Date.parse(current.measuredAt);
   if (currentAt <= previousAt) throw new Error('usage counter measurement time did not advance');
-  if (current.source !== previous.source) throw new Error('usage counter source changed during an allocation');
+  if (current.source !== previous.source)
+    throw new Error('usage counter source changed during an allocation');
   if (current.bytesIn < previous.bytesIn || current.bytesOut < previous.bytesOut)
     throw new Error('usage counter reset or regressed; byte usage cannot be inferred safely');
   const bytesIn = current.bytesIn - previous.bytesIn;
@@ -262,7 +263,7 @@ export class CapacityProvisioningService {
   private readonly usageInFlight = new Map<string, Promise<void>>();
   private readonly usageStopped = new Set<string>();
   private readonly pendingProvisioning = new Map<string, Promise<ProvisioningSession>>();
-  /** Completed sessions keyed by correlationId for idempotent repeat lookups. */
+  /** Completed sessions keyed by the canonical idempotency key (`prov-${correlationId}`). */
   private readonly completedProvisioning = new Map<string, ProvisioningSession>();
 
   constructor(deps: CapacityProvisioningDependencies) {
@@ -282,16 +283,18 @@ export class CapacityProvisioningService {
     // Idempotency through the canonical transaction engine: a duplicate call with the same key
     // returns the existing session instead of starting a second provisioning.
     if (this.deps.transactionEngine) {
+      const completed = this.completedProvisioning.get(idempotencyKey);
+      if (completed) return completed;
+
       const existing = this.pendingProvisioning.get(idempotencyKey);
       if (existing) return existing;
 
       const run = this.executeProvisioningWithIdempotency(request, correlationId, idempotencyKey);
       this.pendingProvisioning.set(idempotencyKey, run);
-      try {
-        return await run;
-      } finally {
-        this.pendingProvisioning.delete(idempotencyKey);
-      }
+      // The in-flight entry is removed only when the underlying operation actually settles,
+      // never merely because a caller stopped waiting.
+      this.trackProvisioningSettlement(idempotencyKey, run);
+      return run;
     }
 
     // No transaction engine: fall back to the existing fire-and-forget behavior.
@@ -342,45 +345,59 @@ export class CapacityProvisioningService {
     if (completed) return completed;
 
     // Join an in-flight operation with the same key. The get→set sequence below is
-    // synchronous (no awaits), so concurrent callers cannot race past the check.
+    // synchronous (no awaits), so concurrent callers cannot race past the check. A joining
+    // caller gets its own timeout, but its timer never unregisters the shared operation.
     const existing = this.pendingProvisioning.get(idempotencyKey);
-    if (existing) return existing;
+    if (existing) return this.awaitProvisioningWithTimeout(existing, timeoutMs);
 
     const run = this.executeProvisioningWithIdempotency(request, correlationId, idempotencyKey);
     this.pendingProvisioning.set(idempotencyKey, run);
+    this.trackProvisioningSettlement(idempotencyKey, run);
 
-    // Track settlement so we only remove the in-flight entry once the underlying operation
-    // has settled. A timeout must never make an active operation appear absent: if the
-    // timeout fires first, `run` is still executing and the entry is retained so a concurrent
-    // caller joins the in-flight operation rather than starting a duplicate provisioning.
-    let settled = false;
-    const settle = () => {
-      settled = true;
+    return this.awaitProvisioningWithTimeout(run, timeoutMs);
+  }
+
+  /**
+   * Removes the in-flight entry only when the underlying operation actually settles.
+   * The settlement handler observes both outcomes, so a late failure after every caller has
+   * timed out is handled here instead of becoming an unhandled rejection, while a late
+   * success still populates the completed cache inside the operation itself.
+   */
+  private trackProvisioningSettlement(
+    idempotencyKey: string,
+    run: Promise<ProvisioningSession>,
+  ): void {
+    const cleanup = () => {
       if (this.pendingProvisioning.get(idempotencyKey) === run) {
         this.pendingProvisioning.delete(idempotencyKey);
       }
     };
+    run.then(cleanup, cleanup);
+  }
 
+  /**
+   * Waits for `run` at most `timeoutMs`. On timeout the caller is released at the deadline
+   * while `run` keeps executing in the background, still registered as in-flight so a retry
+   * joins it instead of starting a duplicate provisioning. The timer is cleared as soon as
+   * the operation settles first.
+   */
+  private async awaitProvisioningWithTimeout(
+    run: Promise<ProvisioningSession>,
+    timeoutMs: number,
+  ): Promise<ProvisioningSession> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const session = await Promise.race([
-        run.then((session) => {
-          settle();
-          return session;
+      return await Promise.race([
+        run,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`provisioning timed out after ${timeoutMs}ms`)),
+            timeoutMs,
+          );
         }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error(`provisioning timed out after ${timeoutMs}ms`)), timeoutMs),
-        ),
       ]);
-      return session;
     } finally {
-      // If the race resolved through `run`, settle() already ran inside the .then handler.
-      // If the timeout fired first, settled is false and we deliberately do NOT delete:
-      // `run` continues in the background and the entry stays registered.
-      if (!settled) {
-        return run.then(settle).then(() => {
-          throw new Error(`provisioning timed out after ${timeoutMs}ms`);
-        });
-      }
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -424,11 +441,11 @@ export class CapacityProvisioningService {
     const result = await this.deps.sessionStore.get(sessionId);
     if (!result) throw new Error('session was not persisted after provisioning');
 
-    // Store the completed session for idempotent repeat lookups by correlationId.
-    // Terminal sessions (ACTIVE or FAILED) are returned directly for repeat calls
-    // with the same correlationId, preventing duplicate allocation.
+    // Store the completed session under the same canonical idempotency key used for the
+    // completed-result lookup in `provisionAndWait`/`provision`, so a sequential retry
+    // returns this session instead of starting a duplicate allocation and tunnel.
     if (result.state === 'ACTIVE' || result.state === 'FAILED') {
-      this.completedProvisioning.set(correlationId, result);
+      this.completedProvisioning.set(idempotencyKey, result);
     }
 
     return result;
@@ -460,14 +477,25 @@ export class CapacityProvisioningService {
 
       // Step 4: Reservation (Allocation)
       await this.transition(session, 'RESERVED');
-      const allocation = await this.createAllocation(session, offer, entitlement, fencingToken, request);
+      const allocation = await this.createAllocation(
+        session,
+        offer,
+        entitlement,
+        fencingToken,
+        request,
+      );
       session.allocation = allocation;
       await this.deps.allocationStore.put(allocation);
 
       // Decision-epoch fencing: refuse to proceed if the runtime's mutation epoch has advanced
       // since the allocation was decided. A stale decision must not mutate the network.
-      if (this.deps.mutationBoundary && this.deps.mutationBoundary.currentEpoch() !== session.decisionEpoch) {
-        throw new Error(`decision epoch superseded: allocation epoch ${session.decisionEpoch}, current epoch ${this.deps.mutationBoundary.currentEpoch()}`);
+      if (
+        this.deps.mutationBoundary &&
+        this.deps.mutationBoundary.currentEpoch() !== session.decisionEpoch
+      ) {
+        throw new Error(
+          `decision epoch superseded: allocation epoch ${session.decisionEpoch}, current epoch ${this.deps.mutationBoundary.currentEpoch()}`,
+        );
       }
 
       // Step 5: Acquisition
@@ -564,7 +592,9 @@ export class CapacityProvisioningService {
       scope,
     );
     if (!entitlement) {
-      throw new Error('no plan-issued entitlement exists for this tenant and scope; provisioning will not create quota');
+      throw new Error(
+        'no plan-issued entitlement exists for this tenant and scope; provisioning will not create quota',
+      );
     }
     assertEntitlement(entitlement);
     if (entitlement.planId !== session.planId) {
@@ -599,7 +629,8 @@ export class CapacityProvisioningService {
     }
 
     // Filter by freshness and minimum throughput
-    return allOffers.filter((offer) =>
+    return allOffers.filter(
+      (offer) =>
       offer.throughputClassMbps >= request.targetThroughputMbps &&
       new Date(offer.expiresAt) > new Date(),
     );
@@ -633,7 +664,10 @@ export class CapacityProvisioningService {
     const requestedBytes = estimateProvisioningBytes(request);
     if (offer.quotaBytes > 0 && requestedBytes > offer.quotaBytes)
       throw new Error('requested reservation exceeds the provider offer byte quota');
-    if (entitlement.quotaBytes > 0 && requestedBytes > entitlement.quotaBytes - entitlement.usedBytes)
+    if (
+      entitlement.quotaBytes > 0 &&
+      requestedBytes > entitlement.quotaBytes - entitlement.usedBytes
+    )
       throw new Error('requested reservation exceeds the remaining entitlement quota');
     const expiresAt = Math.min(
       now.getTime() + 24 * 60 * 60 * 1000,
@@ -665,6 +699,28 @@ export class CapacityProvisioningService {
   }
 
   /**
+   * Releases an allocation and verifies the release against the allocation store before the
+   * caller may report success. A store that cannot confirm `released` is a rollback failure,
+   * never a silent success.
+   */
+  private async releaseAllocationVerified(allocation: Allocation): Promise<void> {
+    allocation.status = 'released';
+    await this.deps.allocationStore.put(allocation);
+    await this.deps.allocationStore.release(allocation.allocationId);
+    const stored = await this.deps.allocationStore.get(allocation.allocationId);
+    if (!stored) {
+      throw new Error(
+        `allocation ${allocation.allocationId} release could not be verified: not found in allocation store after release`,
+      );
+    }
+    if (stored.status !== 'released') {
+      throw new Error(
+        `allocation ${allocation.allocationId} release could not be verified: stored status is ${stored.status}`,
+      );
+    }
+  }
+
+  /**
    * Rollback provisioning on failure.
    *
    * Rolls back the route (if installed) BEFORE tearing down the tunnel (if established), so
@@ -673,7 +729,10 @@ export class CapacityProvisioningService {
    * are recorded separately and never silently treated as success. Each cleanup step is
    * attempted independently so one failure does not prevent another.
    */
-  private async performRollback(session: ProvisioningSession, error: Error): Promise<RollbackResult> {
+  private async performRollback(
+    session: ProvisioningSession,
+    error: Error,
+  ): Promise<RollbackResult> {
     const rollbackFailures: string[] = [];
     this.stopUsageMetering(session.sessionId);
     await this.transition(session, 'FAILED', error.message);
@@ -684,10 +743,15 @@ export class CapacityProvisioningService {
     if (session.tunnelId && session.tunnelConfig && this.deps.rollbackRoute) {
       const destinationPrefix = session.destinationPrefix;
       if (!destinationPrefix) {
-        rollbackFailures.push(`route-rollback-failed:${session.tunnelId}: missing destinationPrefix`);
+        rollbackFailures.push(
+          `route-rollback-failed:${session.tunnelId}: missing destinationPrefix`,
+        );
       } else {
         try {
-          const routeRolledBack = await this.deps.rollbackRoute(session.tunnelId, destinationPrefix);
+          const routeRolledBack = await this.deps.rollbackRoute(
+            session.tunnelId,
+            destinationPrefix,
+          );
           if (!routeRolledBack) {
             rollbackFailures.push(`route-rollback-failed:${session.tunnelId}`);
           }
@@ -700,7 +764,13 @@ export class CapacityProvisioningService {
     } else if (session.tunnelId && session.tunnelConfig && !this.deps.rollbackRoute) {
       // A route was installed (tunnel established) but no rollback function exists: a mandatory
       // cleanup dependency missing after a mutation occurred is a rollback failure.
-      rollbackFailures.push(`route-rollback-failed:${session.tunnelId}: no rollbackRoute configured`);
+      rollbackFailures.push(
+        `route-rollback-failed:${session.tunnelId}: no rollbackRoute configured`,
+      );
+    } else if (session.tunnelId && !session.tunnelConfig) {
+      // A tunnel was established but its config was not recorded, so the installed route
+      // cannot be identified or removed. Rollback cannot be proven complete.
+      rollbackFailures.push(`route-rollback-failed:${session.tunnelId}: missing tunnelConfig`);
     }
 
     // Teardown the tunnel if one was established. A tunnel that was created must be torn down
@@ -717,15 +787,32 @@ export class CapacityProvisioningService {
         );
       }
     } else if (session.tunnelId && !this.deps.teardownTunnel) {
-      rollbackFailures.push(`tunnel-teardown-failed:${session.tunnelId}: no teardownTunnel configured`);
+      rollbackFailures.push(
+        `tunnel-teardown-failed:${session.tunnelId}: no teardownTunnel configured`,
+      );
     }
 
-    // Release acquisition if exists
-    if (session.acquisitionResult && session.adapterId) {
+    // Release acquisition if one was made. The adapter must confirm the release; a missing
+    // adapter identity or a `released: false` result is a rollback failure, not a success.
+    if (session.acquisitionResult) {
+      if (!session.adapterId) {
+        rollbackFailures.push(
+          'acquisition-release-failed: missing adapterId for recorded acquisition',
+        );
+      } else {
       const adapter = this.deps.adapters.get(session.adapterId);
-      if (adapter) {
+        if (!adapter) {
+          rollbackFailures.push(
+            `acquisition-release-failed: adapter ${session.adapterId} not found`,
+          );
+        } else {
         try {
-          await adapter.release(session.acquisitionResult.acquisitionId);
+            const releaseResult = await adapter.release(session.acquisitionResult.acquisitionId);
+            if (!releaseResult?.released) {
+              rollbackFailures.push(
+                `acquisition-release-failed:${session.acquisitionResult.acquisitionId}: provider did not confirm release`,
+              );
+            }
         } catch (releaseError) {
           rollbackFailures.push(
             `acquisition-release-failed:${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
@@ -733,12 +820,12 @@ export class CapacityProvisioningService {
         }
       }
     }
+    }
 
-    // Release allocation if exists
+    // Release the allocation if one was reserved, and verify the release persisted.
     if (session.allocation) {
       try {
-        session.allocation.status = 'released';
-        await this.deps.allocationStore.put(session.allocation);
+        await this.releaseAllocationVerified(session.allocation);
       } catch (allocError) {
         rollbackFailures.push(
           `allocation-release-failed:${allocError instanceof Error ? allocError.message : String(allocError)}`,
@@ -777,20 +864,34 @@ export class CapacityProvisioningService {
    * error (if any) is preserved in `session.failureReason`. The result is persisted to the
    * session so rollback verification can confirm the exact session that was compensated.
    *
-   * A missing session with no recorded mutation is treated as success (nothing to roll back).
-   * Sessions that never reached a mutating state are released without network changes.
+   * A session that cannot be found is a rollback failure: without the exact session record
+   * there is no proof that no route, tunnel or allocation remains, so success must never be
+   * claimed for an unknown session ID. Sessions that never reached a mutating state are
+   * released without network changes, with a persisted rollback result. Repeating rollback
+   * for a session whose persisted rollback already succeeded is idempotent: the preserved
+   * result is returned without re-running destructive cleanup steps.
    */
   async rollbackProvisioning(sessionId: string): Promise<RollbackResult> {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) {
-      // No session recorded: nothing was provisioned for this session ID, so there is nothing
-      // to roll back. This is not proof that no route, tunnel or allocation remains - it means
-      // this process has no record of having created them.
-      return { success: true, failures: [] };
+      return {
+        success: false,
+        failures: [
+          `rollback-failed:${sessionId}: session not found; cannot verify rollback for an unknown session`,
+        ],
+      };
+    }
+
+    // Idempotent repeat: a persisted successful rollback for this exact session is returned
+    // as-is. Re-running route/tunnel teardown could tear down a different session's tunnel
+    // that has since been established on the same single-tunnel control plane.
+    if (session.rollbackResult?.success === true) {
+      return { success: true, failures: [], session };
     }
 
     // If the session never reached a mutating state, there is nothing network-facing to undo.
-    // Release any allocation that was reserved, since no tunnel or route was ever established.
+    // Release any allocation that was reserved, since no tunnel or route was ever established,
+    // and persist the rollback outcome on the session either way.
     if (
       session.state === 'REQUESTED' ||
       session.state === 'AUTHORIZED' ||
@@ -798,20 +899,23 @@ export class CapacityProvisioningService {
     ) {
       if (session.allocation) {
         try {
-          session.allocation.status = 'released';
-          await this.deps.allocationStore.put(session.allocation);
+          await this.releaseAllocationVerified(session.allocation);
         } catch (allocError) {
           const errorMsg = allocError instanceof Error ? allocError.message : String(allocError);
-          await this.transition(session, 'FAILED', `allocation-release-failed:${errorMsg}`);
+          const failures = [`allocation-release-failed:${errorMsg}`];
+          await this.transition(session, 'FAILED', failures[0]);
+          session.rollbackResult = { success: false, failures: [...failures] };
           await this.deps.sessionStore.put(session);
+          this.activeSessions.delete(session.sessionId);
           return {
             success: false,
-            failures: [`allocation-release-failed:${errorMsg}`],
+            failures,
             session,
           };
         }
       }
       await this.transition(session, 'RELEASED');
+      session.rollbackResult = { success: true, failures: [] };
       await this.deps.sessionStore.put(session);
       this.activeSessions.delete(session.sessionId);
       return { success: true, failures: [], session };
@@ -849,8 +953,15 @@ export class CapacityProvisioningService {
    * it stops the meter and moves the session to DEGRADED with the reason preserved.
    */
   private startUsageMetering(session: ProvisioningSession): void {
-    if (!session.allocation || !session.entitlement || !session.tunnelId || !this.usageBaselines.has(session.sessionId)) {
-      throw new Error('cannot start metering without an allocation, entitlement, tunnel and real counter baseline');
+    if (
+      !session.allocation ||
+      !session.entitlement ||
+      !session.tunnelId ||
+      !this.usageBaselines.has(session.sessionId)
+    ) {
+      throw new Error(
+        'cannot start metering without an allocation, entitlement, tunnel and real counter baseline',
+      );
     }
 
     const sessionId = session.sessionId;
@@ -906,7 +1017,13 @@ export class CapacityProvisioningService {
   }
 
   private async recordUsageSample(session: ProvisioningSession): Promise<void> {
-    if (session.state !== 'ACTIVE' || !session.allocation || !session.entitlement || !session.tunnelId) return;
+    if (
+      session.state !== 'ACTIVE' ||
+      !session.allocation ||
+      !session.entitlement ||
+      !session.tunnelId
+    )
+      return;
     const previous = this.usageBaselines.get(session.sessionId);
     if (!previous) throw new Error('real usage counter baseline is unavailable');
     const current = assertUsageCounterSnapshot(
@@ -914,7 +1031,11 @@ export class CapacityProvisioningService {
     );
     // A terminal transition must never be followed by a late ledger write.
     if (session.state !== 'ACTIVE') return;
-    const entry = usageLedgerEntryFromCounterSnapshots(session.allocation.allocationId, previous, current);
+    const entry = usageLedgerEntryFromCounterSnapshots(
+      session.allocation.allocationId,
+      previous,
+      current,
+    );
     if (entry) {
       await this.deps.usageLedgerStore.append(entry);
       await this.deps.entitlementStore.updateUsage(
@@ -955,15 +1076,74 @@ export class CapacityProvisioningService {
    * session: the caller is responsible for disambiguating by correlationId or sessionId when
    * multiple sessions exist for the same tenant/plan.
    */
-  async getSessionByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined> {
+  async getSessionByTenantAndPlan(
+    tenantId: string,
+    planId: string,
+  ): Promise<ProvisioningSession | undefined> {
     // First check the durable session store so sessions survive daemon restart.
     const stored = await this.deps.sessionStore.findByTenantAndPlan(tenantId, planId);
     if (stored && !isTerminalSessionState(stored.state)) return stored;
     // Fall back to in-flight sessions keyed by sessionId; scan for matching tenant/plan.
     for (const session of this.activeSessions.values()) {
-      if (session.tenantId === tenantId && session.planId === planId && !isTerminalSessionState(session.state)) return session;
+      if (
+        session.tenantId === tenantId &&
+        session.planId === planId &&
+        !isTerminalSessionState(session.state)
+      )
+        return session;
     }
     return undefined;
+  }
+
+  /**
+   * Find the exact session started under a correlation ID. Unlike the tenant/plan lookup this
+   * identifies one provisioning execution (including terminal sessions, whose persisted
+   * rollback outcome must stay visible) instead of an arbitrary match for the tenant/plan.
+   * When tenant/plan are supplied they must also match. The session store is consulted by
+   * tenant/plan when available, and the stored session is accepted only when its recorded
+   * correlationId matches exactly.
+   */
+  async getSessionByCorrelationId(
+    correlationId: string,
+    tenantId?: string,
+    planId?: string,
+  ): Promise<ProvisioningSession | undefined> {
+    const matches = (session: ProvisioningSession): boolean =>
+      session.correlationId === correlationId &&
+      (tenantId === undefined || session.tenantId === tenantId) &&
+      (planId === undefined || session.planId === planId);
+
+    const completed = this.completedProvisioning.get(`prov-${correlationId}`);
+    if (completed && matches(completed)) return completed;
+
+    for (const session of this.activeSessions.values()) {
+      if (matches(session)) return session;
+    }
+
+    if (tenantId !== undefined && planId !== undefined) {
+      const stored = await this.deps.sessionStore.findByTenantAndPlan(tenantId, planId);
+      if (stored && matches(stored)) return stored;
+    }
+
+    return undefined;
+  }
+
+  /**
+   * Truthfully verifies rollback for one exact session, including terminal sessions that are
+   * no longer in the active map. Verification requires a persisted successful rollback result
+   * for that session; a missing session, a missing or failed persisted result, or an
+   * allocation that is not verifiably released all fail verification.
+   */
+  async verifyRollback(sessionId: string): Promise<boolean> {
+    const session = await this.deps.sessionStore.get(sessionId);
+    if (!session) return false;
+    if (!session.rollbackResult || session.rollbackResult.success !== true) return false;
+    if (session.allocation) {
+      const stored = await this.deps.allocationStore.get(session.allocation.allocationId);
+      const status = stored?.status ?? session.allocation.status;
+      if (status !== 'released') return false;
+    }
+    return true;
   }
 
   /**
@@ -1093,7 +1273,10 @@ export class InMemoryProvisioningSessionStore implements ProvisioningSessionStor
     this.sessions.set(session.sessionId, { ...session });
   }
 
-  async findByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined> {
+  async findByTenantAndPlan(
+    tenantId: string,
+    planId: string,
+  ): Promise<ProvisioningSession | undefined> {
     for (const session of this.sessions.values()) {
       if (session.tenantId === tenantId && session.planId === planId) return { ...session };
     }

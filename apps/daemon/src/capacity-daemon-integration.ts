@@ -41,7 +41,10 @@ import {
 } from '@irp/gateway-registry';
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
 import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
-import { createLinuxHttpsDestinationVerifier, type LinuxHttpsDestinationProbeOptions } from '@irp/linux-client';
+import {
+  createLinuxHttpsDestinationVerifier,
+  type LinuxHttpsDestinationProbeOptions,
+} from '@irp/linux-client';
 import {
   type RoutePlan,
   type Route,
@@ -58,8 +61,20 @@ import type { GatewayUsageLedger, PrivilegedMutationBoundary } from '@irp/resili
  */
 interface TunnelRecord {
   tunnelId: string;
-  tunnelConfig: CapacityProvisioningDependencies['establishTunnel'] extends (config: infer T) => unknown ? T : never;
+  tunnelConfig: CapacityProvisioningDependencies['establishTunnel'] extends (
+    config: infer T,
+  ) => unknown
+    ? T
+    : never;
+  /**
+   * The actual interface established by the tunnel provider for this tunnel, resolved from
+   * the authoritative tunnel control-plane result. Never the acquisition-requested
+   * interface name: that is a request, not proof of which interface exists.
+   */
+  interfaceName: string;
   destinationPrefix: string | undefined;
+  /** Set once this tunnel has been torn down through the control plane. */
+  tornDown?: boolean;
 }
 
 /**
@@ -67,7 +82,11 @@ interface TunnelRecord {
  * for the canonical tunnel control plane.
  */
 function toTunnelConfiguration(
-  tunnelConfig: CapacityProvisioningDependencies['establishTunnel'] extends (config: infer T) => unknown ? T : never,
+  tunnelConfig: CapacityProvisioningDependencies['establishTunnel'] extends (
+    config: infer T,
+  ) => unknown
+    ? T
+    : never,
 ): TunnelConfiguration {
   const protocol = tunnelConfig.protocol as TunnelProtocol;
   const family = tunnelConfig.remoteEndpoint.family === 'ipv6' ? 'ipv6' : 'ipv4';
@@ -79,8 +98,8 @@ function toTunnelConfiguration(
 
   const capabilities: TunnelCapability[] = [
     'systemWide',
-    ...((addressFamily === 'ipv4' || addressFamily === 'dual') ? ['ipv4' as TunnelCapability] : []),
-    ...((addressFamily === 'ipv6' || addressFamily === 'dual') ? ['ipv6' as TunnelCapability] : []),
+    ...(addressFamily === 'ipv4' || addressFamily === 'dual' ? ['ipv4' as TunnelCapability] : []),
+    ...(addressFamily === 'ipv6' || addressFamily === 'dual' ? ['ipv6' as TunnelCapability] : []),
   ];
 
   const configuration: TunnelConfiguration = {
@@ -95,9 +114,8 @@ function toTunnelConfiguration(
         allocationId: String(tunnelConfig.parameters.allocationId ?? ''),
       },
     },
-    routingMode: ((tunnelConfig.parameters.routingMode as
-      | 'fullTunnel'
-      | 'splitTunnel') ?? 'splitTunnel'),
+    routingMode:
+      (tunnelConfig.parameters.routingMode as 'fullTunnel' | 'splitTunnel') ?? 'splitTunnel',
     scope: 'system',
     dnsMode: 'resolverDecision',
     authentication: {
@@ -494,13 +512,16 @@ export function createCapacityDaemonIntegration(
       authorizedGatewayIds,
       registry,
       fleetManager,
-      verifyEgress: async (_context: SharedInfrastructureVerificationContext): Promise<VerificationResult> => {
+      verifyEgress: async (
+        _context: SharedInfrastructureVerificationContext,
+      ): Promise<VerificationResult> => {
         // The SharedInfrastructureAdapter's verifyEgress receives a verification context with the
         // tunnel config, gateway, offer and allocation. The external destination is the
         // requested destinationPrefix, NOT the tunnel peer endpoint (remoteEndpoint.host).
         // Tunnel-peer reachability is checked at tunnel establishment; external egress
         // verification must prove the requested destination is reachable through the tunnel.
-        const destinationPrefix = _context.tunnelConfig.parameters.destinationPrefix as string | undefined;
+        const destinationPrefix = _context.tunnelConfig.parameters.destinationPrefix as
+          string | undefined;
         if (!destinationPrefix) {
           return {
             verified: false,
@@ -583,14 +604,10 @@ export function createCapacityDaemonIntegration(
             readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
           }>
         > => {
-          throw new Error(
-            'no durable usage ledger available; cannot report per-allocation usage',
-          );
+          throw new Error('no durable usage ledger available; cannot report per-allocation usage');
         },
         getTotalUsage: async (): Promise<{ bytesIn: number; bytesOut: number }> => {
-          throw new Error(
-            'no durable usage ledger available; cannot report total usage',
-          );
+          throw new Error('no durable usage ledger available; cannot report total usage');
         },
       };
 
@@ -598,15 +615,24 @@ export function createCapacityDaemonIntegration(
 
   const counterReader = customCounterReader ?? createLinuxInterfaceCounterReader(netns);
   const resolveInterfaceName = (tunnelId: string): string | undefined => {
-    const record = tunnelRecords.get(tunnelId);
-    const interfaceName =
-      record && typeof record.tunnelConfig.parameters.interfaceName === 'string'
-        ? record.tunnelConfig.parameters.interfaceName
-        : undefined;
-    return interfaceName;
+    // Only the interface the tunnel provider actually established for this exact tunnel,
+    // recorded at establishment time from the control-plane result. The acquisition
+    // config's requested interface name is deliberately not consulted here.
+    return tunnelRecords.get(tunnelId)?.interfaceName;
   };
   const usageCounterReader: UsageCounterReader = customCounterReader
-    ? (customCounterReader as UsageCounterReader)
+    ? {
+        // Even an injected reader may only sample counters for a tunnel whose actual
+        // interface identity was established at provisioning time.
+        read: async (tunnelId: string) => {
+          if (!resolveInterfaceName(tunnelId)) {
+            throw new Error(
+              `no established interface identity recorded for tunnel ${tunnelId}; refusing to read byte counters for an unverified tunnel`,
+            );
+          }
+          return (customCounterReader as UsageCounterReader).read(tunnelId);
+        },
+      }
     : new TunnelBoundCounterReader(counterReader, resolveInterfaceName);
 
   const service = new CapacityProvisioningService({
@@ -617,28 +643,80 @@ export function createCapacityDaemonIntegration(
     adapters,
     // Gap 1: Tunnel teardown on rollback. The canonical tunnel control plane manages one
     // tunnel at a time; rollback() disconnects and destroys the managed tunnel.
-    teardownTunnel: async (_tunnelId: string): Promise<boolean> => {
+    teardownTunnel: async (tunnelId: string): Promise<boolean> => {
       if (!tunnelPlane) return false;
+      const record = tunnelRecords.get(tunnelId);
+      // Never tear down a tunnel this integration did not establish and identify: the
+      // control plane manages a single tunnel, and rolling it back for an unknown or
+      // already-torn-down ID could destroy a different session's tunnel.
+      if (!record) return false;
+      if (record.tornDown) return true;
+      const currentTunnelId = tunnelPlane.activeTunnel ?? tunnelPlane.managedTunnel;
+      if (currentTunnelId !== tunnelId) return false;
       try {
         // CanonicalTunnelControlPlane.rollback() takes no tunnelId; it tears down the
-        // single managed tunnel. We ignore the passed tunnelId because the plane owns
-        // the tunnel lifecycle and only manages one tunnel.
-        return await tunnelPlane.rollback();
+        // single managed tunnel, which was just verified to be this exact tunnel.
+        const rolledBack = await tunnelPlane.rollback();
+        if (rolledBack) record.tornDown = true;
+        return rolledBack;
       } catch {
         return false;
       }
     },
     establishTunnel: async (tunnelConfig) => {
       if (!tunnelPlane) {
-        throw new Error('tunnel control plane is not configured; capacity provisioning requires a tunnel');
+        throw new Error(
+          'tunnel control plane is not configured; capacity provisioning requires a tunnel',
+        );
       }
       const configuration = toTunnelConfiguration(tunnelConfig);
       const connection = await tunnelPlane.connect({ configuration });
 
-      // Validate interface ownership from the authoritative tunnel control plane.
-      // The acquisition-supplied interfaceName is a request, not proof that the kernel
-      // interface exists or belongs to this tunnel. Without authoritative ownership we
-      // cannot safely bind byte counters or destination verification to an interface.
+      try {
+        if (!connection.tunnelId) {
+          throw new Error(
+            'tunnel control plane returned no tunnelId; cannot establish tunnel interface identity',
+          );
+        }
+
+        // Resolve the actual interface identity from the authoritative tunnel control-plane
+        // result. The acquisition-supplied interfaceName is a request, not proof, and a
+        // generic `owned` status does not identify which interface was inspected. Identity
+        // must come from the provider's per-tunnel record and/or the connect result, must
+        // name this exact tunnel, must agree wherever both are present, and the inspected
+        // interface must be owned. Otherwise fail closed: byte counters, routes and HTTPS
+        // probing must never be bound to an unverified interface.
+        let actualInterfaceName: string | undefined;
+        if (typeof tunnelPlane.inspectInterfaceIdentity === 'function') {
+          const identity = await tunnelPlane.inspectInterfaceIdentity(connection.tunnelId);
+          if (!identity || identity.tunnelId !== connection.tunnelId || !identity.interfaceName) {
+            throw new Error(
+              `tunnel control plane could not establish the actual interface identity for tunnel ${connection.tunnelId}; refusing to bind counters or verification to an unverified interface`,
+            );
+          }
+          if (identity.status !== 'owned') {
+            throw new Error(
+              `tunnel ${connection.tunnelId} interface ${identity.interfaceName} is not owned by this tunnel (status: ${identity.status}); refusing to bind counters or verification to an unowned interface`,
+            );
+          }
+          actualInterfaceName = identity.interfaceName;
+        }
+        if (typeof connection.interfaceName === 'string' && connection.interfaceName.length > 0) {
+          if (
+            actualInterfaceName !== undefined &&
+            connection.interfaceName !== actualInterfaceName
+          ) {
+            throw new Error(
+              `tunnel control plane identity mismatch for tunnel ${connection.tunnelId}: connect result names ${connection.interfaceName} but provider identity names ${actualInterfaceName}; refusing to bind counters or verification`,
+            );
+          }
+          actualInterfaceName = connection.interfaceName;
+        }
+        if (actualInterfaceName === undefined) {
+          throw new Error(
+            `tunnel control plane did not return an actual interface identity for tunnel ${connection.tunnelId}; refusing to bind counters or verification to an unverified interface`,
+          );
+        }
       if (typeof tunnelPlane.inspectInterface === 'function') {
         const interfaceStatus = await tunnelPlane.inspectInterface();
         if (interfaceStatus !== 'owned') {
@@ -646,13 +724,6 @@ export function createCapacityDaemonIntegration(
             `tunnel ${connection.tunnelId} interface is not owned by this tunnel (status: ${interfaceStatus}); refusing to bind counters or verification to an unowned interface`,
           );
         }
-      } else {
-        // The tunnel control plane cannot report interface ownership. Fail closed:
-        // we cannot verify that the interface name from the acquisition config matches
-        // the actual kernel interface.
-        throw new Error(
-          `tunnel control plane does not support interface inspection; cannot verify interface ownership for tunnel ${connection.tunnelId}`,
-        );
       }
 
       // Store the destinationPrefix from tunnel config parameters only. Do not fall back to
@@ -661,24 +732,34 @@ export function createCapacityDaemonIntegration(
       tunnelRecords.set(connection.tunnelId, {
         tunnelId: connection.tunnelId,
         tunnelConfig,
+          interfaceName: actualInterfaceName,
         destinationPrefix:
           typeof tunnelConfig.parameters.destinationPrefix === 'string'
             ? tunnelConfig.parameters.destinationPrefix
             : undefined,
       });
       return { success: true, tunnelId: connection.tunnelId };
+      } catch (error) {
+        // Identity validation failed after connect: tear down this exact just-connected
+        // tunnel (still the plane's managed tunnel) so it is not leaked unaccounted for.
+        // A different tunnel now managed by the plane is never touched.
+        const current = tunnelPlane.activeTunnel ?? tunnelPlane.managedTunnel;
+        if (current === connection.tunnelId) {
+          await tunnelPlane.rollback().catch(() => false);
+        }
+        throw error;
+      }
     },
     installRoute: async (tunnelId: string, destinationPrefix: string) => {
       const record = tunnelRecords.get(tunnelId);
       if (!record) {
         throw new Error(`no tunnel record for tunnelId: ${tunnelId}`);
       }
-      const interfaceName =
-        typeof record.tunnelConfig.parameters.interfaceName === 'string'
-          ? record.tunnelConfig.parameters.interfaceName
-          : '';
+      const interfaceName = resolveInterfaceName(tunnelId) ?? '';
       if (!interfaceName) {
-        throw new Error(`tunnel ${tunnelId} has no interface name; cannot install route`);
+        throw new Error(
+          `tunnel ${tunnelId} has no established interface identity; cannot install route`,
+        );
       }
       const plan = buildTunnelRoutePlan(tunnelId, interfaceName, destinationPrefix);
       const applied = await routing.applyPlan(plan);
@@ -687,10 +768,7 @@ export function createCapacityDaemonIntegration(
     rollbackRoute: async (tunnelId: string, destinationPrefix: string) => {
       const record = tunnelRecords.get(tunnelId);
       if (!record) return false;
-      const interfaceName =
-        typeof record.tunnelConfig.parameters.interfaceName === 'string'
-          ? record.tunnelConfig.parameters.interfaceName
-          : '';
+      const interfaceName = resolveInterfaceName(tunnelId) ?? '';
       if (!interfaceName) return false;
       const plan = buildTunnelRoutePlan(tunnelId, interfaceName, destinationPrefix);
       return await routing.rollbackPlan(plan);
@@ -710,6 +788,16 @@ export function createCapacityDaemonIntegration(
       // reached through the intended path, not merely some host route. Tunnel-peer reachability
       // is checked at tunnel establishment and must not gate external destination verification.
       if (customDestinationProbe) {
+        // Even with an injected probe, verification is only meaningful for a tunnel whose
+        // actual interface identity was established from the control plane at connect time.
+        if (!resolveInterfaceName(tunnelId)) {
+          return {
+            verified: false,
+            egressVerified: false,
+            verifiedAt: new Date().toISOString(),
+            failureReason: `no established interface identity recorded for tunnel ${tunnelId}; cannot bind destination verification to the provisioned path`,
+          };
+        }
         const outcome = await customDestinationProbe(parsedDestination, context);
         return {
           verified: outcome.status === 'reachable',
@@ -757,7 +845,11 @@ export function createCapacityDaemonIntegration(
         verifiedAt: new Date().toISOString(),
         ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
         ...(outcome.status !== 'reachable'
-          ? { failureReason: outcome.reason ?? `destination ${destination} not reachable through tunnel interface ${interfaceName}` }
+          ? {
+              failureReason:
+                outcome.reason ??
+                `destination ${destination} not reachable through tunnel interface ${interfaceName}`,
+            }
           : {}),
       };
     },
@@ -799,7 +891,9 @@ export function createCapacityDaemonIntegration(
         durationDays: input.durationDays,
         ...(input.region !== undefined ? { region: input.region } : {}),
         ...(input.correlationId !== undefined ? { correlationId: input.correlationId } : {}),
-        ...(input.destinationPrefix !== undefined ? { destinationPrefix: input.destinationPrefix } : {}),
+        ...(input.destinationPrefix !== undefined
+          ? { destinationPrefix: input.destinationPrefix }
+          : {}),
       };
     },
   };

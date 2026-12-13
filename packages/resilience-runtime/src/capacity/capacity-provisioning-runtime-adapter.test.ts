@@ -20,10 +20,7 @@ import {
   CapacityProvisioningRuntimeAdapter,
   createCapacityProvisioningRuntimeAdapter,
 } from './capacity-provisioning-runtime-adapter.js';
-import {
-  CapacityProvisioningService,
-  type ProvisioningSession,
-} from './capacity-provisioning.js';
+import { CapacityProvisioningService, type ProvisioningSession } from './capacity-provisioning.js';
 import type { ActionExecution, ActionPlan, RuntimeContext } from '../domain/types.js';
 import type { PrivilegedMutationBoundary } from '../transactions/privileged-boundary.js';
 import type { ActionTransactionEngine } from '../transactions/action-transaction.js';
@@ -47,7 +44,8 @@ interface TestAcquisitionAdapter {
     providerMetadata: Record<string, unknown>;
   }>;
   release: () => Promise<{ released: boolean; releasedAt: string }>;
-  discoverOffers: () => Promise<Array<{
+  discoverOffers: () => Promise<
+    Array<{
     offerId: string;
     providerId: string;
     region: string;
@@ -62,8 +60,14 @@ interface TestAcquisitionAdapter {
     entitlementScope: string;
     validatedAt: string;
     providerMetadata: Record<string, unknown>;
-  }>>;
-  verify: () => Promise<{ verified: boolean; egressVerified: boolean; verifiedAt: string; failureReason?: string }>;
+    }>
+  >;
+  verify: () => Promise<{
+    verified: boolean;
+    egressVerified: boolean;
+    verifiedAt: string;
+    failureReason?: string;
+  }>;
 }
 
 interface TestEntitlement {
@@ -82,7 +86,9 @@ function makeSessionStore() {
   const sessions = new Map<string, ProvisioningSession>();
   return {
     get: async (sessionId: string) => sessions.get(sessionId),
-    put: async (session: ProvisioningSession) => { sessions.set(session.sessionId, { ...session }); },
+    put: async (session: ProvisioningSession) => {
+      sessions.set(session.sessionId, { ...session });
+    },
     findByTenantAndPlan: async (tenantId: string, planId: string) => {
       for (const session of sessions.values()) {
         if (session.tenantId === tenantId && session.planId === planId) return { ...session };
@@ -99,7 +105,9 @@ function makeService(stubs: {
   entitlement?: TestEntitlement;
 }): CapacityProvisioningService {
   const defaultAdapter: TestAcquisitionAdapter = {
-    adapterId: 'test-adapter',
+    // The service records adapter.adapterId on the session and looks the adapter up by
+    // that ID during rollback, so the map key and adapterId must agree.
+    adapterId: 'shared-infrastructure',
     model: 'shared-infrastructure' as CapacityAcquisitionModel,
     acquire: async () => ({
       acquisitionId: 'acq-1',
@@ -109,13 +117,19 @@ function makeService(stubs: {
         protocol: 'wireguard',
         localEndpoint: { host: '0.0.0.0', port: 0, family: 'ipv4' },
         remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
-        parameters: { gatewayId: 'gateway-1', offerId: 'offer-1', allocationId: 'alloc-1', credentialRef: 'cred-ref-1' },
+        parameters: {
+          gatewayId: 'gateway-1',
+          offerId: 'offer-1',
+          allocationId: 'alloc-1',
+          credentialRef: 'cred-ref-1',
+        },
       },
       acquiredAt: new Date().toISOString(),
       providerMetadata: {},
     }),
     release: async () => ({ released: true, releasedAt: new Date().toISOString() }),
-    discoverOffers: async () => [{
+    discoverOffers: async () => [
+      {
       offerId: 'offer-1',
       providerId: 'provider-1',
       region: 'us',
@@ -129,9 +143,18 @@ function makeService(stubs: {
       failureDomain: 'domain-1',
       entitlementScope: 'bandwidth.mbps.10.region.us',
       validatedAt: new Date().toISOString(),
-      providerMetadata: { gatewayId: 'gateway-1', evidenceRef: 'ev-1', evidenceSource: 'operator-authorized' },
-    }],
-    verify: async () => ({ verified: true, egressVerified: true, verifiedAt: new Date().toISOString() }),
+        providerMetadata: {
+          gatewayId: 'gateway-1',
+          evidenceRef: 'ev-1',
+          evidenceSource: 'operator-authorized',
+        },
+      },
+    ],
+    verify: async () => ({
+      verified: true,
+      egressVerified: true,
+      verifiedAt: new Date().toISOString(),
+    }),
   };
 
   const adapters = stubs.adapters ?? new Map([['shared-infrastructure', defaultAdapter]]);
@@ -147,7 +170,9 @@ function makeService(stubs: {
     status: 'active',
   };
 
-  const entitlements = new Map<string, TestEntitlement>([[`${entitlement.tenantId}:${entitlement.scope}`, entitlement]]);
+  const entitlements = new Map<string, TestEntitlement>([
+    [`${entitlement.tenantId}:${entitlement.scope}`, entitlement],
+  ]);
 
   return new CapacityProvisioningService({
     entitlementStore: {
@@ -156,17 +181,26 @@ function makeService(stubs: {
         return undefined;
       },
       getByTenantAndScope: async (tenantId: string, scope: string) => {
-        for (const e of entitlements.values()) if (e.tenantId === tenantId && e.scope === scope) return e;
+        for (const e of entitlements.values())
+          if (e.tenantId === tenantId && e.scope === scope) return e;
         return undefined;
       },
       put: async () => undefined,
       updateUsage: async () => undefined,
     },
-    allocationStore: {
-      get: async () => undefined,
-      put: async () => undefined,
-      release: async () => undefined,
+    allocationStore: (() => {
+      const allocations = new Map<string, { allocationId: string; status: string }>();
+      return {
+        get: async (id: string) => allocations.get(id) as never,
+        put: async (a: { allocationId: string; status: string }) => {
+          allocations.set(a.allocationId, { ...a });
     },
+        release: async (id: string) => {
+          const stored = allocations.get(id);
+          if (stored) stored.status = 'released';
+        },
+      };
+    })(),
     usageLedgerStore: {
       append: async () => undefined,
       getByAllocation: async () => [],
@@ -178,9 +212,20 @@ function makeService(stubs: {
     installRoute: async () => true,
     rollbackRoute: async () => true,
     teardownTunnel: async () => true,
-    verifyEgress: async () => ({ verified: true, egressVerified: true, measuredThroughputMbps: 10, latencyMs: 5, verifiedAt: new Date().toISOString() }),
+    verifyEgress: async () => ({
+      verified: true,
+      egressVerified: true,
+      measuredThroughputMbps: 10,
+      latencyMs: 5,
+      verifiedAt: new Date().toISOString(),
+    }),
     usageCounterReader: {
-      read: async () => ({ bytesIn: 1000, bytesOut: 2000, measuredAt: new Date().toISOString(), source: 'tunnel-counter' }),
+      read: async () => ({
+        bytesIn: 1000,
+        bytesOut: 2000,
+        measuredAt: new Date().toISOString(),
+        source: 'tunnel-counter',
+      }),
     },
     getDecisionEpoch: () => 1,
     generateFencingToken: () => 'fence-1',
@@ -193,13 +238,51 @@ function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
     runtimeId: 'runtime-1',
     correlationId: 'corr-1',
     mode: 'live',
-    policySnapshot: { id: 'ps-1', schemaVersion: 1, createdAt: now, source: 'test', metadata: {}, policy: { allowedActions: [], deniedActions: [], capabilityRequirements: {}, securityConstraints: [], actionBudget: 10, maxConcurrentActions: 1, confidenceThreshold: 0.5, telemetryFreshnessMs: 5000, simulationOnly: false, failClosed: true } },
-    capabilitySnapshot: { id: 'cs-1', schemaVersion: 1, createdAt: now, source: 'test', metadata: {}, capabilities: [], trusted: true },
+    policySnapshot: {
+      id: 'ps-1',
+      schemaVersion: 1,
+      createdAt: now,
+      source: 'test',
+      metadata: {},
+      policy: {
+        allowedActions: [],
+        deniedActions: [],
+        capabilityRequirements: {},
+        securityConstraints: [],
+        actionBudget: 10,
+        maxConcurrentActions: 1,
+        confidenceThreshold: 0.5,
+        telemetryFreshnessMs: 5000,
+        simulationOnly: false,
+        failClosed: true,
+      },
+    },
+    capabilitySnapshot: {
+      id: 'cs-1',
+      schemaVersion: 1,
+      createdAt: now,
+      source: 'test',
+      metadata: {},
+      capabilities: [],
+      trusted: true,
+    },
     observationSnapshot: undefined,
     deadline: new Date(Date.now() + 60_000).toISOString(),
     cancelled: false,
     securityContext: { trusted: true, principal: 'test' },
-    configuration: { enabled: true, mode: 'live', cycleIntervalMs: 30_000, maxActionsPerCycle: 1, maxConcurrentActions: 1, observationFreshnessMs: 5000, decisionTimeoutMs: 30_000, verificationTimeoutMs: 30_000, recoveryTimeoutMs: 30_000, persistenceMode: 'memory', replayEnabled: false },
+    configuration: {
+      enabled: true,
+      mode: 'live',
+      cycleIntervalMs: 30_000,
+      maxActionsPerCycle: 1,
+      maxConcurrentActions: 1,
+      observationFreshnessMs: 5000,
+      decisionTimeoutMs: 30_000,
+      verificationTimeoutMs: 30_000,
+      recoveryTimeoutMs: 30_000,
+      persistenceMode: 'memory',
+      replayEnabled: false,
+    },
     compiledIntent: undefined,
     compiledIntents: undefined,
     ...overrides,
@@ -286,9 +369,12 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
     const failingAdapter: TestAcquisitionAdapter = {
       adapterId: 'failing',
       model: 'shared-infrastructure' as CapacityAcquisitionModel,
-      acquire: async () => { throw new Error('acquisition failed'); },
+      acquire: async () => {
+        throw new Error('acquisition failed');
+      },
       release: async () => ({ released: true, releasedAt: new Date().toISOString() }),
-      discoverOffers: async () => [{
+      discoverOffers: async () => [
+        {
         offerId: 'offer-1',
         providerId: 'provider-1',
         region: 'us',
@@ -302,11 +388,23 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
         failureDomain: 'domain-1',
         entitlementScope: 'bandwidth.mbps.10.region.us',
         validatedAt: new Date().toISOString(),
-        providerMetadata: { gatewayId: 'gateway-1', evidenceRef: 'ev-1', evidenceSource: 'operator-authorized' },
-      }],
-    verify: async () => ({ verified: true, egressVerified: true, verifiedAt: new Date().toISOString() }),
+          providerMetadata: {
+            gatewayId: 'gateway-1',
+            evidenceRef: 'ev-1',
+            evidenceSource: 'operator-authorized',
+          },
+        },
+      ],
+      verify: async () => ({
+        verified: true,
+        egressVerified: true,
+        verifiedAt: new Date().toISOString(),
+      }),
     };
-    const service = makeService({ sessionStore, adapters: new Map([['shared-infrastructure', failingAdapter]]) });
+    const service = makeService({
+      sessionStore,
+      adapters: new Map([['shared-infrastructure', failingAdapter]]),
+    });
     const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
 
     const plan = makePlan({
@@ -383,9 +481,15 @@ describe('CapacityProvisioningRuntimeAdapter.verify', () => {
       destinationPrefix: '198.51.100.0/24',
     });
     const execution: ActionExecution = {
-      id: 'exec-1', schemaVersion: 1, createdAt: new Date().toISOString(),
-      correlationId: 'corr-1', source: 'test', metadata: {},
-      status: 'success', simulated: false, actionId: 'action-1',
+      id: 'exec-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: {},
+      status: 'success',
+      simulated: false,
+      actionId: 'action-1',
       afterState: { applied: true, state: 'ACTIVE' },
     };
 
@@ -403,10 +507,50 @@ describe('CapacityProvisioningRuntimeAdapter.verify', () => {
 
     const plan = makePlan({});
     const execution: ActionExecution = {
-      id: 'exec-1', schemaVersion: 1, createdAt: new Date().toISOString(),
-      correlationId: 'corr-1', source: 'test', metadata: {},
-      status: 'failed', simulated: false, actionId: 'action-1',
+      id: 'exec-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: {},
+      status: 'failed',
+      simulated: false,
+      actionId: 'action-1',
       afterState: { applied: false },
+    };
+
+    const result = await adapter.verify(plan, execution, makeContext());
+    expect(result.status).toBe('failed');
+  });
+
+  it('fails verification when the execution session does not exist', async () => {
+    const sessionStore = makeSessionStore();
+    const service = makeService({ sessionStore });
+    const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
+
+    const plan = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+    });
+    await adapter.execute(plan, makeContext());
+
+    // An execution naming a different (nonexistent) session must not be verified
+    // against whatever session happens to exist for this tenant/plan.
+    const execution: ActionExecution = {
+      id: 'exec-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: { sessionId: 'session-does-not-exist' },
+      status: 'success',
+      simulated: false,
+      actionId: 'action-1',
+      afterState: { applied: true, sessionId: 'session-does-not-exist', state: 'ACTIVE' },
     };
 
     const result = await adapter.verify(plan, execution, makeContext());
@@ -438,7 +582,7 @@ describe('CapacityProvisioningRuntimeAdapter.rollback', () => {
     expect(session).toBeUndefined();
   });
 
-  it('handles missing session gracefully', async () => {
+  it('fails closed when no exact session exists for this execution', async () => {
     const sessionStore = makeSessionStore();
     const service = makeService({ sessionStore, adapters: new Map() });
     const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
@@ -450,7 +594,10 @@ describe('CapacityProvisioningRuntimeAdapter.rollback', () => {
       durationDays: 7,
     });
     const result = await adapter.rollback(plan, makeContext());
-    expect(result.status).toBe('success');
+    // Without the exact session there is no proof that nothing remains applied,
+    // so rollback must not be reported as successful.
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('no exact provisioning session');
   });
 });
 
@@ -471,6 +618,22 @@ describe('CapacityProvisioningRuntimeAdapter.verifyRollback', () => {
 
     const result = await adapter.verifyRollback(plan, makeContext());
     expect(result.status).toBe('success');
+  });
+
+  it('fails rollback verification when no exact session exists', async () => {
+    const sessionStore = makeSessionStore();
+    const service = makeService({ sessionStore, adapters: new Map() });
+    const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
+
+    const plan = makePlan({
+      tenantId: 'never-provisioned',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+    });
+    const result = await adapter.verifyRollback(plan, makeContext());
+    // A missing session is not proof of rollback after a mutation may have occurred.
+    expect(result.status).toBe('failed');
   });
 
   it('fails rollback verification for an active session', async () => {
@@ -525,7 +688,11 @@ describe('idempotency through the service (no recursive transactionEngine.execut
     const transactionEngine = {
       execute: vi.fn(),
     } as unknown as ActionTransactionEngine;
-    const adapter = new CapacityProvisioningRuntimeAdapter({ service, transactionEngine, runtimeId: 'test' });
+    const adapter = new CapacityProvisioningRuntimeAdapter({
+      service,
+      transactionEngine,
+      runtimeId: 'test',
+    });
 
     const plan = makePlan({
       tenantId: 'tenant-1',
@@ -550,7 +717,11 @@ describe('idempotency through the service (no recursive transactionEngine.execut
     const sessionStore = makeSessionStore();
     const service = makeService({ sessionStore });
     const transactionEngine = { execute: vi.fn() } as unknown as ActionTransactionEngine;
-    const adapter = new CapacityProvisioningRuntimeAdapter({ service, transactionEngine, runtimeId: 'test' });
+    const adapter = new CapacityProvisioningRuntimeAdapter({
+      service,
+      transactionEngine,
+      runtimeId: 'test',
+    });
 
     const plan = makePlan({
       tenantId: 'tenant-1',
@@ -616,7 +787,11 @@ describe('decision-epoch fencing through PrivilegedMutationBoundary', () => {
     const mutationBoundary = {
       currentEpoch: () => 1,
     } as unknown as PrivilegedMutationBoundary;
-    const adapter = new CapacityProvisioningRuntimeAdapter({ service, mutationBoundary, runtimeId: 'test' });
+    const adapter = new CapacityProvisioningRuntimeAdapter({
+      service,
+      mutationBoundary,
+      runtimeId: 'test',
+    });
 
     const plan = makePlan({
       tenantId: 'tenant-1',

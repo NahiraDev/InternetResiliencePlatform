@@ -10,9 +10,7 @@
  * entitlement, adapter, tunnel or counter reader.
  */
 
-import {
-  describe, expect, it, vi, beforeEach, afterEach,
-} from 'vitest';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import {
   RuntimeAdapterRegistry,
   type RuntimeContext,
@@ -21,8 +19,8 @@ import {
   type UsageCounterReader,
   type CanonicalDestinationOutcome,
   type GatewayUsageState,
+  type GatewayUsageLedger,
   type ProvisioningSession,
-  type Allocation,
   type ProvisioningSessionStore,
   type AllocationStore,
 } from '@irp/resilience-runtime';
@@ -38,40 +36,80 @@ import {
 interface TunnelControlPlaneStub {
   configured: boolean;
   activeTunnel: string | undefined;
+  managedTunnel: string | undefined;
   connectCalls: number;
+  rollbackCalls: number;
   connectError: Error | undefined;
   verifyResult: boolean;
-  connect: (
-    request?: { providerId?: string; configuration?: unknown },
-  ) => Promise<{ tunnelId: string; providerId: string; connectionId: string }>;
+  /** The actual interface the provider established, distinct from any requested name. */
+  actualInterfaceName: string;
+  connect: (request?: {
+    providerId?: string;
+    configuration?: unknown;
+  }) => Promise<{
+    tunnelId: string;
+    providerId: string;
+    connectionId: string;
+    interfaceName?: string;
+  }>;
   verify: (tunnelId: string) => Promise<boolean>;
   rollback: () => Promise<boolean>;
   inspectInterface: () => Promise<'absent' | 'owned' | 'foreign'>;
+  inspectInterfaceIdentity: (
+    tunnelId: string,
+  ) => Promise<
+    { tunnelId: string; interfaceName: string; status: 'absent' | 'owned' | 'foreign' } | undefined
+  >;
 }
 
-function makeTunnelControlPlane(overrides: {
-  connectResult?: { tunnelId: string; providerId: string; connectionId: string };
+function makeTunnelControlPlane(
+  overrides: {
+    connectResult?: {
+      tunnelId: string;
+      providerId: string;
+      connectionId: string;
+      interfaceName?: string;
+    };
   connectError?: Error;
   verifyResult?: boolean;
-} = {}): TunnelControlPlaneStub {
+    actualInterfaceName?: string;
+  } = {},
+): TunnelControlPlaneStub {
   const verifyResult = overrides.verifyResult ?? true;
   const stub: TunnelControlPlaneStub = {
     configured: true,
     activeTunnel: undefined,
+    managedTunnel: undefined,
     connectCalls: 0,
+    rollbackCalls: 0,
     connectError: overrides.connectError,
     verifyResult,
+    actualInterfaceName: overrides.actualInterfaceName ?? 'wg-actual0',
     connect: async (_request?: { providerId?: string; configuration?: unknown }) => {
       if (stub.connectError) throw stub.connectError;
-      return overrides.connectResult ?? {
+      stub.connectCalls += 1;
+      const result = overrides.connectResult ?? {
         tunnelId: 'tunnel-test-1',
         providerId: 'provider-test-1',
         connectionId: 'conn-test-1',
+        interfaceName: stub.actualInterfaceName,
       };
+      stub.activeTunnel = result.tunnelId;
+      stub.managedTunnel = result.tunnelId;
+      return result;
     },
     verify: async (_tunnelId: string) => stub.verifyResult,
-    rollback: async () => true,
+    rollback: async () => {
+      stub.rollbackCalls += 1;
+      stub.activeTunnel = undefined;
+      stub.managedTunnel = undefined;
+      return true;
+    },
     inspectInterface: async () => 'owned',
+    inspectInterfaceIdentity: async (tunnelId: string) =>
+      stub.activeTunnel === tunnelId
+        ? { tunnelId, interfaceName: stub.actualInterfaceName, status: 'owned' as const }
+        : undefined,
   };
   return stub;
 }
@@ -83,22 +121,30 @@ interface NetworkControlPlaneStub {
     reason?: string;
     latencyMs?: number;
   };
-  verifyDestination: (_destination: unknown, _context: unknown) => Promise<{
+  verifyDestination: (
+    _destination: unknown,
+    _context: unknown,
+  ) => Promise<{
     status: 'reachable' | 'failed' | 'unknown';
     reason?: string;
     latencyMs?: number;
   }>;
 }
 
-function makeNetworkControlPlane(overrides: {
+function makeNetworkControlPlane(
+  overrides: {
   verifyDestinationResult?: {
     status: 'reachable' | 'failed' | 'unknown';
     reason?: string;
     latencyMs?: number;
   };
   verifyDestinationError?: Error;
-} = {}): NetworkControlPlaneStub {
-  const verifyDestinationResult = overrides.verifyDestinationResult ?? { status: 'reachable', latencyMs: 5 };
+  } = {},
+): NetworkControlPlaneStub {
+  const verifyDestinationResult = overrides.verifyDestinationResult ?? {
+    status: 'reachable',
+    latencyMs: 5,
+  };
   const stub: NetworkControlPlaneStub = {
     verifyDestinationError: overrides.verifyDestinationError,
     verifyDestinationResult,
@@ -119,12 +165,14 @@ interface RoutingEngineStub {
   rollbackPlan: (plan: unknown) => Promise<boolean>;
 }
 
-function makeRoutingEngine(overrides: {
+function makeRoutingEngine(
+  overrides: {
   applyPlanResult?: { verification: { status: 'succeeded' | 'failed' } };
   applyPlanError?: Error;
   rollbackPlanResult?: boolean;
   rollbackPlanError?: Error;
-} = {}): RoutingEngineStub {
+  } = {},
+): RoutingEngineStub {
   const applyPlanResult = overrides.applyPlanResult ?? { verification: { status: 'succeeded' } };
   const rollbackPlanResult = overrides.rollbackPlanResult ?? true;
   const stub: RoutingEngineStub = {
@@ -263,9 +311,12 @@ function insertEntitlement(integration: CapacityDaemonIntegration): void {
 
 function insertTestAdapter(integration: CapacityDaemonIntegration): void {
   integration.adapters.set('shared-infrastructure', {
-    adapterId: 'test-adapter',
+    // Must match the map key: the service records adapter.adapterId on the session
+    // and looks the adapter up by that ID when releasing an acquisition.
+    adapterId: 'shared-infrastructure',
     model: 'shared-infrastructure',
-    discoverOffers: async () => [{
+    discoverOffers: async () => [
+      {
       offerId: 'offer-1',
       providerId: 'provider-1',
       region: 'us',
@@ -284,7 +335,8 @@ function insertTestAdapter(integration: CapacityDaemonIntegration): void {
         evidenceRef: 'ev-1',
         evidenceSource: 'operator-authorized',
       },
-    }],
+      },
+    ],
     acquire: async () => ({
       acquisitionId: 'acq-1',
       providerResourceId: 'gateway-1',
@@ -305,7 +357,11 @@ function insertTestAdapter(integration: CapacityDaemonIntegration): void {
       providerMetadata: {},
     }),
     release: async () => ({ released: true }),
-    verify: async () => ({ verified: true, egressVerified: true, verifiedAt: new Date().toISOString() }),
+    verify: async () => ({
+      verified: true,
+      egressVerified: true,
+      verifiedAt: new Date().toISOString(),
+    }),
   } as never);
 }
 
@@ -320,7 +376,10 @@ function makeUsageCounterReader() {
       source: 'tunnel-counter' as const,
     }),
     // Allow tests to advance the counter
-    setBytes: (inB: number, outB: number) => { bytesIn = inB; bytesOut = outB; },
+    setBytes: (inB: number, outB: number) => {
+      bytesIn = inB;
+      bytesOut = outB;
+    },
   } as unknown as UsageCounterReader;
 }
 
@@ -409,8 +468,13 @@ describe('daemon capacity-provisioning lifecycle', () => {
   let networkControlPlane!: NetworkControlPlaneStub;
   let routing!: RoutingEngineStub;
   // Mutable probe impl so individual lifecycle tests can make egress verification fail or be absent.
-  let customDestinationProbeImpl: (destination: RoutingDestination, context: RuntimeContext) => Promise<CanonicalDestinationOutcome> =
-    async () => ({ status: 'reachable' as const, latencyMs: 5 });
+  let customDestinationProbeImpl: (
+    destination: RoutingDestination,
+    context: RuntimeContext,
+  ) => Promise<CanonicalDestinationOutcome> = async () => ({
+    status: 'reachable' as const,
+    latencyMs: 5,
+  });
 
   beforeEach(() => {
     customDestinationProbeImpl = async () => ({ status: 'reachable' as const, latencyMs: 5 });
@@ -427,7 +491,8 @@ describe('daemon capacity-provisioning lifecycle', () => {
       netns: undefined,
       authorizedGatewayIds: [],
       usageCounterReader: makeUsageCounterReader(),
-      customDestinationProbe: async (destination, context) => customDestinationProbeImpl(destination, context),
+      customDestinationProbe: async (destination, context) =>
+        customDestinationProbeImpl(destination, context),
     });
     registry = new RuntimeAdapterRegistry();
     integration.registerIn(registry);
@@ -749,7 +814,7 @@ describe('daemon capacity-provisioning adapter verification and rollback', () =>
     expect(result.status).toBe('failed');
   });
 
-  it('rollback handles missing session gracefully', async () => {
+  it('rollback fails closed when no exact session exists', async () => {
     const integration = createCapacityDaemonIntegration({
       tunnelPlane: makeTunnelControlPlane(),
       routing: makeRoutingEngine() as never,
@@ -774,7 +839,9 @@ describe('daemon capacity-provisioning adapter verification and rollback', () =>
       }),
       makeContext(),
     );
-    expect(result.status).toBe('success');
+    // No exact session means rollback cannot be proven; a missing session must
+    // never be reported as a successful rollback.
+    expect(result.status).toBe('failed');
   });
 
   it('commit is a no-op', async () => {
@@ -824,7 +891,12 @@ describe('LedgerStoreAdapter usage accounting', () => {
       bytesOut: 0,
       samples: 0,
       recentEntries: [],
-      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      lastSnapshot: {
+        bytesIn: 0,
+        bytesOut: 0,
+        measuredAt: '2026-01-01T00:00:00.000Z',
+        source: 'tunnel-counter',
+      },
       gatewayId: 'gw-1',
       interfaceName: 'wg0',
       startedAt: '2026-01-01T00:00:00.000Z',
@@ -868,7 +940,12 @@ describe('LedgerStoreAdapter usage accounting', () => {
       bytesOut: 0,
       samples: 0,
       recentEntries: [],
-      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      lastSnapshot: {
+        bytesIn: 0,
+        bytesOut: 0,
+        measuredAt: '2026-01-01T00:00:00.000Z',
+        source: 'tunnel-counter',
+      },
       gatewayId: 'gw-1',
       interfaceName: 'wg0',
       startedAt: '2026-01-01T00:00:00.000Z',
@@ -908,7 +985,8 @@ describe('LedgerStoreAdapter usage accounting', () => {
     const ledger = new TestLedger();
     const adapter = makeLedgerAdapter(ledger);
 
-    await expect(adapter.append({
+    await expect(
+      adapter.append({
       entryId: 'e-1',
       allocationId: 'missing-alloc',
       timestamp: '2026-01-01T00:01:00.000Z',
@@ -916,7 +994,8 @@ describe('LedgerStoreAdapter usage accounting', () => {
       bytesOut: 200,
       windowMs: 60_000,
       source: 'tunnel-counter',
-    })).rejects.toThrow(/no usage allocation/);
+      }),
+    ).rejects.toThrow(/no usage allocation/);
   });
 
   it('rejects invalid counter snapshot (negative bytes)', async () => {
@@ -927,7 +1006,12 @@ describe('LedgerStoreAdapter usage accounting', () => {
       bytesOut: 0,
       samples: 0,
       recentEntries: [],
-      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      lastSnapshot: {
+        bytesIn: 0,
+        bytesOut: 0,
+        measuredAt: '2026-01-01T00:00:00.000Z',
+        source: 'tunnel-counter',
+      },
       gatewayId: 'gw-1',
       interfaceName: 'wg0',
       startedAt: '2026-01-01T00:00:00.000Z',
@@ -937,7 +1021,8 @@ describe('LedgerStoreAdapter usage accounting', () => {
 
     const adapter = makeLedgerAdapter(ledger);
 
-    await expect(adapter.append({
+    await expect(
+      adapter.append({
       entryId: 'e-1',
       allocationId: 'alloc-1',
       timestamp: '2026-01-01T00:01:00.000Z',
@@ -945,7 +1030,8 @@ describe('LedgerStoreAdapter usage accounting', () => {
       bytesOut: 200,
       windowMs: 60_000,
       source: 'tunnel-counter',
-    })).rejects.toThrow(/bytesIn/);
+      }),
+    ).rejects.toThrow(/bytesIn/);
   });
 
   it('rejects invalid counter snapshot (unsafe bytes)', async () => {
@@ -956,7 +1042,12 @@ describe('LedgerStoreAdapter usage accounting', () => {
       bytesOut: 0,
       samples: 0,
       recentEntries: [],
-      lastSnapshot: { bytesIn: 0, bytesOut: 0, measuredAt: '2026-01-01T00:00:00.000Z', source: 'tunnel-counter' },
+      lastSnapshot: {
+        bytesIn: 0,
+        bytesOut: 0,
+        measuredAt: '2026-01-01T00:00:00.000Z',
+        source: 'tunnel-counter',
+      },
       gatewayId: 'gw-1',
       interfaceName: 'wg0',
       startedAt: '2026-01-01T00:00:00.000Z',
@@ -966,7 +1057,8 @@ describe('LedgerStoreAdapter usage accounting', () => {
 
     const adapter = makeLedgerAdapter(ledger);
 
-    await expect(adapter.append({
+    await expect(
+      adapter.append({
       entryId: 'e-1',
       allocationId: 'alloc-1',
       timestamp: '2026-01-01T00:01:00.000Z',
@@ -974,7 +1066,8 @@ describe('LedgerStoreAdapter usage accounting', () => {
       bytesOut: 200,
       windowMs: 60_000,
       source: 'tunnel-counter',
-    })).rejects.toThrow(/bytesIn/);
+      }),
+    ).rejects.toThrow(/bytesIn/);
   });
 });
 
@@ -1005,7 +1098,7 @@ describe('rollback RESERVED session releases allocation', () => {
       allocation: {
         allocationId: 'alloc-reserved',
         status: 'reserved',
-      } as Allocation,
+      } as NonNullable<ProvisioningSession['allocation']>,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       correlationId: 'corr-reserved',
@@ -1021,13 +1114,150 @@ describe('rollback RESERVED session releases allocation', () => {
     await svc.deps.sessionStore.put(session);
 
     // Also put the allocation in the allocation store.
-    await svc.deps.allocationStore.put(session.allocation);
+    await svc.deps.allocationStore.put(session.allocation!);
 
     const result = await integration.service.rollbackProvisioning('sess-reserved');
     expect(result.success).toBe(true);
 
-    // The allocation should now be released.
+    // The allocation should now be released, the rollback outcome persisted on the
+    // exact session, and rollback verification should confirm it.
     const alloc = await svc.deps.allocationStore.get('alloc-reserved');
-    expect(alloc.status).toBe('released');
+    expect(alloc!.status).toBe('released');
+    const stored = await integration.service.getSession('sess-reserved');
+    expect(stored!.rollbackResult?.success).toBe(true);
+    await expect(integration.service.verifyRollback('sess-reserved')).resolves.toBe(true);
+  });
+});
+
+describe('capacity tunnel interface identity', () => {
+  function setupIdentityIntegration(
+    tunnelPlane: TunnelControlPlaneStub,
+    routing = makeRoutingEngine(),
+  ) {
+    const integration = createCapacityDaemonIntegration({
+      tunnelPlane,
+      routing: routing as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+      customDestinationProbe: async () => ({ status: 'reachable' as const, latencyMs: 5 }),
+    });
+    setupProvisioning(integration);
+    const registry = new RuntimeAdapterRegistry();
+    integration.registerIn(registry);
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    return { integration, adapter, routing };
+  }
+
+  const plan = () =>
+    makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+    });
+
+  it('uses the provider-established interface, not the acquisition-requested name', async () => {
+    const tunnelPlane = makeTunnelControlPlane();
+    const routing = makeRoutingEngine();
+    const appliedInterfaces: string[] = [];
+    routing.applyPlan = async (routePlan: unknown) => {
+      const selected = routePlan as { selectedPath?: { route?: { interfaceName?: string } } };
+      appliedInterfaces.push(selected.selectedPath?.route?.interfaceName ?? '');
+      return { verification: { status: 'succeeded' as const } };
+    };
+    const { adapter } = setupIdentityIntegration(tunnelPlane, routing);
+
+    const result = await adapter.execute(plan(), makeContext());
+    expect(result.status).toBe('success');
+    // The acquisition requested 'wg-test'; the provider actually established
+    // 'wg-actual0', and only the actual interface may be used for routing.
+    expect(appliedInterfaces).toEqual(['wg-actual0']);
+  });
+
+  it('fails closed when the control plane cannot establish interface identity', async () => {
+    const tunnelPlane = makeTunnelControlPlane();
+    tunnelPlane.inspectInterfaceIdentity = async () => undefined;
+    // Even the connect result carries no interface name in this scenario.
+    const baseConnect = tunnelPlane.connect;
+    tunnelPlane.connect = async (request) => {
+      const { interfaceName: _dropped, ...rest } = await baseConnect(request);
+      return rest;
+    };
+    const { adapter } = setupIdentityIntegration(tunnelPlane);
+
+    const result = await adapter.execute(plan(), makeContext());
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('interface identity');
+    // The just-connected but unverified tunnel was torn down again, not leaked.
+    expect(tunnelPlane.rollbackCalls).toBe(1);
+    expect(tunnelPlane.activeTunnel).toBeUndefined();
+  });
+
+  it('fails closed when the connect result and provider identity disagree', async () => {
+    const tunnelPlane = makeTunnelControlPlane({
+      connectResult: {
+        tunnelId: 'tunnel-test-1',
+        providerId: 'provider-test-1',
+        connectionId: 'conn-test-1',
+        interfaceName: 'wg-someone-elses-interface',
+      },
+    });
+    const { adapter } = setupIdentityIntegration(tunnelPlane);
+
+    const result = await adapter.execute(plan(), makeContext());
+    expect(result.status).toBe('failed');
+    expect(result.error).toContain('identity mismatch');
+    expect(tunnelPlane.rollbackCalls).toBe(1);
+  });
+
+  it('never tears down a different session tunnel during rollback', async () => {
+    const tunnelPlane = makeTunnelControlPlane();
+    const { integration, adapter } = setupIdentityIntegration(tunnelPlane);
+
+    const exec = await adapter.execute(plan(), makeContext());
+    expect(exec.status).toBe('success');
+    const sessionId = (exec.afterState as { sessionId: string }).sessionId;
+
+    // The single-tunnel control plane now manages a different session's tunnel.
+    tunnelPlane.activeTunnel = 'tunnel-other-session';
+    tunnelPlane.managedTunnel = 'tunnel-other-session';
+
+    const result = await integration.service.rollbackProvisioning(sessionId);
+    expect(result.success).toBe(false);
+    expect(result.failures.some((f) => f.includes('tunnel-teardown-failed'))).toBe(true);
+    // The plane must not have been rolled back for the other session's tunnel.
+    expect(tunnelPlane.rollbackCalls).toBe(0);
+    await expect(integration.service.verifyRollback(sessionId)).resolves.toBe(false);
+  });
+
+  it('does not tear the plane down twice when rollback is retried after a route failure', async () => {
+    const tunnelPlane = makeTunnelControlPlane();
+    const routing = makeRoutingEngine();
+    const { integration, adapter } = setupIdentityIntegration(tunnelPlane, routing);
+
+    const exec = await adapter.execute(plan(), makeContext());
+    expect(exec.status).toBe('success');
+    const sessionId = (exec.afterState as { sessionId: string }).sessionId;
+
+    // First rollback attempt: route removal fails, but the tunnel teardown succeeds.
+    routing.rollbackPlanResult = false;
+    const first = await integration.service.rollbackProvisioning(sessionId);
+    expect(first.success).toBe(false);
+    expect(tunnelPlane.rollbackCalls).toBe(1);
+
+    // Retry now that route removal works: the already-torn-down tunnel is reported
+    // torn down from the record, without rolling back whatever the plane manages now.
+    routing.rollbackPlanResult = true;
+    const second = await integration.service.rollbackProvisioning(sessionId);
+    expect(second.success).toBe(true);
+    expect(tunnelPlane.rollbackCalls).toBe(1);
+    await expect(integration.service.verifyRollback(sessionId)).resolves.toBe(true);
   });
 });

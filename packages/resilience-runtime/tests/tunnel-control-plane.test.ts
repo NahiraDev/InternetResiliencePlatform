@@ -88,6 +88,9 @@ class HealthyProvider implements TunnelProvider {
   }
   async disconnect(): Promise<void> {}
   async destroy(): Promise<void> {}
+  async inspectInterfaceIdentity(tunnelId: string) {
+    return { tunnelId, interfaceName: 'wg-a', status: 'owned' as const };
+  }
 }
 
 const buildPlane = (options?: {
@@ -131,6 +134,22 @@ describe('TunnelRegistryControlPlane', () => {
     });
     expect(plane.activeTunnel).toBe('tun-a');
     await expect(plane.verify('tun-a')).resolves.toBe(true);
+  });
+
+  it('returns the actual provider-established interface identity for the managed tunnel', async () => {
+    const plane = buildPlane();
+    // Before connect there is no managed tunnel, so no identity can be established.
+    await expect(plane.inspectInterfaceIdentity('tun-a')).resolves.toBeUndefined();
+
+    const connection = await plane.connect();
+    expect(connection.interfaceName).toBe('wg-a');
+    await expect(plane.inspectInterfaceIdentity('tun-a')).resolves.toEqual({
+      tunnelId: 'tun-a',
+      interfaceName: 'wg-a',
+      status: 'owned',
+    });
+    // Identity is only ever reported for the exact managed tunnel.
+    await expect(plane.inspectInterfaceIdentity('some-other-tunnel')).resolves.toBeUndefined();
   });
 
   it('fails closed when not configured', async () => {

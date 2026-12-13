@@ -55,6 +55,19 @@ export interface CanonicalTunnelControlPlane {
   readonly managedTunnel?: string | undefined;
   /** Read-only ownership of the configured interface name. */
   inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
+  /**
+   * The actual interface identity established for `tunnelId`, as reported by the tunnel
+   * provider itself. A generic `owned` status from `inspectInterface` does not identify
+   * which interface was inspected and is not a substitute for this result.
+   */
+  inspectInterfaceIdentity?: (tunnelId: string) => Promise<
+    | {
+        tunnelId: string;
+        interfaceName: string;
+        status: 'absent' | 'owned' | 'foreign';
+      }
+    | undefined
+  >;
   readonly connect: (request?: {
     providerId?: string;
     configuration?: TunnelConfiguration;
@@ -62,6 +75,8 @@ export interface CanonicalTunnelControlPlane {
     tunnelId: string;
     providerId: string;
     connectionId: string;
+    /** Actual interface established by the provider for this tunnel, when it can name one. */
+    interfaceName?: string;
   }>;
   /** Reconnects the existing managed tunnel without creating a second tunnel object. */
   readonly reconnect?: (request?: { providerId?: string; tunnelId?: string }) => Promise<{
@@ -475,7 +490,12 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
             typeof revision === 'string' ? revision : undefined,
           );
           const done = report.outcome === 'reverted' || report.outcome === 'already-reverted';
-          const execution = createAdapterExecution(plan, context, false, done ? 'success' : 'failed');
+          const execution = createAdapterExecution(
+            plan,
+            context,
+            false,
+            done ? 'success' : 'failed',
+          );
           return { ...execution, metadata: { ...execution.metadata, revert: report } };
         }
         default:
@@ -521,8 +541,7 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
           const applied = this.appliedGateways.get(plan.selectedAction.id);
           if (!applied || applied.gatewayId !== selectedGatewayId)
             return createAdapterVerification(plan, context, 'failed');
-          if (!applied.egressVerified)
-            return createAdapterVerification(plan, context, 'failed');
+          if (!applied.egressVerified) return createAdapterVerification(plan, context, 'failed');
           const gatewaySelection = this.controlPlane.gatewaySelection;
           if (gatewaySelection.verify) {
             // The gateway plane proves its own tunnel and its own configured destination.
@@ -533,8 +552,7 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
             const tunnelHealthy = await this.controlPlane.tunnel
               ?.verify(applied.tunnelId)
               .catch(() => false);
-            if (tunnelHealthy !== true)
-              return createAdapterVerification(plan, context, 'failed');
+            if (tunnelHealthy !== true) return createAdapterVerification(plan, context, 'failed');
           }
         }
         const health = await this.controlPlane.connectivity.registry
@@ -628,7 +646,9 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
     const intent = plan.selectedAction.intent;
     if (intent !== 'connectivity_failover' && intent !== 'provider_switch') return undefined;
     const gatewaySelection = this.controlPlane.gatewaySelection;
-    return gatewaySelection?.configured && gatewaySelection.rollback && gatewaySelection.verifyRollback
+    return gatewaySelection?.configured &&
+      gatewaySelection.rollback &&
+      gatewaySelection.verifyRollback
       ? gatewaySelection
       : undefined;
   }

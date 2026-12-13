@@ -8,6 +8,7 @@ import type {
   TunnelConfiguration,
   TunnelConnection,
   TunnelHealth,
+  TunnelInterfaceIdentity,
   TunnelProvider,
   TunnelType,
   RoutingMode,
@@ -301,6 +302,20 @@ export class WireGuardProvider implements TunnelProvider {
     // The same ownership rule discardOrphan removes by.
     return peers.every((key) => key === this.peer.publicKey) ? 'owned' : 'foreign';
   }
+  /**
+   * The actual interface this provider bound to `tunnelId` at connect time, taken from the
+   * provider's own runtime record rather than from any caller-supplied configuration.
+   * Undefined when this provider has no live tunnel under that ID.
+   */
+  async inspectInterfaceIdentity(tunnelId: string): Promise<TunnelInterfaceIdentity | undefined> {
+    const runtime = this.runtime.get(tunnelId);
+    if (!runtime) return undefined;
+    return {
+      tunnelId,
+      interfaceName: runtime.interfaceName,
+      status: await this.inspectInterface(),
+    };
+  }
   async discardOrphan(): Promise<boolean> {
     const peers = await this.existingPeers();
     if (peers === undefined) return false;
@@ -430,7 +445,9 @@ export class WireGuardProvider implements TunnelProvider {
 
     const rows = result.stdout.trim().split(/\r?\n/).filter(Boolean);
     if (rows.length !== 1) {
-      throw new Error('WireGuard transfer-counter response must contain exactly the configured peer');
+      throw new Error(
+        'WireGuard transfer-counter response must contain exactly the configured peer',
+      );
     }
     const fields = rows[0]!.trim().split(/\s+/);
     if (fields.length !== 3 || fields[0] !== this.peer.publicKey) {
@@ -565,7 +582,11 @@ function assertPeer(peer: WireGuardPeerConfig): void {
   if (peer.allowedIPs.length === 0)
     throw new Error('WireGuard peer must declare at least one allowed IP');
   for (const cidr of peer.allowedIPs) {
-    if (!/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}\/(?:[0-9]|[1-2][0-9]|3[0-2])$|^[0-9a-fA-F:]+\/(?:[0-9]|[1-9][0-9]|1[0-2][0-8])$/.test(cidr))
+    if (
+      !/^(?:[0-9]{1,3}\.){3}[0-9]{1,3}\/(?:[0-9]|[1-2][0-9]|3[0-2])$|^[0-9a-fA-F:]+\/(?:[0-9]|[1-9][0-9]|1[0-2][0-8])$/.test(
+        cidr,
+      )
+    )
       throw new Error(`invalid WireGuard allowed IP: ${cidr}`);
   }
   if (peer.endpoint !== undefined && !/^[^\s:]+:\d+$/.test(peer.endpoint))
