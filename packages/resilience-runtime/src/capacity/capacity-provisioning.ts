@@ -412,14 +412,6 @@ export class CapacityProvisioningService {
       const acquisitionResult = await adapter.acquire(offer, entitlement, allocation);
       session.acquisitionResult = acquisitionResult;
 
-      // Step 6: Tunnel Establishment & Route Installation
-      await this.transition(session, 'PROVISIONED');
-      const tunnelResult = await this.deps.establishTunnel(acquisitionResult.tunnelConfig);
-      if (!tunnelResult.success) {
-        throw new Error('tunnel establishment failed');
-      }
-      session.tunnelId = tunnelResult.tunnelId;
-      session.tunnelConfig = acquisitionResult.tunnelConfig;
       // The intended destination is the request's destinationPrefix, never the tunnel peer
       // endpoint (remoteEndpoint.host). Routing the tunnel peer through its own tunnel would
       // be recursive: the peer is reachable via the underlay, not through the tunnel.
@@ -429,6 +421,27 @@ export class CapacityProvisioningService {
           'no destinationPrefix in provisioning request; cannot install route without a destination',
         );
       }
+
+      // Add destinationPrefix to tunnel config for rollback/verification.
+      // The tunnel config must carry the destinationPrefix so rollback and verification
+      // can reference the correct destination (not the tunnel peer endpoint).
+      const tunnelConfigWithDestination = {
+        ...acquisitionResult.tunnelConfig,
+        parameters: {
+          ...acquisitionResult.tunnelConfig.parameters,
+          destinationPrefix,
+        },
+      };
+
+      // Step 6: Tunnel Establishment & Route Installation
+      await this.transition(session, 'PROVISIONED');
+      const tunnelResult = await this.deps.establishTunnel(tunnelConfigWithDestination);
+      if (!tunnelResult.success) {
+        throw new Error('tunnel establishment failed');
+      }
+      session.tunnelId = tunnelResult.tunnelId;
+      // Store the tunnel config with destinationPrefix for rollback/verification
+      session.tunnelConfig = tunnelConfigWithDestination;
       // Install the route to the external destination through the new tunnel. This is a real
       // host mutation through the canonical RoutingEngine; it must succeed before verification.
       const routeInstalled = await this.deps.installRoute(tunnelResult.tunnelId, destinationPrefix);
@@ -600,16 +613,20 @@ export class CapacityProvisioningService {
     // so traffic stops flowing through the tunnel before it is destroyed. A false result or
     // exception is a rollback failure; it must be surfaced alongside the original error.
     if (session.tunnelId && session.tunnelConfig && this.deps.rollbackRoute) {
-      const destinationPrefix = session.destinationPrefix ?? session.tunnelConfig.remoteEndpoint.host;
-      try {
-        const routeRolledBack = await this.deps.rollbackRoute(session.tunnelId, destinationPrefix);
-        if (!routeRolledBack) {
-          rollbackFailures.push(`route-rollback-failed:${session.tunnelId}`);
+      const destinationPrefix = session.destinationPrefix;
+      if (!destinationPrefix) {
+        rollbackFailures.push(`route-rollback-failed:${session.tunnelId}: missing destinationPrefix`);
+      } else {
+        try {
+          const routeRolledBack = await this.deps.rollbackRoute(session.tunnelId, destinationPrefix);
+          if (!routeRolledBack) {
+            rollbackFailures.push(`route-rollback-failed:${session.tunnelId}`);
+          }
+        } catch (routeRollbackError) {
+          rollbackFailures.push(
+            `route-rollback-threw:${routeRollbackError instanceof Error ? routeRollbackError.message : String(routeRollbackError)}`,
+          );
         }
-      } catch (routeRollbackError) {
-        rollbackFailures.push(
-          `route-rollback-threw:${routeRollbackError instanceof Error ? routeRollbackError.message : String(routeRollbackError)}`,
-        );
       }
     }
 
