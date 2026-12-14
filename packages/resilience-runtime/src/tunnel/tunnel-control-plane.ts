@@ -80,18 +80,16 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     try {
       const connection = await this.manager.connect(tunnel.id);
       this.activeTunnelId = tunnel.id;
-      // Name the actual interface the provider established for this tunnel. The provider's
-      // per-tunnel identity record is authoritative; the provider-generated tunnel metadata
-      // from `create` is the fallback. Caller-supplied configuration never proves identity.
+      // Name the actual interface only from the provider's per-tunnel identity record.
+      // Generic tunnel metadata can be influenced by caller-supplied configuration and is
+      // never accepted as proof of which interface belongs to this tunnel.
       const identity = await this.provider
         ?.inspectInterfaceIdentity?.(tunnel.id)
         .catch(() => undefined);
       const interfaceName =
         identity?.tunnelId === tunnel.id && identity.interfaceName
           ? identity.interfaceName
-          : typeof tunnel.metadata?.interfaceName === 'string'
-            ? tunnel.metadata.interfaceName
-            : undefined;
+          : undefined;
       return {
         tunnelId: tunnel.id,
         providerId,

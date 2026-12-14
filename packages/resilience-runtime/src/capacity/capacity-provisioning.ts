@@ -87,7 +87,9 @@ export function usageLedgerEntryFromCounterSnapshots(
   const bytesOut = current.bytesOut - previous.bytesOut;
   if (bytesIn === 0 && bytesOut === 0) return undefined;
   const entry: UsageLedgerEntry = {
-    entryId: `usage-${randomUUID()}`,
+    // Deterministic measurement identity: replaying the same cumulative sample cannot
+    // mint a second charge under a fresh random ID.
+    entryId: `usage-${allocationId}-${current.measuredAt}`,
     allocationId,
     timestamp: current.measuredAt,
     bytesIn,
@@ -138,6 +140,15 @@ export interface UsageCounterReader {
   read(tunnelId: string): Promise<UsageCounterSnapshot>;
 }
 
+/** The outcome of reconciling one persisted capacity session after restart. */
+export interface CapacityRecoveryReport {
+  readonly sessionId: string;
+  readonly outcome: 'recovered' | 'failed' | 'skipped';
+  readonly tunnelId?: string;
+  readonly interfaceName?: string;
+  readonly reason?: string;
+}
+
 export interface RollbackResult {
   readonly success: boolean;
   /** Every cleanup failure, preserved alongside the original provisioning error. */
@@ -162,6 +173,28 @@ export interface ProvisioningSession {
   verificationResult?: VerificationResult;
   adapterId?: string;
   tunnelId?: string;
+  /**
+   * The actual interface established by the tunnel provider for {@link tunnelId}, as
+   * verified at establishment/recovery time. The acquisition-requested interface name is
+   * never accepted as this identity.
+   */
+  tunnelInterfaceName?: string;
+  /**
+   * The real cumulative counter snapshot at the point accounting began. Persisted so a
+   * restart resumes from the exact durable ledger baseline instead of taking a fresh
+   * baseline that would hide already-flowing traffic.
+   */
+  usageBaseline?: UsageCounterSnapshot;
+  /**
+   * The verified operational facts behind an ACTIVE session. A persisted state string is
+   * not proof; verification and restart recovery require these exact values to match.
+   */
+  operationalProof?: {
+    readonly tunnelId: string;
+    readonly interfaceName: string;
+    readonly destinationPrefix: string;
+    readonly verifiedAt: string;
+  };
   /**
    * The intended external destination prefix for this session. Stored so rollback can
    * reference the correct route destination (never the tunnel peer endpoint).
@@ -209,16 +242,58 @@ export interface AllocationStore {
   release(allocationId: string): Promise<void>;
 }
 
+/** The real allocation identity a durable usage ledger must account for. */
+export interface UsageAllocationSeed {
+  readonly allocationId: string;
+  readonly gatewayId: string;
+  /** The provider-established interface bound to counters and verification. */
+  readonly interfaceName: string;
+  readonly entitlementId?: string;
+  readonly startedAt: string;
+}
+
+/** The durable result of applying one cumulative counter sample. */
+export interface UsageSampleRecord {
+  readonly outcome: 'recorded' | 'no-change' | 'duplicate' | 'counter-reset';
+  readonly entry?: UsageLedgerEntry;
+  readonly total: { readonly bytesIn: number; readonly bytesOut: number };
+}
+
+/** The persisted cumulative accounting state for one allocation. */
+export interface UsageLedgerAllocation {
+  readonly allocationId: string;
+  readonly gatewayId: string;
+  readonly interfaceName: string;
+  readonly entitlementId?: string;
+  readonly startedAt: string;
+  readonly baseline: UsageCounterSnapshot;
+  readonly total: { readonly bytesIn: number; readonly bytesOut: number };
+}
+
 export interface UsageLedgerStore {
   append(entry: UsageLedgerEntry): Promise<void>;
+  /** Idempotently creates durable accounting from a real pre-activation baseline. */
+  beginAllocation(seed: UsageAllocationSeed, baseline: UsageCounterSnapshot): Promise<void>;
+  /** Applies one cumulative sample idempotently against the durable baseline. */
+  recordSample(allocationId: string, sample: UsageCounterSnapshot): Promise<UsageSampleRecord>;
+  /** Folds a finished allocation into durable closed totals. Idempotent when absent. */
+  closeAllocation(allocationId: string): Promise<void>;
+  /** Returns the exact durable allocation, or undefined when accounting never began. */
+  getAllocation(allocationId: string): Promise<UsageLedgerAllocation | undefined>;
   getByAllocation(allocationId: string): Promise<UsageLedgerEntry[]>;
   getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }>;
+  /** Total measured bytes charged to one entitlement, running and closed. */
+  getMeteredUsageForEntitlement(entitlementId: string): Promise<number>;
 }
 
 export interface ProvisioningSessionStore {
   get(sessionId: string): Promise<ProvisioningSession | undefined>;
   put(session: ProvisioningSession): Promise<void>;
+  /** All persisted sessions, newest write last. Recovery must never rely on one arbitrary row. */
+  list(): Promise<ProvisioningSession[]>;
   findByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined>;
+  /** Every persisted session for this tenant/plan, regardless of state. */
+  findAllByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession[]>;
   /**
    * Exact-execution lookup used by recovery after a restart. When a store can provide it,
    * the service prefers it over the tenant/plan fallback and never mistakes another
@@ -233,8 +308,21 @@ export interface CapacityProvisioningDependencies {
   usageLedgerStore: UsageLedgerStore;
   sessionStore: ProvisioningSessionStore;
   adapters: Map<string, AcquisitionAdapter>;
-  // Tunnel establishment function (provided by tunnel subsystem)
-  establishTunnel: (config: TunnelConfig) => Promise<{ success: boolean; tunnelId: string }>;
+  // Tunnel establishment function (provided by tunnel subsystem). The provider-established
+  // interface name is returned when the provider can identify it; it is never a request name.
+  establishTunnel: (
+    config: TunnelConfig,
+  ) => Promise<{ success: boolean; tunnelId: string; interfaceName?: string }>;
+  /**
+   * Resumes the exact persisted tunnel after a restart and proves its actual interface
+   * identity. Must not create a second tunnel when the host still carries the persisted one
+   * and must fail closed when ownership cannot be proven.
+   */
+  recoverTunnel?: (input: {
+    tunnelId: string;
+    tunnelConfig: TunnelConfig;
+    expectedInterfaceName: string;
+  }) => Promise<{ tunnelId: string; interfaceName: string }>;
   // Route installation function (provided by routing subsystem)
   installRoute: (tunnelId: string, destinationPrefix: string) => Promise<boolean>;
   // Route rollback function (provided by routing subsystem). Required for verified rollback
@@ -277,46 +365,46 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Start a new capacity provisioning session. Idempotent: the same `correlationId` (or
-   * `idempotencyKey`) returns the in-flight or completed session instead of starting a duplicate.
-   * When `transactionEngine` is configured, the session start itself is an idempotent transaction.
+   * Start a new capacity provisioning session and return its actual terminal outcome.
+   * Idempotent for the same correlationId. There is deliberately no fire-and-forget branch:
+   * a caller that needs only acceptance plus polling must use `provisionStart` below; this
+   * method never presents a REQUESTED state as a completed result.
    */
   async provision(request: ProvisioningRequest): Promise<ProvisioningSession> {
+    return this.provisionAndWait(request);
+  }
+
+  /**
+   * Explicit asynchronous-start contract: persists one REQUESTED operation under a durable
+   * correlation identity and returns immediately without network mutations. The caller must
+   * resolve the result through `provisionAndWait` (or the runtime adapter), never by treating
+   * the returned state as activation.
+   */
+  async provisionStart(
+    request: ProvisioningRequest,
+  ): Promise<{ readonly correlationId: string; readonly session: ProvisioningSession }> {
     estimateProvisioningBytes(request);
     const correlationId = request.correlationId ?? `cap-${randomUUID()}`;
-    const idempotencyKey = `prov-${correlationId}`;
 
-    // Idempotency through the canonical transaction engine: a duplicate call with the same key
-    // returns the existing session instead of starting a second provisioning.
-    if (this.deps.transactionEngine) {
-      const completed = this.completedProvisioning.get(idempotencyKey);
-      if (completed) return completed;
-
-      const existing = this.pendingProvisioning.get(idempotencyKey);
-      if (existing) return existing;
-
-      const run = this.executeProvisioningWithIdempotency(request, correlationId, idempotencyKey);
-      this.pendingProvisioning.set(idempotencyKey, run);
-      // The in-flight entry is removed only when the underlying operation actually settles,
-      // never merely because a caller stopped waiting.
-      this.trackProvisioningSettlement(idempotencyKey, run);
-      return run;
-    }
-
-    // No transaction engine: fall back to the existing fire-and-forget behavior.
     const persisted = await this.getSessionByCorrelationId(
       correlationId,
       request.tenantId,
       request.planId,
     );
-    if (persisted?.state === 'ACTIVE') return persisted;
-
-    const sessionId = `prov-${randomUUID()}`;
-    const decisionEpoch = this.deps.getDecisionEpoch();
-    const fencingToken = this.deps.generateFencingToken();
+    if (persisted) {
+      if (persisted.state === 'ACTIVE') return { correlationId, session: persisted };
+      if (!isTerminalSessionState(persisted.state)) {
+        throw new Error(
+          `nonterminal provisioning operation ${persisted.sessionId} already exists for correlation ${correlationId}; reconcile it before starting another`,
+        );
+      }
+      // A terminal retry is a new explicit operation; provisionAndWait starts it only
+      // after the caller asks for the outcome.
+      return { correlationId, session: persisted };
+    }
 
     const session: ProvisioningSession = {
-      sessionId,
+      sessionId: `prov-${randomUUID()}`,
       tenantId: request.tenantId,
       planId: request.planId,
       state: 'REQUESTED',
@@ -325,19 +413,12 @@ export class CapacityProvisioningService {
       ...(request.destinationPrefix !== undefined
         ? { destinationPrefix: request.destinationPrefix }
         : {}),
-      decisionEpoch,
+      decisionEpoch: this.deps.getDecisionEpoch(),
       correlationId,
     };
-
     await this.deps.sessionStore.put(session);
-    this.activeSessions.set(sessionId, session);
-
-    // Execute provisioning asynchronously
-    this.executeProvisioning(session, request, fencingToken).catch((error) => {
-      this.handleFailure(session, error);
-    });
-
-    return session;
+    this.activeSessions.set(session.sessionId, session);
+    return { correlationId, session };
   }
 
   /**
@@ -423,17 +504,51 @@ export class CapacityProvisioningService {
     correlationId: string,
     idempotencyKey: string,
   ): Promise<ProvisioningSession> {
-    // Acknowledged ACTIVE work outlives the process. Reusing its correlation id after a
-    // restart returns that session instead of acquiring a second allocation or tunnel.
+    // A prior nonterminal operation with this correlation identity is reconciled first.
+    // It is never silently superseded by a fresh session ID and a second acquisition.
     const persisted = await this.getSessionByCorrelationId(
       correlationId,
       request.tenantId,
       request.planId,
     );
-    if (persisted?.state === 'ACTIVE') {
+    if (persisted && !isTerminalSessionState(persisted.state)) {
+      // A REQUESTED operation has acquired nothing; an explicit outcome request resumes that
+      // exact session instead of compensating it and starting a different session ID.
+      if (persisted.state === 'REQUESTED') {
       this.activeSessions.set(persisted.sessionId, persisted);
-      this.completedProvisioning.set(idempotencyKey, persisted);
-      return persisted;
+        try {
+          await this.executeProvisioning(persisted, request, this.deps.generateFencingToken());
+        } catch (error) {
+          await this.handleFailure(
+            persisted,
+            error instanceof Error ? error : new Error(String(error)),
+          );
+          throw error;
+        }
+        const resumed = await this.deps.sessionStore.get(persisted.sessionId);
+        if (!resumed) throw new Error('session was not persisted after resuming provisioning');
+        if (resumed.state === 'ACTIVE' || resumed.state === 'FAILED') {
+          this.completedProvisioning.set(idempotencyKey, resumed);
+        }
+        return resumed;
+      }
+
+      const reconciled = await this.reconcilePersistedSession(persisted.sessionId);
+      const current = await this.deps.sessionStore.get(persisted.sessionId);
+      if (reconciled.outcome === 'recovered' && current?.state === 'ACTIVE') {
+        this.activeSessions.set(current.sessionId, current);
+        this.completedProvisioning.set(idempotencyKey, current);
+        return current;
+      }
+      // An interrupted early operation was safely compensated to a terminal state; a retry
+      // may now start the caller's new explicit operation.
+      if (current && isTerminalSessionState(current.state)) {
+        this.activeSessions.delete(current.sessionId);
+      } else {
+        throw new Error(
+          `existing nonterminal provisioning operation ${persisted.sessionId} could not be reconciled (${reconciled.outcome}): ${reconciled.reason ?? 'unspecified'}`,
+        );
+      }
     }
 
     const sessionId = `prov-${randomUUID()}`;
@@ -556,27 +671,38 @@ export class CapacityProvisioningService {
         },
       };
 
-      // Step 6: Tunnel Establishment & Route Installation
+      // Step 6: Tunnel establishment, durable metering baseline, then route installation.
       await this.transition(session, 'PROVISIONED');
       const tunnelResult = await this.deps.establishTunnel(tunnelConfigWithDestination);
       if (!tunnelResult.success) {
         throw new Error('tunnel establishment failed');
       }
+      if (!tunnelResult.interfaceName) {
+        throw new Error(
+          `tunnel provider did not establish an interface identity for tunnel ${tunnelResult.tunnelId}; refusing to route or meter an unverified tunnel`,
+        );
+      }
       session.tunnelId = tunnelResult.tunnelId;
+      session.tunnelInterfaceName = tunnelResult.interfaceName;
       // Store the tunnel config with destinationPrefix for rollback/verification
       session.tunnelConfig = tunnelConfigWithDestination;
+
+      // Read and durably begin accounting BEFORE any route is installed. This is the
+      // pre-activation metering boundary: no traffic may flow through an unaccounted
+      // allocation, and a failed ledger initialization can never produce ACTIVE.
+      const usageBaseline = assertUsageCounterSnapshot(
+        await this.deps.usageCounterReader.read(tunnelResult.tunnelId),
+      );
+      await this.beginUsageAllocation(session, usageBaseline);
+      session.usageBaseline = usageBaseline;
+      this.usageBaselines.set(session.sessionId, usageBaseline);
+
       // Install the route to the external destination through the new tunnel. This is a real
       // host mutation through the canonical RoutingEngine; it must succeed before verification.
       const routeInstalled = await this.deps.installRoute(tunnelResult.tunnelId, destinationPrefix);
       if (!routeInstalled) {
         throw new Error('route installation failed');
       }
-      // Take a real counter baseline before activating the allocation. Missing or invalid
-      // counters must fail provisioning; there is deliberately no synthetic usage fallback.
-      const usageBaseline = assertUsageCounterSnapshot(
-        await this.deps.usageCounterReader.read(tunnelResult.tunnelId),
-      );
-      this.usageBaselines.set(session.sessionId, usageBaseline);
 
       // Step 7: Verification
       await this.transition(session, 'VERIFIED');
@@ -586,6 +712,12 @@ export class CapacityProvisioningService {
       if (!verification.verified || !verification.egressVerified) {
         throw new Error(verification.failureReason ?? 'verification failed');
       }
+      session.operationalProof = {
+        tunnelId: tunnelResult.tunnelId,
+        interfaceName: tunnelResult.interfaceName,
+        destinationPrefix,
+        verifiedAt: new Date().toISOString(),
+      };
 
       // Step 8: Commit - activate allocation
       allocation.status = 'active';
@@ -627,10 +759,21 @@ export class CapacityProvisioningService {
       throw new Error('entitlement plan does not match the provisioning request');
     }
 
+    // The durable usage ledger is the accounting authority: issuer-recorded usedBytes plus
+    // every measured running/closed allocation. Admission therefore cannot race past samples
+    // written by another session, and no second entitlement increment can double-charge.
+    const meteredBytes = await this.deps.usageLedgerStore.getMeteredUsageForEntitlement(
+      entitlement.entitlementId,
+    );
+    const effectiveEntitlement: Entitlement = {
+      ...entitlement,
+      usedBytes: entitlement.usedBytes + meteredBytes,
+    };
+
     // This is a conservative reservation estimate, not recorded usage. Actual usage is
     // recorded separately from cumulative counters supplied by UsageCounterReader.
     const estimatedBytes = estimateProvisioningBytes(request);
-    const check = canEntitlementSatisfy(entitlement, scope, estimatedBytes);
+    const check = canEntitlementSatisfy(effectiveEntitlement, scope, estimatedBytes);
     if (!check.allowed) {
       throw new Error(`entitlement check failed: ${check.reason}`);
     }
@@ -747,6 +890,71 @@ export class CapacityProvisioningService {
   }
 
   /**
+   * Folds one allocation's durable usage totals and verifies it is no longer meterable.
+   * Closing an already-closed allocation is idempotent; leaving one open is not success.
+   */
+  private async closeUsageAllocationVerified(allocationId: string): Promise<void> {
+    await this.deps.usageLedgerStore.closeAllocation(allocationId);
+    const record = await this.deps.usageLedgerStore.getAllocation(allocationId);
+    if (record) {
+      throw new Error(
+        `usage allocation ${allocationId} close could not be verified: allocation remains open`,
+      );
+    }
+  }
+
+  /** Seeds the canonical usage allocation from a real, provider-proven baseline. */
+  private async beginUsageAllocation(
+    session: ProvisioningSession,
+    baseline: UsageCounterSnapshot,
+  ): Promise<void> {
+    const allocation = session.allocation;
+    const interfaceName = session.tunnelInterfaceName;
+    if (!allocation || !interfaceName) {
+      throw new Error(
+        'cannot begin usage accounting without a capacity allocation and a provider-established interface',
+      );
+    }
+    const gatewayId = this.resolveUsageGatewayId(session);
+    if (!gatewayId) {
+      throw new Error('cannot begin usage accounting without a real gateway/resource identity');
+    }
+    const seed: UsageAllocationSeed = {
+      allocationId: allocation.allocationId,
+      gatewayId,
+      interfaceName,
+      ...(session.entitlement ? { entitlementId: session.entitlement.entitlementId } : {}),
+      startedAt: allocation.startAt,
+    };
+    await this.deps.usageLedgerStore.beginAllocation(seed, baseline);
+    const persisted = await this.deps.usageLedgerStore.getAllocation(allocation.allocationId);
+    if (!persisted) {
+      throw new Error(
+        `usage allocation ${allocation.allocationId} could not be initialized; refusing to activate unmetered capacity`,
+      );
+    }
+    if (
+      persisted.gatewayId !== gatewayId ||
+      persisted.interfaceName !== interfaceName ||
+      (session.entitlement !== undefined &&
+        persisted.entitlementId !== session.entitlement.entitlementId) ||
+      persisted.baseline.bytesIn !== baseline.bytesIn ||
+      persisted.baseline.bytesOut !== baseline.bytesOut ||
+      persisted.baseline.source !== baseline.source
+    ) {
+      throw new Error(
+        `usage allocation ${allocation.allocationId} does not match the provisioned gateway, interface, entitlement and baseline`,
+      );
+    }
+  }
+
+  private resolveUsageGatewayId(session: ProvisioningSession): string | undefined {
+    const configured = session.tunnelConfig?.parameters?.gatewayId;
+    if (typeof configured === 'string' && configured.length > 0) return configured;
+    return session.acquisitionResult?.providerResourceId ?? session.offer?.providerId;
+  }
+
+  /**
    * Rollback provisioning on failure.
    *
    * Rolls back the route (if installed) BEFORE tearing down the tunnel (if established), so
@@ -762,6 +970,18 @@ export class CapacityProvisioningService {
     const rollbackFailures: string[] = [];
     this.stopUsageMetering(session.sessionId);
     await this.transition(session, 'FAILED', error.message);
+
+    // Close durable usage accounting exactly once before network cleanup. A failed close is
+    // a rollback failure: an allocation that remains meterable must not be reported released.
+    if (session.allocation) {
+      try {
+        await this.closeUsageAllocationVerified(session.allocation.allocationId);
+      } catch (closeError) {
+        rollbackFailures.push(
+          `usage-allocation-close-failed:${closeError instanceof Error ? closeError.message : String(closeError)}`,
+        );
+      }
+    }
 
     // Roll back the route if it was installed. Route removal happens BEFORE tunnel teardown
     // so traffic stops flowing through the tunnel before it is destroyed. A false result or
@@ -979,6 +1199,9 @@ export class CapacityProvisioningService {
    * it stops the meter and moves the session to DEGRADED with the reason preserved.
    */
   private startUsageMetering(session: ProvisioningSession): void {
+    if (!this.usageBaselines.has(session.sessionId) && session.usageBaseline) {
+      this.usageBaselines.set(session.sessionId, session.usageBaseline);
+    }
     if (
       !session.allocation ||
       !session.entitlement ||
@@ -1047,30 +1270,33 @@ export class CapacityProvisioningService {
       session.state !== 'ACTIVE' ||
       !session.allocation ||
       !session.entitlement ||
-      !session.tunnelId
+      !session.tunnelId ||
+      !session.usageBaseline
     )
       return;
-    const previous = this.usageBaselines.get(session.sessionId);
-    if (!previous) throw new Error('real usage counter baseline is unavailable');
     const current = assertUsageCounterSnapshot(
       await this.deps.usageCounterReader.read(session.tunnelId),
     );
     // A terminal transition must never be followed by a late ledger write.
     if (session.state !== 'ACTIVE') return;
-    const entry = usageLedgerEntryFromCounterSnapshots(
+    // The durable allocation's baseline is authoritative. Replaying the same measurement is
+    // a no-op, and a crash between this ledger write and the session-baseline update is
+    // repaired by the next replay rather than double-charged.
+    const result = await this.deps.usageLedgerStore.recordSample(
       session.allocation.allocationId,
-      previous,
       current,
     );
-    if (entry) {
-      await this.deps.usageLedgerStore.append(entry);
-      await this.deps.entitlementStore.updateUsage(
-        session.entitlement.entitlementId,
-        entry.bytesIn + entry.bytesOut,
+    if (result.outcome === 'counter-reset') {
+      throw new Error(
+        'usage counter reset or regressed; bytes between the last accepted sample and the reset are an explicit gap',
       );
     }
-    // Advance the baseline only after the ledger and entitlement stores acknowledge the sample.
+    if (result.outcome === 'recorded' && !result.entry) {
+      throw new Error('usage ledger recorded a sample without a ledger entry');
+    }
+    session.usageBaseline = current;
     this.usageBaselines.set(session.sessionId, current);
+    await this.deps.sessionStore.put(session);
   }
 
   /**
@@ -1097,37 +1323,213 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Find the session for a tenant and plan. Queries the durable session store first, then the
-   * in-flight active sessions map. Tenant/plan equality alone must not select an arbitrary old
-   * session: the caller is responsible for disambiguating by correlationId or sessionId when
-   * multiple sessions exist for the same tenant/plan.
+   * Reconciles one persisted session after restart. ACTIVE/DEGRADED work is recovered only
+   * when the exact tunnel, interface, route, egress and durable metering baseline can be
+   * re-proven; interrupted nonterminal work is safely compensated. A state string alone is
+   * never operational proof, and no second reservation is created for the same correlation.
+   */
+  async reconcilePersistedSession(sessionId: string): Promise<CapacityRecoveryReport> {
+    const session = await this.deps.sessionStore.get(sessionId);
+    if (!session) {
+      return { sessionId, outcome: 'failed', reason: 'persisted session not found' };
+    }
+    if (isTerminalSessionState(session.state)) {
+      return {
+        sessionId,
+        outcome: 'skipped',
+        ...(session.tunnelId ? { tunnelId: session.tunnelId } : {}),
+        reason: `session is terminal (${session.state})`,
+      };
+    }
+    if (session.state !== 'ACTIVE' && session.state !== 'DEGRADED') {
+      const result = await this.rollbackProvisioning(sessionId);
+      return {
+        sessionId,
+        outcome: result.success ? 'skipped' : 'failed',
+        ...(session.tunnelId ? { tunnelId: session.tunnelId } : {}),
+        reason: result.success
+          ? `interrupted ${session.state} session was safely compensated`
+          : result.failures.join('; ') || 'interrupted-session rollback failed',
+      };
+    }
+
+    const fail = async (reason: string): Promise<CapacityRecoveryReport> => {
+      this.stopUsageMetering(session.sessionId);
+      session.failureReason = `capacity recovery failed: ${reason}`;
+      session.updatedAt = new Date().toISOString();
+      session.state = 'DEGRADED';
+      await this.deps.sessionStore.put(session);
+      this.activeSessions.delete(session.sessionId);
+      return { sessionId, outcome: 'failed', reason };
+    };
+
+    if (
+      !session.allocation ||
+      !session.entitlement ||
+      !session.tunnelId ||
+      !session.tunnelConfig ||
+      !session.destinationPrefix ||
+      !session.tunnelInterfaceName ||
+      !session.usageBaseline ||
+      !session.operationalProof
+    ) {
+      return fail(
+        'session lacks persisted allocation, entitlement, tunnel, interface, destination, baseline or operational proof',
+      );
+    }
+    if (!this.deps.recoverTunnel) {
+      return fail(
+        'no recoverTunnel port is configured; persisted tunnel ownership cannot be proven',
+      );
+    }
+
+    const allocation = await this.deps.allocationStore.get(session.allocation.allocationId);
+    if (!allocation || allocation.status !== 'active') {
+      return fail('persisted allocation is missing or not active');
+    }
+    if (Date.parse(allocation.expiresAt) <= Date.now()) {
+      return fail('persisted allocation has expired');
+    }
+    const entitlement = await this.deps.entitlementStore.get(session.entitlement.entitlementId);
+    if (!entitlement || entitlement.status !== 'active') {
+      return fail('persisted entitlement is missing or not active');
+    }
+    if (Date.parse(entitlement.expiresAt) <= Date.now()) {
+      return fail('persisted entitlement has expired');
+    }
+
+    let usageAllocation;
+    try {
+      usageAllocation = await this.deps.usageLedgerStore.getAllocation(
+        session.allocation.allocationId,
+      );
+    } catch (error) {
+      return fail(
+        `durable usage ledger is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    if (!usageAllocation) {
+      return fail('durable usage allocation is missing; metering cannot be resumed safely');
+    }
+    if (
+      usageAllocation.gatewayId !== (this.resolveUsageGatewayId(session) ?? '') ||
+      usageAllocation.interfaceName !== session.tunnelInterfaceName ||
+      (session.entitlement.entitlementId !== undefined &&
+        usageAllocation.entitlementId !== session.entitlement.entitlementId) ||
+      usageAllocation.baseline.bytesIn !== session.usageBaseline.bytesIn ||
+      usageAllocation.baseline.bytesOut !== session.usageBaseline.bytesOut ||
+      usageAllocation.baseline.source !== session.usageBaseline.source
+    ) {
+      return fail(
+        'durable usage allocation does not match the persisted session identity and baseline',
+      );
+    }
+
+    let recovered;
+    try {
+      recovered = await this.deps.recoverTunnel({
+        tunnelId: session.tunnelId,
+        tunnelConfig: session.tunnelConfig,
+        expectedInterfaceName: session.tunnelInterfaceName,
+      });
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+    if (!recovered.interfaceName || recovered.interfaceName !== session.tunnelInterfaceName) {
+      return fail(
+        `recovered tunnel identity mismatch: expected ${session.tunnelInterfaceName}, observed ${recovered.interfaceName ?? 'none'}`,
+      );
+    }
+
+    session.entitlement = entitlement;
+    session.allocation = allocation;
+    session.tunnelId = recovered.tunnelId;
+    session.tunnelInterfaceName = recovered.interfaceName;
+    this.usageBaselines.set(session.sessionId, session.usageBaseline);
+    try {
+      const routeInstalled = await this.deps.installRoute(
+        recovered.tunnelId,
+        session.destinationPrefix,
+      );
+      if (!routeInstalled) throw new Error('route reinstallation failed');
+      const verification = await this.deps.verifyEgress(
+        recovered.tunnelId,
+        session.destinationPrefix,
+      );
+      session.verificationResult = verification;
+      if (!verification.verified || !verification.egressVerified) {
+        throw new Error(verification.failureReason ?? 'egress verification failed');
+      }
+      // Account the restart gap from the durable ledger baseline exactly once, then resume.
+      await this.recordUsageSample(session);
+      session.operationalProof = {
+        tunnelId: recovered.tunnelId,
+        interfaceName: recovered.interfaceName,
+        destinationPrefix: session.destinationPrefix,
+        verifiedAt: new Date().toISOString(),
+      };
+      delete session.failureReason;
+      await this.transition(session, 'ACTIVE');
+      this.startUsageMetering(session);
+      return {
+        sessionId,
+        outcome: 'recovered',
+        tunnelId: recovered.tunnelId,
+        interfaceName: recovered.interfaceName,
+      };
+    } catch (error) {
+      return fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * Reconciles every persisted session after daemon startup. Terminal sessions are skipped,
+   * interrupted work is compensated, and at most one ACTIVE/DEGRADED session is recovered.
+   */
+  async recoverPersistedSessions(): Promise<CapacityRecoveryReport[]> {
+    const sessions = await this.deps.sessionStore.list();
+    const reports: CapacityRecoveryReport[] = [];
+    for (const session of sessions) {
+      reports.push(await this.reconcilePersistedSession(session.sessionId));
+    }
+    return reports;
+  }
+
+  /**
+   * Find the one nonterminal session for a tenant and plan. All durable matches are
+   * considered, so a terminal newest session cannot hide an older active one. Multiple
+   * nonterminal matches are an explicit ambiguity and fail; callers must use sessionId or
+   * correlationId rather than letting an implementation choose first/last.
    */
   async getSessionByTenantAndPlan(
     tenantId: string,
     planId: string,
   ): Promise<ProvisioningSession | undefined> {
-    // First check the durable session store so sessions survive daemon restart.
-    const stored = await this.deps.sessionStore.findByTenantAndPlan(tenantId, planId);
-    if (stored && !isTerminalSessionState(stored.state)) return stored;
-    // Fall back to in-flight sessions keyed by sessionId; scan for matching tenant/plan.
-    for (const session of this.activeSessions.values()) {
-      if (
+    const stored = await this.deps.sessionStore.findAllByTenantAndPlan(tenantId, planId);
+    const inFlight = [...this.activeSessions.values()].filter(
+      (session) =>
         session.tenantId === tenantId &&
         session.planId === planId &&
-        !isTerminalSessionState(session.state)
-      )
-        return session;
+        !isTerminalSessionState(session.state),
+    );
+    const nonterminal = new Map<string, ProvisioningSession>();
+    for (const session of [...stored, ...inFlight]) {
+      if (!isTerminalSessionState(session.state)) nonterminal.set(session.sessionId, session);
     }
-    return undefined;
+    if (nonterminal.size > 1) {
+      throw new Error(
+        `multiple active provisioning sessions exist for tenant ${tenantId} and plan ${planId}: ${[...nonterminal.keys()].sort().join(', ')}; use sessionId or correlationId`,
+      );
+    }
+    return nonterminal.values().next().value;
   }
 
   /**
    * Find the exact session started under a correlation ID. Unlike the tenant/plan lookup this
    * identifies one provisioning execution (including terminal sessions, whose persisted
    * rollback outcome must stay visible) instead of an arbitrary match for the tenant/plan.
-   * When tenant/plan are supplied they must also match. The session store is consulted by
-   * tenant/plan when available, and the stored session is accepted only when its recorded
-   * correlationId matches exactly.
+   * When tenant/plan are supplied they must also match. Duplicate exact matches are an
+   * ambiguity, never resolved by newest/first write.
    */
   async getSessionByCorrelationId(
     correlationId: string,
@@ -1139,25 +1541,28 @@ export class CapacityProvisioningService {
       (tenantId === undefined || session.tenantId === tenantId) &&
       (planId === undefined || session.planId === planId);
 
+    const candidates = new Map<string, ProvisioningSession>();
     const completed = this.completedProvisioning.get(`prov-${correlationId}`);
-    if (completed && matches(completed)) return completed;
-
+    if (completed && matches(completed)) candidates.set(completed.sessionId, completed);
     for (const session of this.activeSessions.values()) {
-      if (matches(session)) return session;
+      if (matches(session)) candidates.set(session.sessionId, session);
     }
-
-    // Exact-execution lookup, including terminal sessions, survives a daemon restart.
-    // The tenant/plan fallback below is only an index hint and must never substitute a
-    // different session for the correlation the caller supplied.
     const byCorrelation = await this.deps.sessionStore.findByCorrelationId?.(correlationId);
-    if (byCorrelation && matches(byCorrelation)) return byCorrelation;
-
+    if (byCorrelation && matches(byCorrelation)) {
+      candidates.set(byCorrelation.sessionId, byCorrelation);
+    }
     if (tenantId !== undefined && planId !== undefined) {
-      const stored = await this.deps.sessionStore.findByTenantAndPlan(tenantId, planId);
-      if (stored && matches(stored)) return stored;
+      for (const stored of await this.deps.sessionStore.findAllByTenantAndPlan(tenantId, planId)) {
+        if (matches(stored)) candidates.set(stored.sessionId, stored);
+      }
     }
 
-    return undefined;
+    if (candidates.size > 1) {
+      throw new Error(
+        `multiple sessions share correlation ${correlationId}: ${[...candidates.keys()].sort().join(', ')}; use sessionId`,
+      );
+    }
+    return candidates.values().next().value;
   }
 
   /**
@@ -1198,6 +1603,18 @@ export class CapacityProvisioningService {
       }
     }
     this.usageBaselines.delete(sessionId);
+
+    // Close durable usage accounting exactly once before provider release. Repeated release
+    // retries never charge the allocation again; a still-open ledger allocation is a failure.
+    if (session.allocation) {
+      try {
+        await this.closeUsageAllocationVerified(session.allocation.allocationId);
+      } catch (error) {
+        throw new Error(
+          `usage allocation ${session.allocation.allocationId} close failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
 
     if (session.acquisitionResult && session.adapterId) {
       const adapter = this.deps.adapters.get(session.adapterId);
@@ -1271,26 +1688,131 @@ export class InMemoryAllocationStore implements AllocationStore {
 
 export class InMemoryUsageLedgerStore implements UsageLedgerStore {
   private readonly ledger = new Map<string, UsageLedgerEntry[]>(); // allocationId -> entries
+  private readonly allocations = new Map<
+    string,
+    UsageAllocationSeed & {
+      baseline: UsageCounterSnapshot;
+      total: { bytesIn: number; bytesOut: number };
+    }
+  >();
+  private readonly closedTotals = new Map<string, number>();
+
+  async beginAllocation(seed: UsageAllocationSeed, baseline: UsageCounterSnapshot): Promise<void> {
+    if (this.allocations.has(seed.allocationId)) return;
+    const snapshot = assertUsageCounterSnapshot(baseline);
+    this.allocations.set(seed.allocationId, {
+      ...seed,
+      baseline: { ...snapshot },
+      total: { bytesIn: 0, bytesOut: 0 },
+    });
+  }
+
+  async recordSample(
+    allocationId: string,
+    sampleInput: UsageCounterSnapshot,
+  ): Promise<UsageSampleRecord> {
+    const allocation = this.allocations.get(allocationId);
+    if (!allocation) throw new Error(`no usage allocation ${allocationId}`);
+    const sample = assertUsageCounterSnapshot(sampleInput);
+    const sampleAt = Date.parse(sample.measuredAt);
+    const previousAt = Date.parse(allocation.baseline.measuredAt);
+    const total = { ...allocation.total };
+    if (sampleAt <= previousAt) return { outcome: 'duplicate', total };
+    if (sample.source !== allocation.baseline.source) {
+      throw new Error('usage counter source changed during an allocation');
+    }
+    if (
+      sample.bytesIn < allocation.baseline.bytesIn ||
+      sample.bytesOut < allocation.baseline.bytesOut
+    ) {
+      allocation.baseline = { ...sample };
+      return { outcome: 'counter-reset', total };
+    }
+    const bytesIn = sample.bytesIn - allocation.baseline.bytesIn;
+    const bytesOut = sample.bytesOut - allocation.baseline.bytesOut;
+    allocation.baseline = { ...sample };
+    if (bytesIn === 0 && bytesOut === 0) return { outcome: 'no-change', total };
+    const entry: UsageLedgerEntry = {
+      entryId: `usage-${allocationId}-${sample.measuredAt}`,
+      allocationId,
+      timestamp: sample.measuredAt,
+      bytesIn,
+      bytesOut,
+      windowMs: sampleAt - previousAt,
+      source: sample.source,
+    };
+    assertUsageLedgerEntry(entry);
+    if (
+      !Number.isSafeInteger(
+        allocation.total.bytesIn + bytesIn + allocation.total.bytesOut + bytesOut,
+      )
+    ) {
+      throw new Error('metered byte total exceeds the safe integer range');
+    }
+    allocation.total.bytesIn += bytesIn;
+    allocation.total.bytesOut += bytesOut;
+    const entries = this.ledger.get(allocationId) ?? [];
+    entries.push(entry);
+    this.ledger.set(allocationId, entries);
+    return { outcome: 'recorded', entry, total: { ...allocation.total } };
+  }
+
+  async closeAllocation(allocationId: string): Promise<void> {
+    const allocation = this.allocations.get(allocationId);
+    if (!allocation) return;
+    this.allocations.delete(allocationId);
+    const entitlementId = allocation.entitlementId;
+    if (entitlementId) {
+      this.closedTotals.set(
+        entitlementId,
+        (this.closedTotals.get(entitlementId) ?? 0) +
+          allocation.total.bytesIn +
+          allocation.total.bytesOut,
+      );
+    }
+  }
+
+  async getAllocation(allocationId: string): Promise<UsageLedgerAllocation | undefined> {
+    const allocation = this.allocations.get(allocationId);
+    if (!allocation) return undefined;
+    return {
+      allocationId: allocation.allocationId,
+      gatewayId: allocation.gatewayId,
+      interfaceName: allocation.interfaceName,
+      ...(allocation.entitlementId !== undefined
+        ? { entitlementId: allocation.entitlementId }
+        : {}),
+      startedAt: allocation.startedAt,
+      baseline: { ...allocation.baseline },
+      total: { ...allocation.total },
+    };
+  }
 
   async append(entry: UsageLedgerEntry): Promise<void> {
+    if (!this.allocations.has(entry.allocationId)) {
+      throw new Error(`no usage allocation ${entry.allocationId}`);
+    }
     const entries = this.ledger.get(entry.allocationId) ?? [];
     entries.push({ ...entry });
     this.ledger.set(entry.allocationId, entries);
   }
 
   async getByAllocation(allocationId: string): Promise<UsageLedgerEntry[]> {
-    return this.ledger.get(allocationId) ?? [];
+    return (this.ledger.get(allocationId) ?? []).map((entry) => ({ ...entry }));
   }
 
   async getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }> {
-    const entries = this.ledger.get(allocationId) ?? [];
-    return entries.reduce(
-      (acc, entry) => ({
-        bytesIn: acc.bytesIn + entry.bytesIn,
-        bytesOut: acc.bytesOut + entry.bytesOut,
-      }),
-      { bytesIn: 0, bytesOut: 0 },
-    );
+    return { ...(this.allocations.get(allocationId)?.total ?? { bytesIn: 0, bytesOut: 0 }) };
+  }
+
+  async getMeteredUsageForEntitlement(entitlementId: string): Promise<number> {
+    let total = this.closedTotals.get(entitlementId) ?? 0;
+    for (const allocation of this.allocations.values()) {
+      if (allocation.entitlementId === entitlementId) {
+        total += allocation.total.bytesIn + allocation.total.bytesOut;
+      }
+    }
+    return total;
   }
 }
 
@@ -1305,14 +1827,21 @@ export class InMemoryProvisioningSessionStore implements ProvisioningSessionStor
     this.sessions.set(session.sessionId, { ...session });
   }
 
+  async list(): Promise<ProvisioningSession[]> {
+    return [...this.sessions.values()].map((session) => ({ ...session }));
+  }
+
   async findByTenantAndPlan(
     tenantId: string,
     planId: string,
   ): Promise<ProvisioningSession | undefined> {
-    for (const session of this.sessions.values()) {
-      if (session.tenantId === tenantId && session.planId === planId) return { ...session };
+    return (await this.findAllByTenantAndPlan(tenantId, planId)).at(-1);
     }
-    return undefined;
+
+  async findAllByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession[]> {
+    return [...this.sessions.values()]
+      .filter((session) => session.tenantId === tenantId && session.planId === planId)
+      .map((session) => ({ ...session }));
   }
 
   async findByCorrelationId(correlationId: string): Promise<ProvisioningSession | undefined> {

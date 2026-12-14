@@ -152,6 +152,23 @@ describe('TunnelRegistryControlPlane', () => {
     await expect(plane.inspectInterfaceIdentity('some-other-tunnel')).resolves.toBeUndefined();
   });
 
+  it('never treats caller-supplied tunnel metadata as interface identity', async () => {
+    const registry = new TunnelProviderRegistry();
+    class MetadataProvider extends HealthyProvider {
+      override async inspectInterfaceIdentity(): Promise<undefined> {
+        return undefined;
+      }
+    }
+    registry.register(new MetadataProvider());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      configuration: { ...config, metadata: { interfaceName: 'caller-supplied' } },
+    });
+    const connection = await plane.connect();
+    expect(connection.interfaceName).toBeUndefined();
+  });
+
   it('fails closed when not configured', async () => {
     const plane = buildPlane({ enabled: false });
     await expect(plane.connect()).rejects.toThrow(/not configured/);

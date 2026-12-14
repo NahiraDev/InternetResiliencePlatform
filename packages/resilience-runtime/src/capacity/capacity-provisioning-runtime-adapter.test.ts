@@ -20,7 +20,11 @@ import {
   CapacityProvisioningRuntimeAdapter,
   createCapacityProvisioningRuntimeAdapter,
 } from './capacity-provisioning-runtime-adapter.js';
-import { CapacityProvisioningService, type ProvisioningSession } from './capacity-provisioning.js';
+import {
+  CapacityProvisioningService,
+  InMemoryUsageLedgerStore,
+  type ProvisioningSession,
+} from './capacity-provisioning.js';
 import type { ActionExecution, ActionPlan, RuntimeContext } from '../domain/types.js';
 import type { PrivilegedMutationBoundary } from '../transactions/privileged-boundary.js';
 import type { ActionTransactionEngine } from '../transactions/action-transaction.js';
@@ -95,6 +99,11 @@ function makeSessionStore() {
       }
       return undefined;
     },
+    list: async () => [...sessions.values()].map((session) => ({ ...session })),
+    findAllByTenantAndPlan: async (tenantId: string, planId: string) =>
+      [...sessions.values()]
+        .filter((session) => session.tenantId === tenantId && session.planId === planId)
+        .map((session) => ({ ...session })),
     sessions,
   };
 }
@@ -201,14 +210,14 @@ function makeService(stubs: {
         },
       };
     })(),
-    usageLedgerStore: {
-      append: async () => undefined,
-      getByAllocation: async () => [],
-      getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
-    },
+    usageLedgerStore: new InMemoryUsageLedgerStore(),
     sessionStore: stubs.sessionStore,
     adapters,
-    establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1' }),
+    establishTunnel: async () => ({
+      success: true,
+      tunnelId: 'tunnel-1',
+      interfaceName: 'wg-actual0',
+    }),
     installRoute: async () => true,
     rollbackRoute: async () => true,
     teardownTunnel: async () => true,
@@ -519,6 +528,40 @@ describe('CapacityProvisioningRuntimeAdapter.verify', () => {
       afterState: { applied: false },
     };
 
+    const result = await adapter.verify(plan, execution, makeContext());
+    expect(result.status).toBe('failed');
+  });
+
+  it('fails verification for a persisted ACTIVE session without operational proof', async () => {
+    const sessionStore = makeSessionStore();
+    const service = makeService({ sessionStore });
+    const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
+
+    const plan = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+    });
+    await adapter.execute(plan, makeContext());
+    const session = await service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+    const { operationalProof: _removed, ...withoutProof } = session!;
+    await sessionStore.put(withoutProof);
+
+    const execution: ActionExecution = {
+      id: 'exec-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: {},
+      status: 'success',
+      simulated: false,
+      actionId: 'action-1',
+      afterState: { applied: true, sessionId: session!.sessionId, state: 'ACTIVE' },
+    };
     const result = await adapter.verify(plan, execution, makeContext());
     expect(result.status).toBe('failed');
   });

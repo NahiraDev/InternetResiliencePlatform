@@ -4,6 +4,7 @@ import {
   assertUsageCounterSnapshot,
   CapacityProvisioningService,
   estimateProvisioningBytes,
+  InMemoryUsageLedgerStore,
   usageLedgerEntryFromCounterSnapshots,
   type CapacityProvisioningDependencies,
   type ProvisioningRequest,
@@ -160,6 +161,20 @@ const deferred = <T>() => {
   return { promise, resolve, reject };
 };
 
+const sessionStoreFor = (sessions: Map<string, ProvisioningSession>) => ({
+  get: async (id: string) => sessions.get(id),
+  put: async (session: ProvisioningSession) => {
+    sessions.set(session.sessionId, { ...session });
+  },
+  list: async () => [...sessions.values()].map((session) => ({ ...session })),
+  findByTenantAndPlan: async (tenantId: string, planId: string) =>
+    (await sessionStoreFor(sessions).findAllByTenantAndPlan(tenantId, planId)).at(-1),
+  findAllByTenantAndPlan: async (tenantId: string, planId: string) =>
+    [...sessions.values()]
+      .filter((session) => session.tenantId === tenantId && session.planId === planId)
+      .map((session) => ({ ...session })),
+});
+
 describe('CapacityProvisioningService usage metering lifecycle', () => {
   it('schedules the next counter sample after a slow sample settles instead of skipping its window', async () => {
     vi.useFakeTimers();
@@ -180,10 +195,25 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
           };
         },
       },
-      usageLedgerStore: { append: async () => undefined },
+      usageLedgerStore: await (async () => {
+        const ledger = new InMemoryUsageLedgerStore();
+        await ledger.beginAllocation(
+          {
+            allocationId: 'allocation-1',
+            gatewayId: 'gateway-1',
+            interfaceName: 'wg0',
+            entitlementId: 'entitlement-1',
+            startedAt: session.createdAt,
+          },
+          previous,
+        );
+        return ledger;
+      })(),
       entitlementStore: { updateUsage: async () => undefined },
+      sessionStore: { put: async () => undefined },
     } as unknown as CapacityProvisioningDependencies);
     const internals = service as unknown as MeteringTestAccess;
+    session.usageBaseline = previous;
     internals.usageBaselines.set(session.sessionId, previous);
 
     try {
@@ -219,16 +249,36 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
     const session = activeSession();
     const service = new CapacityProvisioningService({
       usageCounterReader: { read: async () => pendingRead.promise },
-      usageLedgerStore: {
-        append: async () => {
-          order.push('ledger');
+      usageLedgerStore: await (async () => {
+        const ledger = new InMemoryUsageLedgerStore();
+        await ledger.beginAllocation(
+          {
+            allocationId: 'allocation-1',
+            gatewayId: 'gateway-1',
+            interfaceName: 'wg0',
+            entitlementId: 'entitlement-1',
+            startedAt: session.createdAt,
         },
+          previous,
+        );
+        const observed = new (class extends InMemoryUsageLedgerStore {
+          override async recordSample(allocationId: string, sample: UsageCounterSnapshot) {
+            order.push('ledger');
+            return super.recordSample(allocationId, sample);
+          }
+        })();
+        await observed.beginAllocation(
+          {
+            allocationId: 'allocation-1',
+            gatewayId: 'gateway-1',
+            interfaceName: 'wg0',
+            entitlementId: 'entitlement-1',
+            startedAt: session.createdAt,
       },
-      entitlementStore: {
-        updateUsage: async () => {
-          order.push('entitlement');
-        },
-      },
+          previous,
+        );
+        return observed;
+      })(),
       allocationStore: {
         put: async () => {
           order.push('allocation');
@@ -253,6 +303,7 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
       ]),
     } as unknown as CapacityProvisioningDependencies);
     const internals = service as unknown as MeteringTestAccess;
+    session.usageBaseline = previous;
     internals.usageBaselines.set(session.sessionId, previous);
 
     try {
@@ -272,9 +323,10 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
       });
       await release;
 
+      // The durable ledger is charged; no separate entitlement increment can double-charge it.
       expect(order.indexOf('ledger')).toBeGreaterThanOrEqual(0);
-      expect(order.indexOf('entitlement')).toBeGreaterThan(order.indexOf('ledger'));
-      expect(order.indexOf('provider-release')).toBeGreaterThan(order.indexOf('entitlement'));
+      expect(order).not.toContain('entitlement');
+      expect(order.indexOf('provider-release')).toBeGreaterThan(order.indexOf('ledger'));
       expect(session.state).toBe('RELEASED');
       expect(internals.usageInFlight.has(session.sessionId)).toBe(false);
       expect(internals.usageBaselines.has(session.sessionId)).toBe(false);
@@ -309,24 +361,8 @@ describe('CapacityProvisioningService destination prefix recording', () => {
       put: async () => undefined,
       release: async () => undefined,
     };
-    const usageLedgerStore = {
-      append: async () => undefined,
-      getByAllocation: async () => [],
-      getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
-    };
-    const sessionStore = {
-      sessions: new Map<string, ProvisioningSession>(),
-      get: async (id: string) => sessionStore.sessions.get(id),
-      put: async (s: ProvisioningSession) => {
-        sessionStore.sessions.set(s.sessionId, { ...s });
-      },
-      findByTenantAndPlan: async (tenantId: string, planId: string) => {
-        for (const s of sessionStore.sessions.values()) {
-          if (s.tenantId === tenantId && s.planId === planId) return { ...s };
-        }
-        return undefined;
-      },
-    };
+    const usageLedgerStore = new InMemoryUsageLedgerStore();
+    const sessionStore = sessionStoreFor(new Map<string, ProvisioningSession>());
     const adapters: Map<string, AcquisitionAdapter> = new Map([
       [
         'shared-infrastructure',
@@ -385,7 +421,11 @@ describe('CapacityProvisioningService destination prefix recording', () => {
       usageLedgerStore,
       sessionStore,
       adapters,
-      establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1' }),
+      establishTunnel: async () => ({
+        success: true,
+        tunnelId: 'tunnel-1',
+        interfaceName: 'wg-actual0',
+      }),
       installRoute: async () => true,
       verifyEgress: async () => ({
         verified: false,
@@ -517,22 +557,8 @@ describe('CapacityProvisioningService truthful rollback', () => {
           if (stored) stored.status = 'released';
         },
       },
-      usageLedgerStore: {
-        append: async () => undefined,
-        getByAllocation: async () => [],
-        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
-      },
-      sessionStore: {
-        sessions,
-        get: async (id: string) => sessions.get(id),
-        put: async (s: ProvisioningSession) => sessions.set(s.sessionId, { ...s }),
-        findByTenantAndPlan: async (tenantId: string, planId: string) => {
-          for (const s of sessions.values()) {
-            if (s.tenantId === tenantId && s.planId === planId) return { ...s };
-          }
-          return undefined;
-        },
-      },
+      usageLedgerStore: new InMemoryUsageLedgerStore(),
+      sessionStore: sessionStoreFor(sessions),
     adapters: new Map([
       [
         'shared-infrastructure',
@@ -876,6 +902,7 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
       success: true,
       tunnelId: 'tunnel-1',
     }),
+    options: { transactionEngine?: unknown } = {},
   ) {
     const counts = {
       acquire: 0,
@@ -970,27 +997,13 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
           if (stored) stored.status = 'released';
         },
       },
-      usageLedgerStore: {
-        append: async () => undefined,
-        getByAllocation: async () => [],
-        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
-      },
-      sessionStore: {
-        get: async (id: string) => sessions.get(id),
-        put: async (s: ProvisioningSession) => {
-          sessions.set(s.sessionId, { ...s });
-        },
-        findByTenantAndPlan: async (tenantId: string, planId: string) => {
-          for (const s of sessions.values()) {
-            if (s.tenantId === tenantId && s.planId === planId) return { ...s };
-          }
-          return undefined;
-        },
-      },
+      usageLedgerStore: new InMemoryUsageLedgerStore(),
+      sessionStore: sessionStoreFor(sessions),
       adapters,
       establishTunnel: async () => {
         counts.establish += 1;
-        return establishImpl();
+        const result = await establishImpl();
+        return { ...result, interfaceName: 'wg-actual0' };
       },
       installRoute: async () => true,
       rollbackRoute: async () => true,
@@ -1010,6 +1023,7 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
       },
       getDecisionEpoch: () => 1,
       generateFencingToken: () => 'fence-1',
+      ...(options.transactionEngine ? { transactionEngine: options.transactionEngine } : {}),
     } as unknown as CapacityProvisioningDependencies;
 
     const service = new CapacityProvisioningService(deps);
@@ -1091,6 +1105,32 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
     expect(internals.completedProvisioning.has(key)).toBe(true);
     const again = await service.provisionAndWait(request('corr-timeout'), 5_000);
     expect(again.sessionId).toBe(session.sessionId);
+    expect(counts.establish).toBe(1);
+  });
+
+  it('returns a completed result from provision with and without a transaction engine', async () => {
+    for (const transactionEngine of [undefined, { execute: async () => undefined }]) {
+      const { service, counts } = makeHarness(undefined, { transactionEngine });
+      const session = await service.provision(request('corr-provision-contract'));
+      expect(session.state).toBe('ACTIVE');
+      expect(counts.establish).toBe(1);
+    }
+  });
+
+  it('provisionStart accepts without mutating and requires provisionAndWait for the result', async () => {
+    const { service, counts } = makeHarness();
+    const accepted = await service.provisionStart(request('corr-start-contract'));
+    expect(accepted.session.state).toBe('REQUESTED');
+    expect(counts.establish).toBe(0);
+
+    const completed = await service.provisionAndWait(request('corr-start-contract'), 5_000);
+    expect(completed.sessionId).toBe(accepted.session.sessionId);
+    expect(completed.state).toBe('ACTIVE');
+
+    // A start retry after a terminal result reports that terminal operation rather than
+    // silently beginning another one.
+    const retried = await service.provisionStart(request('corr-start-contract'));
+    expect(retried.session.state).toBe('ACTIVE');
     expect(counts.establish).toBe(1);
   });
 

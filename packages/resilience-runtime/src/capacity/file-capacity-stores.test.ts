@@ -10,6 +10,7 @@ import {
 } from './file-capacity-stores.js';
 import {
   CapacityProvisioningService,
+  InMemoryProvisioningSessionStore,
   type CapacityProvisioningDependencies,
   type ProvisioningSession,
 } from './capacity-provisioning.js';
@@ -80,9 +81,9 @@ describe('FileEntitlementStore', () => {
 
     const again = new FileEntitlementStore(path);
     expect(await again.get('ent-1')).toMatchObject({ usedBytes: 1_000, status: 'exhausted' });
-    expect(await again.getByTenantAndScope('tenant-1', 'bandwidth.mbps.10.region.us')).toMatchObject(
-      { entitlementId: 'ent-1', usedBytes: 1_000 },
-    );
+    expect(
+      await again.getByTenantAndScope('tenant-1', 'bandwidth.mbps.10.region.us'),
+    ).toMatchObject({ entitlementId: 'ent-1', usedBytes: 1_000 });
     again.close();
   });
 
@@ -156,5 +157,61 @@ describe('FileProvisioningSessionStore', () => {
       service.getSessionByCorrelationId('corr-target', 'tenant-1', 'plan-1'),
     ).resolves.toMatchObject({ sessionId: 'session-target' });
     reopened.close();
+  });
+
+  it('does not let a newer terminal session hide an older active session', async () => {
+    const path = join(dir, 'sessions-ambiguity.jsonl');
+    const store = new FileProvisioningSessionStore(path);
+    await store.put(session({ sessionId: 'session-active', state: 'ACTIVE' }));
+    await store.put(session({ sessionId: 'session-failed', state: 'FAILED' }));
+    store.close();
+
+    const reopened = new FileProvisioningSessionStore(path);
+    const service = new CapacityProvisioningService({
+      sessionStore: reopened,
+    } as unknown as CapacityProvisioningDependencies);
+    await expect(service.getSessionByTenantAndPlan('tenant-1', 'plan-1')).resolves.toMatchObject({
+      sessionId: 'session-active',
+    });
+    reopened.close();
+  });
+
+  it('reports ambiguity instead of choosing among multiple active sessions', async () => {
+    const path = join(dir, 'sessions-multiple.jsonl');
+    const store = new FileProvisioningSessionStore(path);
+    await store.put(session({ sessionId: 'session-active-1', correlationId: 'corr-a' }));
+    await store.put(session({ sessionId: 'session-active-2', correlationId: 'corr-b' }));
+    store.close();
+
+    const reopened = new FileProvisioningSessionStore(path);
+    const service = new CapacityProvisioningService({
+      sessionStore: reopened,
+    } as unknown as CapacityProvisioningDependencies);
+    await expect(service.getSessionByTenantAndPlan('tenant-1', 'plan-1')).rejects.toThrow(
+      /multiple active provisioning sessions/,
+    );
+    reopened.close();
+  });
+
+  it('returns undefined for terminal-only history and equivalent results from file and memory stores', async () => {
+    const path = join(dir, 'sessions-terminal.jsonl');
+    const fileStore = new FileProvisioningSessionStore(path);
+    await fileStore.put(session({ sessionId: 'session-released', state: 'RELEASED' }));
+    const memoryStore = new InMemoryProvisioningSessionStore();
+    await memoryStore.put(session({ sessionId: 'session-released', state: 'RELEASED' }));
+
+    const fileService = new CapacityProvisioningService({
+      sessionStore: fileStore,
+    } as unknown as CapacityProvisioningDependencies);
+    const memoryService = new CapacityProvisioningService({
+      sessionStore: memoryStore,
+    } as unknown as CapacityProvisioningDependencies);
+    await expect(
+      fileService.getSessionByTenantAndPlan('tenant-1', 'plan-1'),
+    ).resolves.toBeUndefined();
+    await expect(
+      memoryService.getSessionByTenantAndPlan('tenant-1', 'plan-1'),
+    ).resolves.toBeUndefined();
+    fileStore.close();
   });
 });

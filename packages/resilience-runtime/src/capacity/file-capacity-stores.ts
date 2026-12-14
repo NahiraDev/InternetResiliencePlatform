@@ -179,20 +179,28 @@ export class FileProvisioningSessionStore implements ProvisioningSessionStore {
     this.log.put(clone(session));
   }
 
+  /** Every persisted session, including terminal history and all rows per sessionId. */
+  async list(): Promise<ProvisioningSession[]> {
+    return this.log.list().map((session) => clone(session));
+  }
+
   /**
-   * Returns the most recently written session for this tenant/plan. The service rejects
-   * terminal sessions, so this is an index lookup rather than the authority on activity.
+   * Returns the most recently written session for this tenant/plan. The service uses
+   * {@link findAllByTenantAndPlan} and never treats this convenience row as authority.
    */
   async findByTenantAndPlan(
     tenantId: string,
     planId: string,
   ): Promise<ProvisioningSession | undefined> {
-    const rows = this.log.list();
-    for (let index = rows.length - 1; index >= 0; index -= 1) {
-      const session = rows[index]!;
-      if (session.tenantId === tenantId && session.planId === planId) return clone(session);
+    return (await this.findAllByTenantAndPlan(tenantId, planId)).at(-1);
     }
-    return undefined;
+
+  /** Every persisted session for the tenant/plan, regardless of state or write order. */
+  async findAllByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession[]> {
+    return this.log
+      .list()
+      .filter((session) => session.tenantId === tenantId && session.planId === planId)
+      .map((session) => clone(session));
   }
 
   /**

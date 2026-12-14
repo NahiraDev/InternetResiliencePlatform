@@ -1,5 +1,6 @@
 import { ConnectivityManager, type ConnectivitySource } from '@irp/connectivity';
 import type { GatewayProbeEvidence } from '@irp/gateway-registry';
+import type { GatewayUsageLedger } from './gateway/gateway-usage-metering.js';
 import type { TunnelConfiguration } from '@irp/tunnel';
 import {
   RoutingEngine,
@@ -84,6 +85,11 @@ export interface CanonicalTunnelControlPlane {
     providerId: string;
     connectionId: string;
   }>;
+  /**
+   * Takes ownership of an existing host tunnel left by an earlier process. Read-only proof of
+   * the persisted configuration is mandatory; absent means there is nothing to adopt.
+   */
+  readonly adopt?: (configuration?: TunnelConfiguration) => Promise<{ tunnelId: string }>;
   readonly verify: (tunnelId: string) => Promise<boolean>;
   readonly rollback: () => Promise<boolean>;
   readonly configured: boolean;
@@ -128,6 +134,8 @@ export interface CanonicalGatewayApplyResult {
 export interface CanonicalGatewaySelectionPlane {
   readonly configured: boolean;
   readonly currentGatewayId: string | undefined;
+  /** The plane's single durable usage ledger, when metering is configured. */
+  readonly usageLedger?: GatewayUsageLedger | undefined;
   readonly gateways: () => readonly unknown[];
   synchronize(): Promise<void>;
   evaluate(): Promise<CanonicalGatewaySelectionDecision>;

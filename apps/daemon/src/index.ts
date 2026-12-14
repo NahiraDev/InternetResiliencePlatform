@@ -319,8 +319,8 @@ export class RuntimeDaemonHost {
       runtimeId: 'daemon-capacity',
       netns: undefined,
       mutationBoundary: this.composition.runtime.mutationBoundary,
-      // Production live mode requires durable session, allocation and entitlement stores.
-      // No durable implementations exist yet, so live mode fails closed here until they are built.
+      // Live mode requires durable session, allocation, entitlement and usage-ledger state.
+      // The integration fails closed when any of those cannot be created or read.
       requireDurableStores: this.authorization.effectiveMode === 'live',
     });
     // Register the capacity-provisioning adapter in the canonical adapter registry so
@@ -722,6 +722,30 @@ export class RuntimeDaemonHost {
     // Before anything observes or mutates: reconcile what a previous process left behind.
     // Failures are surfaced, not swallowed.
     await this.recoverInterruptedState();
+
+    // Capacity sessions are reconciled after route/gateway recovery so tunnel adoption can
+    // detect ownership conflicts. Recovery mutates and resumes metering, so it runs only in
+    // live mode; failed reconciliation stays visible and never becomes an ACTIVE claim.
+    if (this.authorization.liveActive) {
+      try {
+        const reports = await withOperationTimeout(
+          'startup-capacity-recovery',
+          this.capacityIntegration.service.recoverPersistedSessions(),
+          OPERATION_TIMEOUT_MS,
+        );
+        for (const report of reports) {
+          if (report.outcome === 'failed') {
+            this.startupWarnings.push(
+              `capacity-recovery:${report.sessionId}: ${report.reason ?? 'unknown failure'}`,
+            );
+          }
+        }
+      } catch (error) {
+        this.startupWarnings.push(
+          `capacity-recovery: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
 
     // Startup must remain observable even when the host has no network or a platform
     // probe hangs. Bound discovery and DNS evaluation independently and run them in

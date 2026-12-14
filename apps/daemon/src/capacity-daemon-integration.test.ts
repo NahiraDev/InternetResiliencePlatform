@@ -10,11 +10,12 @@
  * entitlement, adapter, tunnel or counter reader.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import {
+  GatewayUsageLedgerStore,
   RuntimeAdapterRegistry,
   type RuntimeContext,
   type ActionPlan,
@@ -28,6 +29,7 @@ import {
   type AllocationStore,
 } from '@irp/resilience-runtime';
 import type { RoutingDestination } from '@irp/routing';
+import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
 import {
   createCapacityDaemonIntegration,
   type CapacityDaemonIntegration,
@@ -41,21 +43,20 @@ interface TunnelControlPlaneStub {
   activeTunnel: string | undefined;
   managedTunnel: string | undefined;
   connectCalls: number;
+  adoptCalls: number;
   rollbackCalls: number;
   connectError: Error | undefined;
   verifyResult: boolean;
   /** The actual interface the provider established, distinct from any requested name. */
   actualInterfaceName: string;
-  connect: (request?: {
-    providerId?: string;
-    configuration?: unknown;
-  }) => Promise<{
+  connect: (request?: { providerId?: string; configuration?: unknown }) => Promise<{
     tunnelId: string;
     providerId: string;
     connectionId: string;
     interfaceName?: string;
   }>;
   verify: (tunnelId: string) => Promise<boolean>;
+  adopt: (configuration?: unknown) => Promise<{ tunnelId: string }>;
   rollback: () => Promise<boolean>;
   inspectInterface: () => Promise<'absent' | 'owned' | 'foreign'>;
   inspectInterfaceIdentity: (
@@ -84,6 +85,7 @@ function makeTunnelControlPlane(
     activeTunnel: undefined,
     managedTunnel: undefined,
     connectCalls: 0,
+    adoptCalls: 0,
     rollbackCalls: 0,
     connectError: overrides.connectError,
     verifyResult,
@@ -102,6 +104,12 @@ function makeTunnelControlPlane(
       return result;
     },
     verify: async (_tunnelId: string) => stub.verifyResult,
+    adopt: async (_configuration?: unknown) => {
+      stub.adoptCalls += 1;
+      stub.activeTunnel = 'tunnel-test-1';
+      stub.managedTunnel = 'tunnel-test-1';
+      return { tunnelId: 'tunnel-test-1' };
+    },
     rollback: async () => {
       stub.rollbackCalls += 1;
       stub.activeTunnel = undefined;
@@ -368,7 +376,9 @@ function insertTestAdapter(integration: CapacityDaemonIntegration): void {
   } as never);
 }
 
-function makeUsageCounterReader() {
+function makeUsageCounterReader(): UsageCounterReader & {
+  setBytes: (bytesIn: number, bytesOut: number) => void;
+} {
   let bytesIn = 1000;
   let bytesOut = 2000;
   return {
@@ -379,11 +389,11 @@ function makeUsageCounterReader() {
       source: 'tunnel-counter' as const,
     }),
     // Allow tests to advance the counter
-    setBytes: (inB: number, outB: number) => {
-      bytesIn = inB;
-      bytesOut = outB;
+    setBytes: (nextBytesIn: number, nextBytesOut: number) => {
+      bytesIn = nextBytesIn;
+      bytesOut = nextBytesOut;
     },
-  } as unknown as UsageCounterReader;
+  };
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -470,6 +480,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
   let tunnelPlane!: TunnelControlPlaneStub;
   let networkControlPlane!: NetworkControlPlaneStub;
   let routing!: RoutingEngineStub;
+  let capacityStateDirectory!: string;
   // Mutable probe impl so individual lifecycle tests can make egress verification fail or be absent.
   let customDestinationProbeImpl: (
     destination: RoutingDestination,
@@ -481,6 +492,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
 
   beforeEach(() => {
     customDestinationProbeImpl = async () => ({ status: 'reachable' as const, latencyMs: 5 });
+    capacityStateDirectory = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-'));
     tunnelPlane = makeTunnelControlPlane();
     networkControlPlane = makeNetworkControlPlane();
     routing = makeRoutingEngine();
@@ -489,7 +501,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
       routing: routing as never,
       networkControlPlane: networkControlPlane as never,
       gatewaySelection: undefined,
-      stateDirectory: undefined,
+      stateDirectory: capacityStateDirectory,
       runtimeId: 'daemon-capacity',
       netns: undefined,
       authorizedGatewayIds: [],
@@ -503,6 +515,7 @@ describe('daemon capacity-provisioning lifecycle', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    rmSync(capacityStateDirectory, { recursive: true, force: true });
   });
 
   it('successfully provisions through the real daemon composition', async () => {
@@ -1133,6 +1146,14 @@ describe('rollback RESERVED session releases allocation', () => {
 });
 
 describe('capacity tunnel interface identity', () => {
+  let identityStateDirectory!: string;
+  beforeEach(() => {
+    identityStateDirectory = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-identity-'));
+  });
+  afterEach(() => {
+    rmSync(identityStateDirectory, { recursive: true, force: true });
+  });
+
   function setupIdentityIntegration(
     tunnelPlane: TunnelControlPlaneStub,
     routing = makeRoutingEngine(),
@@ -1142,7 +1163,7 @@ describe('capacity tunnel interface identity', () => {
       routing: routing as never,
       networkControlPlane: makeNetworkControlPlane() as never,
       gatewaySelection: undefined,
-      stateDirectory: undefined,
+      stateDirectory: identityStateDirectory,
       runtimeId: 'daemon-capacity',
       netns: undefined,
       authorizedGatewayIds: [],
@@ -1313,6 +1334,361 @@ describe('daemon capacity-provisioning durable state', () => {
       const secondResult = await second.adapter.execute(plan, makeContext());
       expect(secondResult.status, secondResult.error).toBe('success');
       expect(restartedTunnelPlane.connectCalls).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('initializes and accounts the exact capacity allocation in the durable usage ledger', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-'));
+    try {
+      const counterReader = makeUsageCounterReader();
+      const integration = createCapacityDaemonIntegration({
+        ...config(dir),
+        usageCounterReader: counterReader,
+        requireDurableStores: true,
+      });
+      setupProvisioning(integration);
+      const result = await integration.adapter.execute(
+        makePlan({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+          destinationPrefix: '198.51.100.0/24',
+        }),
+        makeContext(),
+      );
+      expect(result.status, result.error).toBe('success');
+      const session = await integration.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      expect(session?.allocation).toBeDefined();
+
+      const ledger = new FileGatewayUsageLedger(join(dir, 'gateway-usage.json'));
+      const allocation = ledger.read().allocations[session!.allocation!.allocationId];
+      expect(allocation).toMatchObject({
+        allocationId: session!.allocation!.allocationId,
+        gatewayId: 'gateway-1',
+        interfaceName: 'wg-actual0',
+        entitlementId: 'ent-1',
+      });
+      expect(allocation?.lastSnapshot).toMatchObject({ bytesIn: 1000, bytesOut: 2000 });
+      expect(allocation?.bytesIn).toBe(0);
+      expect(allocation?.bytesOut).toBe(0);
+      expect(session?.usageBaseline).toMatchObject({ bytesIn: 1000, bytesOut: 2000 });
+
+      // One real measured interval is charged once against the durable baseline.
+      counterReader.setBytes(1600, 2750);
+      await (
+        integration.service as unknown as {
+          recordUsageSample(session: ProvisioningSession): Promise<void>;
+        }
+      ).recordUsageSample(session!);
+      const sampled = ledger.read().allocations[session!.allocation!.allocationId];
+      expect(sampled).toMatchObject({ bytesIn: 600, bytesOut: 750 });
+      expect(await integration.service.getSession(session!.sessionId)).toMatchObject({
+        usageBaseline: { bytesIn: 1600, bytesOut: 2750 },
+      });
+
+      // Replaying the same measurement adds nothing.
+      await (
+        integration.service as unknown as {
+          recordUsageSample(session: ProvisioningSession): Promise<void>;
+        }
+      ).recordUsageSample(session!);
+      expect(ledger.read().allocations[session!.allocation!.allocationId]).toMatchObject({
+        bytesIn: 600,
+        bytesOut: 750,
+      });
+
+      // Release closes the same allocation exactly once.
+      await integration.service.release(session!.sessionId);
+      const afterRelease = ledger.read();
+      expect(afterRelease.allocations[session!.allocation!.allocationId]).toBeUndefined();
+      expect(afterRelease.closedBytes['ent-1']).toBe(1350);
+      await integration.service.release(session!.sessionId);
+      expect(ledger.read().closedBytes['ent-1']).toBe(1350);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers a ledger write that landed before the session baseline advanced', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-partial-'));
+    try {
+      const counterReader = makeUsageCounterReader();
+      const integration = createCapacityDaemonIntegration({
+        ...config(dir),
+        usageCounterReader: counterReader,
+        requireDurableStores: true,
+      });
+      setupProvisioning(integration);
+      const result = await integration.adapter.execute(
+        makePlan({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+          destinationPrefix: '198.51.100.0/24',
+          correlationId: 'corr-partial-write',
+        }),
+        makeContext(),
+      );
+      expect(result.status, result.error).toBe('success');
+      const session = await integration.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      expect(session?.usageBaseline).toMatchObject({ bytesIn: 1000, bytesOut: 2000 });
+
+      // Simulate a crash after the durable ledger accepted the sample but before the
+      // session baseline advanced: the same measurement replays as a duplicate.
+      counterReader.setBytes(1600, 2750);
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2027-01-01T12:00:00.000Z'));
+      const durableLedger = new GatewayUsageLedgerStore(
+        new FileGatewayUsageLedger(join(dir, 'gateway-usage.json')),
+      );
+      const allocationId = session!.allocation!.allocationId;
+      await durableLedger.recordSample(allocationId, {
+        bytesIn: 1600,
+        bytesOut: 2750,
+        measuredAt: new Date().toISOString(),
+        source: 'tunnel-counter',
+      });
+      expect(await durableLedger.getTotalUsage(allocationId)).toEqual({
+        bytesIn: 600,
+        bytesOut: 750,
+      });
+
+      await (
+        integration.service as unknown as {
+          recordUsageSample(session: ProvisioningSession): Promise<void>;
+        }
+      ).recordUsageSample(session!);
+      vi.useRealTimers();
+      expect(await durableLedger.getTotalUsage(allocationId)).toEqual({
+        bytesIn: 600,
+        bytesOut: 750,
+      });
+      const stored = await integration.service.getSession(session!.sessionId);
+      expect(stored?.usageBaseline).toMatchObject({ bytesIn: 1600, bytesOut: 2750 });
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('admits against durable measured usage, not only the issuer entitlement record', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-quota-'));
+    try {
+      const counterReader = makeUsageCounterReader();
+      const integration = createCapacityDaemonIntegration({
+        ...config(dir),
+        usageCounterReader: counterReader,
+        requireDurableStores: true,
+      });
+      setupProvisioning(integration);
+      const result = await integration.adapter.execute(
+        makePlan({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+          destinationPrefix: '198.51.100.0/24',
+          correlationId: 'corr-metered-quota',
+        }),
+        makeContext(),
+      );
+      expect(result.status, result.error).toBe('success');
+      const session = await integration.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      // Narrow the issuer quota only after the first session was admitted. A subsequent
+      // admission must see durable measured bytes, not just the issuer's usedBytes.
+      const entitlement = await integration.entitlementStore.get('ent-1');
+      await integration.entitlementStore.put({ ...entitlement!, quotaBytes: 1 });
+      counterReader.setBytes(1500, 2200);
+      await (
+        integration.service as unknown as {
+          recordUsageSample(session: ProvisioningSession): Promise<void>;
+        }
+      ).recordUsageSample(session!);
+
+      const second = createCapacityDaemonIntegration({
+        ...config(dir),
+        usageCounterReader: counterReader,
+        requireDurableStores: true,
+      });
+      // Reuse the acquisition adapter but do not overwrite the narrowed durable entitlement.
+      for (const [adapterId, acquisitionAdapter] of integration.adapters) {
+        second.adapters.set(adapterId, acquisitionAdapter);
+      }
+      const rejected = await second.adapter.execute(
+        makePlan({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+          destinationPrefix: '198.51.100.0/24',
+          correlationId: 'corr-metered-quota-2',
+        }),
+        makeContext(),
+      );
+      expect(rejected.status).toBe('failed');
+      expect(rejected.error).toContain('entitlement check failed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails construction when the durable usage ledger is unreadable or corrupt', () => {
+    const corrupt = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-corrupt-'));
+    try {
+      writeFileSync(join(corrupt, 'gateway-usage.json'), '{"schemaVersion":2}', 'utf8');
+      expect(() => createCapacityDaemonIntegration(config(corrupt))).toThrow(/not valid/);
+
+      const unreadable = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-unreadable-'));
+      mkdirSync(join(unreadable, 'gateway-usage.json'));
+      expect(() => createCapacityDaemonIntegration(config(unreadable))).toThrow();
+      rmSync(unreadable, { recursive: true, force: true });
+    } finally {
+      rmSync(corrupt, { recursive: true, force: true });
+    }
+  });
+
+  it('degrades a session instead of recording usage when the ledger write fails', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-readonly-'));
+    try {
+      const counterReader = makeUsageCounterReader();
+      const integration = createCapacityDaemonIntegration({
+        ...config(dir),
+        usageCounterReader: counterReader,
+        requireDurableStores: true,
+      });
+      setupProvisioning(integration);
+      const result = await integration.adapter.execute(
+        makePlan({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+          destinationPrefix: '198.51.100.0/24',
+        }),
+        makeContext(),
+      );
+      expect(result.status, result.error).toBe('success');
+      const session = await integration.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      expect(session).toBeDefined();
+      // Replace the ledger file with an unreadable directory at the accounting boundary.
+      rmSync(join(dir, 'gateway-usage.json'));
+      mkdirSync(join(dir, 'gateway-usage.json'));
+
+      counterReader.setBytes(1800, 2900);
+      // The metering loop itself must turn the failed durable write into DEGRADED, not leave
+      // the session ACTIVE with an unrecorded interval.
+      vi.useFakeTimers();
+      try {
+        (
+          integration.service as unknown as {
+            startUsageMetering(session: ProvisioningSession): void;
+          }
+        ).startUsageMetering(session!);
+        await vi.advanceTimersByTimeAsync(60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      const stored = await integration.service.getSession(session!.sessionId);
+      expect(stored?.state).toBe('DEGRADED');
+      expect(stored?.usageBaseline).toMatchObject({ bytesIn: 1000, bytesOut: 2000 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('compensates an interrupted nonterminal session instead of starting a second operation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-interrupted-'));
+    try {
+      const integration = createCapacityDaemonIntegration({
+        ...config(dir),
+        requireDurableStores: true,
+      });
+      setupProvisioning(integration);
+      const result = await integration.adapter.execute(
+        makePlan({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+          destinationPrefix: '198.51.100.0/24',
+          correlationId: 'corr-interrupted',
+        }),
+        makeContext(),
+      );
+      expect(result.status, result.error).toBe('success');
+      const session = await integration.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      const deps = (
+        integration.service as unknown as {
+          deps: { sessionStore: ProvisioningSessionStore };
+        }
+      ).deps;
+      await deps.sessionStore.put({ ...session!, state: 'PROVISIONED' });
+
+      const report = await integration.service.reconcilePersistedSession(session!.sessionId);
+      expect(report.outcome).toBe('skipped');
+      const stored = await integration.service.getSession(session!.sessionId);
+      expect(stored?.state).toBe('FAILED');
+      expect(stored?.rollbackResult?.success).toBe(true);
+      // The existing operation was compensated; no second session was created for it.
+      const sessions = await deps.sessionStore.list();
+      expect(
+        sessions.filter((candidate) => candidate.correlationId === 'corr-interrupted'),
+      ).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers a persisted ACTIVE session and accounts the restart gap exactly once', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-recover-'));
+    try {
+      const first = createCapacityDaemonIntegration({ ...config(dir), requireDurableStores: true });
+      setupProvisioning(first);
+      const plan = makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+        correlationId: 'corr-recover-active',
+      });
+      expect((await first.adapter.execute(plan, makeContext())).status).toBe('success');
+      const before = await first.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      expect(before?.usageBaseline).toMatchObject({ bytesIn: 1000, bytesOut: 2000 });
+
+      const restartedTunnelPlane = makeTunnelControlPlane();
+      const restartedCounterReader = makeUsageCounterReader();
+      restartedCounterReader.setBytes(1900, 3100);
+      const second = createCapacityDaemonIntegration({
+        ...config(dir),
+        tunnelPlane: restartedTunnelPlane,
+        usageCounterReader: restartedCounterReader,
+        requireDurableStores: true,
+      });
+      setupProvisioning(second);
+      const report = await second.service.reconcilePersistedSession(before!.sessionId);
+      expect(report).toMatchObject({ outcome: 'recovered', interfaceName: 'wg-actual0' });
+      expect(restartedTunnelPlane.connectCalls).toBe(0);
+      expect(restartedTunnelPlane.adoptCalls).toBe(1);
+
+      const ledger = new FileGatewayUsageLedger(join(dir, 'gateway-usage.json'));
+      const allocation = ledger.read().allocations[before!.allocation!.allocationId];
+      expect(allocation).toMatchObject({ bytesIn: 900, bytesOut: 1100 });
+      const recovered = await second.service.getSession(before!.sessionId);
+      expect(recovered?.state).toBe('ACTIVE');
+      expect(recovered?.usageBaseline).toMatchObject({ bytesIn: 1900, bytesOut: 3100 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
