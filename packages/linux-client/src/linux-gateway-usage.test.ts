@@ -97,6 +97,34 @@ describe('FileGatewayUsageLedger', () => {
     new FileGatewayUsageLedger(file).write(state);
     expect(new FileGatewayUsageLedger(file).read()).toEqual(state);
   });
+  it('round-trips allocation ownership and refuses an unknown owner', () => {
+    const file = join(dir(), 'usage.json');
+    const state = beginUsageAllocation(
+      emptyUsageState(),
+      {
+        allocationId: 'a',
+        gatewayId: 'g',
+        interfaceName: 'irpwg0',
+        owner: 'capacity-provisioning',
+        startedAt: snap(0, 0, 0).measuredAt,
+      },
+      snap(10, 10, 0),
+    );
+    new FileGatewayUsageLedger(file).write(state);
+    expect(new FileGatewayUsageLedger(file).read().allocations['a']?.owner).toBe(
+      'capacity-provisioning',
+    );
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...state,
+        allocations: {
+          a: { ...state.allocations['a']!, owner: 'someone-else' },
+        },
+      }),
+    );
+    expect(() => new FileGatewayUsageLedger(file).read()).toThrow(/allocation a/);
+  });
   it('writes with owner-only permissions', () => {
     const file = join(dir(), 'usage.json');
     new FileGatewayUsageLedger(file).write(emptyUsageState());

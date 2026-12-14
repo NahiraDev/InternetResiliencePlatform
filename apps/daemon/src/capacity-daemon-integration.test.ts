@@ -1082,6 +1082,119 @@ describe('LedgerStoreAdapter usage accounting', () => {
       }),
     ).rejects.toThrow(/bytesIn/);
   });
+
+  it('owns allocations it begins and refuses an allocation another authority owns', async () => {
+    const ledger = new TestLedger();
+    const adapter = makeLedgerAdapter(ledger);
+    const baseline = {
+      bytesIn: 0,
+      bytesOut: 0,
+      measuredAt: '2026-01-01T00:00:00.000Z',
+      source: 'tunnel-counter' as const,
+    };
+
+    await adapter.beginAllocation(
+      {
+        allocationId: 'alloc-capacity',
+        gatewayId: 'gw-shared',
+        interfaceName: 'wg-capacity',
+        startedAt: baseline.measuredAt,
+      },
+      baseline,
+    );
+    expect(ledger.state.allocations['alloc-capacity']?.owner).toBe('capacity-provisioning');
+
+    await adapter.closeAllocation('alloc-capacity');
+    ledger.state.allocations['alloc-selection'] = {
+      allocationId: 'alloc-selection',
+      gatewayId: 'gw-shared',
+      interfaceName: 'wg-selection',
+      owner: 'gateway-selection',
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+      recentEntries: [],
+      lastSnapshot: baseline,
+      startedAt: baseline.measuredAt,
+      counterResets: 0,
+    };
+
+    await expect(
+      adapter.beginAllocation(
+        {
+          allocationId: 'alloc-capacity-2',
+          gatewayId: 'gw-shared',
+          interfaceName: 'wg-capacity',
+          startedAt: baseline.measuredAt,
+        },
+        baseline,
+      ),
+    ).rejects.toThrow(/owned by gateway-selection/);
+    await expect(adapter.recordSample('alloc-selection', baseline)).rejects.toThrow(
+      /owned by gateway-selection/,
+    );
+    await expect(adapter.closeAllocation('alloc-selection')).rejects.toThrow(
+      /owned by gateway-selection/,
+    );
+    expect(ledger.state.allocations['alloc-selection']).toMatchObject({
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+    });
+  });
+
+  it('adopts a pre-ownership allocation only by its exact ID', async () => {
+    const ledger = new TestLedger();
+    const baseline = {
+      bytesIn: 0,
+      bytesOut: 0,
+      measuredAt: '2026-01-01T00:00:00.000Z',
+      source: 'tunnel-counter' as const,
+    };
+    ledger.state.allocations['alloc-legacy'] = {
+      allocationId: 'alloc-legacy',
+      gatewayId: 'gw-legacy',
+      interfaceName: 'wg-legacy',
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+      recentEntries: [],
+      lastSnapshot: baseline,
+      startedAt: baseline.measuredAt,
+      counterResets: 0,
+    };
+    const adapter = makeLedgerAdapter(ledger);
+
+    await adapter.beginAllocation(
+      {
+        allocationId: 'alloc-legacy',
+        gatewayId: 'gw-legacy',
+        interfaceName: 'wg-legacy',
+        startedAt: baseline.measuredAt,
+      },
+      baseline,
+    );
+    expect(ledger.state.allocations['alloc-legacy']?.owner).toBe('capacity-provisioning');
+
+    const adoptedLegacy = { ...ledger.state.allocations['alloc-legacy']! };
+    delete adoptedLegacy.owner;
+    ledger.state.allocations['alloc-legacy-other'] = {
+      ...adoptedLegacy,
+      allocationId: 'alloc-legacy-other',
+      gatewayId: 'gw-legacy-2',
+    };
+    await expect(
+      adapter.beginAllocation(
+        {
+          allocationId: 'alloc-new',
+          gatewayId: 'gw-legacy-2',
+          interfaceName: 'wg-legacy-2',
+          startedAt: baseline.measuredAt,
+        },
+        baseline,
+      ),
+    ).rejects.toThrow(/owned by an unknown authority/);
+  });
 });
 
 describe('rollback RESERVED session releases allocation', () => {

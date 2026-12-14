@@ -27,6 +27,9 @@ function assertState(value: unknown): GatewayUsageState {
   for (const [id, allocation] of Object.entries(state.allocations)) {
     if (
       allocation?.allocationId !== id ||
+      (allocation.owner !== undefined &&
+        allocation.owner !== 'gateway-selection' &&
+        allocation.owner !== 'capacity-provisioning') ||
       typeof allocation.gatewayId !== 'string' ||
       typeof allocation.interfaceName !== 'string' ||
       !isCounter(allocation.bytesIn) ||

@@ -217,6 +217,12 @@ export interface ProvisioningSession {
    * operator has to reconcile the gap explicitly.
    */
   usageGap?: boolean;
+  /**
+   * True when the acquisition adapter confirmed that the provider resource was released in a
+   * previous release attempt. Persisted before the allocation is released so a retry after a
+   * partial release never releases the same provider resource twice.
+   */
+  providerReleaseConfirmed?: boolean;
   createdAt: string;
   updatedAt: string;
   completedAt?: string;
@@ -1135,8 +1141,10 @@ export class CapacityProvisioningService {
   }
 
   private async recordUsageSample(session: ProvisioningSession): Promise<void> {
+    // DEGRADED is metering-stopped but not terminal: its counters since the persisted
+    // baseline are still real, so release may take one final observable sample.
     if (
-      session.state !== 'ACTIVE' ||
+      (session.state !== 'ACTIVE' && session.state !== 'DEGRADED') ||
       !session.allocation ||
       !session.entitlement ||
       !session.tunnelId
@@ -1148,7 +1156,7 @@ export class CapacityProvisioningService {
       await this.deps.usageCounterReader.read(session.tunnelId),
     );
     // A terminal transition must never be followed by a late ledger write.
-    if (session.state !== 'ACTIVE') return;
+    if (session.state !== 'ACTIVE' && session.state !== 'DEGRADED') return;
     const advanced = await this.applyUsageSample(session, previous, current);
     if (!advanced) return;
     // Advance and persist the baseline only after the ledger and entitlement stores
@@ -1758,11 +1766,22 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Release capacity for a session
+   * Release capacity for one exact session.
+   *
+   * Persists DRAINING before provider or allocation mutations. The provider release must be
+   * confirmed and the allocation release must be verified before RELEASED is reported; any
+   * failure leaves the session DRAINING with the cleanup failure visible rather than reporting
+   * a half-released session as success. A confirmed provider release is persisted so a retry
+   * never releases the same provider resource twice.
    */
   async release(sessionId: string): Promise<void> {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) throw new Error(`session ${sessionId} not found`);
+    if (session.state === 'RELEASED') return;
+    if (session.state !== 'ACTIVE' && session.state !== 'DEGRADED' && session.state !== 'DRAINING')
+      throw new Error(
+        `session ${sessionId} is ${session.state}; only an active, degraded or draining session can be released`,
+      );
 
     // Stop future samples and wait for an already-started sample to finish before
     // releasing the provider allocation. This prevents a late ledger/entitlement write
@@ -1776,9 +1795,14 @@ export class CapacityProvisioningService {
         console.error('In-flight usage sample failed during release:', error);
       }
     }
-    // Take one final observable sample before the allocation disappears. A failure here must
-    // not block release, but it is surfaced rather than silently dropped.
-    if (session.state === 'ACTIVE' && (this.usageBaselines.has(sessionId) || session.usageBaseline)) {
+    // Take one final observable sample before the allocation disappears, including from
+    // DEGRADED: metering stopped, but the counters since the persisted baseline are still
+    // observable. A failure here must not block release, but it is surfaced as a gap rather
+    // than silently dropping the final interval.
+    if (
+      (session.state === 'ACTIVE' || session.state === 'DEGRADED') &&
+      (this.usageBaselines.has(sessionId) || session.usageBaseline)
+    ) {
       try {
         await this.recordUsageSample(session);
       } catch (error) {
@@ -1799,20 +1823,69 @@ export class CapacityProvisioningService {
       session,
       'DRAINING',
       session.usageGap
-        ? 'capacity release in progress with an unreconciled final usage gap'
+        ? `capacity release in progress with an unreconciled usage gap${
+            session.failureReason ? `: ${session.failureReason}` : ''
+          }`
         : 'capacity release in progress',
     );
 
-    if (session.acquisitionResult && session.adapterId) {
+    const fail = async (reason: string): Promise<Error> => {
+      session.failureReason = reason;
+      try {
+        await this.transition(session, 'DRAINING', reason);
+      } catch {
+        // The cleanup failure is still surfaced by the thrown error.
+      }
+      return new Error(reason);
+    };
+
+    if (session.acquisitionResult && !session.providerReleaseConfirmed) {
+      const acquisitionId = session.acquisitionResult.acquisitionId;
+      if (!session.adapterId)
+        throw await fail(
+          `provider release failed: acquisition ${acquisitionId} has no persisted adapter identity`,
+        );
       const adapter = this.deps.adapters.get(session.adapterId);
-      if (adapter) {
-        await adapter.release(session.acquisitionResult.acquisitionId);
+      if (!adapter)
+        throw await fail(
+          `provider release failed: acquisition adapter ${session.adapterId} is not registered`,
+        );
+      let result;
+      try {
+        result = await adapter.release(acquisitionId);
+      } catch (error) {
+        throw await fail(
+          `provider release failed for acquisition ${acquisitionId}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+      if (!result?.released)
+        throw await fail(
+          `provider release was not confirmed for acquisition ${acquisitionId}; the provider resource is retained`,
+        );
+      session.providerReleaseConfirmed = true;
+      try {
+        await this.deps.sessionStore.put(session);
+      } catch (error) {
+        throw await fail(
+          `provider release was confirmed for acquisition ${acquisitionId} but the confirmation could not be persisted: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
       }
     }
 
     if (session.allocation) {
-      session.allocation.status = 'released';
-      await this.deps.allocationStore.put(session.allocation);
+      try {
+        await this.releaseAllocationVerified(session.allocation);
+      } catch (error) {
+        throw await fail(
+          `allocation release was not verified: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
     }
 
     await this.transition(session, 'RELEASED');
