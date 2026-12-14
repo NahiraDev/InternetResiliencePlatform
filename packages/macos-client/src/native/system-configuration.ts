@@ -13,7 +13,35 @@
  * verifiable network API and cannot support rollback or capability negotiation.
  */
 
-import { loadFfiNapi, ffiAvailable } from './ffi.js';
+import { loadFfiNapi, ffiAvailable, type FfiNapiModule } from './ffi.js';
+
+const SYSTEM_CONFIGURATION_LIBRARY =
+  '/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration';
+
+const SYSTEM_CONFIGURATION_METHODS: Record<string, [string, string[]]> = {
+  SCNetworkInterfaceGetAllInterfaces: ['pointer', []],
+  SCNetworkInterfaceGetBSDName: ['pointer', ['pointer']],
+  SCNetworkInterfaceGetInterfaceType: ['pointer', ['pointer']],
+  SCNetworkInterfaceGetConfiguration: ['pointer', ['pointer', 'uint']],
+  SCNetworkReachabilityCreateWithName: ['pointer', ['pointer']],
+  SCNetworkReachabilitySetCallback: ['bool', ['pointer', 'pointer', 'pointer']],
+  SCNetworkReachabilityScheduleWithRunLoop: ['bool', ['pointer', 'pointer', 'string']],
+  SCDynamicStoreCreate: ['pointer', ['pointer', 'pointer', 'pointer', 'pointer']],
+  SCDynamicStoreCopyValue: ['pointer', ['pointer', 'pointer']],
+};
+
+/**
+ * Loads the extensionless framework binary itself. Passing its path as a string to
+ * `ffi.Library` makes ffi-napi append `.dylib`, which names a file that does not exist.
+ * A DynamicLibrary handle preserves the real path and still lets Library bind the symbols.
+ */
+export function openSystemConfiguration(ffi: FfiNapiModule): unknown {
+  const library = new ffi.DynamicLibrary(
+    SYSTEM_CONFIGURATION_LIBRARY,
+    ffi.DynamicLibrary.FLAGS.RTLD_NOW,
+  );
+  return ffi.Library(library, SYSTEM_CONFIGURATION_METHODS);
+}
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                          */
@@ -49,18 +77,7 @@ async function ensureSC(): Promise<unknown | undefined> {
     return undefined;
   }
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    sc = (ffi as any).Library('/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration', {
-      SCNetworkInterfaceGetAllInterfaces: ['pointer', []],
-      SCNetworkInterfaceGetBSDName: ['pointer', ['pointer']],
-      SCNetworkInterfaceGetInterfaceType: ['pointer', ['pointer']],
-      SCNetworkInterfaceGetConfiguration: ['pointer', ['pointer', 'uint']],
-      SCNetworkReachabilityCreateWithName: ['pointer', ['pointer']],
-      SCNetworkReachabilitySetCallback: ['bool', ['pointer', 'pointer', 'pointer']],
-      SCNetworkReachabilityScheduleWithRunLoop: ['bool', ['pointer', 'pointer', 'string']],
-      SCDynamicStoreCreate: ['pointer', ['pointer', 'pointer', 'pointer', 'pointer']],
-      SCDynamicStoreCopyValue: ['pointer', ['pointer', 'pointer']],
-    });
+    sc = openSystemConfiguration(ffi);
   } catch (error) {
     sc = undefined;
     scLoadErr = error;
