@@ -86,6 +86,12 @@ export interface CanonicalTunnelControlPlane {
   }>;
   readonly verify: (tunnelId: string) => Promise<boolean>;
   readonly rollback: () => Promise<boolean>;
+  /**
+   * Resumes the host's existing managed tunnel after a restart, without creating a second
+   * tunnel object. Optional because not every provider can adopt; recovery fails closed when
+   * ownership cannot be proven.
+   */
+  readonly adopt?: (configuration?: TunnelConfiguration) => Promise<{ tunnelId: string }>;
   readonly configured: boolean;
 }
 

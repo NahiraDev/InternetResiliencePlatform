@@ -27,6 +27,12 @@ import {
   type EntitlementStore,
   type CapacityProvisioningDependencies,
   type CanonicalDestinationOutcome,
+  type UsageSampleRecord,
+  type UsageAllocationSeed,
+  type UsageCounterSnapshot,
+  beginUsageAllocation,
+  recordUsageSample,
+  closeUsageAllocation,
   InMemoryEntitlementStore,
   InMemoryAllocationStore,
   InMemoryProvisioningSessionStore,
@@ -248,6 +254,39 @@ function buildTunnelRoutePlan(
 export class LedgerStoreAdapter {
   constructor(private readonly ledger: GatewayUsageLedger) {}
 
+  async beginAllocation(
+    allocation: UsageAllocationSeed,
+    baseline: UsageCounterSnapshot,
+  ): Promise<void> {
+    const state = this.ledger.read();
+    const next = beginUsageAllocation(state, allocation, baseline);
+    if (next !== state) this.ledger.write(next);
+  }
+
+  async recordSample(
+    allocationId: string,
+    sample: UsageCounterSnapshot,
+  ): Promise<UsageSampleRecord> {
+    const state = this.ledger.read();
+    const result = recordUsageSample(state, allocationId, sample);
+    if (result.state !== state) this.ledger.write(result.state);
+    const allocation = result.state.allocations[allocationId];
+    if (!allocation) {
+      throw new Error(`no usage allocation ${allocationId} after recording a sample`);
+    }
+    return {
+      outcome: result.outcome,
+      ...(result.entry ? { entry: result.entry } : {}),
+      total: { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut },
+    };
+  }
+
+  async closeAllocation(allocationId: string): Promise<void> {
+    const state = this.ledger.read();
+    const next = closeUsageAllocation(state, allocationId);
+    if (next !== state) this.ledger.write(next);
+  }
+
   async append(entry: {
     readonly entryId: string;
     readonly allocationId: string;
@@ -299,8 +338,8 @@ export class LedgerStoreAdapter {
           bytesOut: allocation.bytesOut + entry.bytesOut,
           samples: allocation.samples + 1,
           lastSnapshot: {
-            bytesIn: entry.bytesIn,
-            bytesOut: entry.bytesOut,
+            bytesIn: allocation.lastSnapshot.bytesIn + entry.bytesIn,
+            bytesOut: allocation.lastSnapshot.bytesOut + entry.bytesOut,
             measuredAt: entry.timestamp,
             source: entry.source,
           },
@@ -669,6 +708,96 @@ export function createCapacityDaemonIntegration(
         return false;
       }
     },
+    recoverTunnel: async ({ tunnelId, tunnelConfig, expectedInterfaceName }) => {
+      if (!tunnelPlane) {
+        throw new Error('tunnel control plane is not configured; cannot recover capacity tunnel');
+      }
+      // A gateway-selection-owned tunnel is a different authority. Never adopt or share it for
+      // capacity metering just because it happens to use the same interface.
+      if (_gatewaySelection?.currentGatewayId) {
+        let gatewayInterface: string | undefined;
+        try {
+          const inspection = await _gatewaySelection.inspect?.();
+          gatewayInterface = inspection?.record?.interfaceName;
+        } catch {
+          gatewayInterface = undefined;
+        }
+        if (gatewayInterface === undefined || gatewayInterface === expectedInterfaceName) {
+          throw new Error(
+            `capacity tunnel recovery conflicts with gateway selection ownership (gateway ${_gatewaySelection.currentGatewayId}, interface ${gatewayInterface ?? 'unknown'})`,
+          );
+        }
+      }
+
+      const managed = tunnelPlane.activeTunnel ?? tunnelPlane.managedTunnel;
+      let recoveredTunnelId: string;
+      if (managed) {
+        recoveredTunnelId = managed;
+      } else {
+        if (typeof tunnelPlane.adopt !== 'function') {
+          throw new Error(
+            'tunnel control plane cannot adopt the persisted tunnel; refusing to create a second tunnel',
+          );
+        }
+        const adopted = await tunnelPlane.adopt(toTunnelConfiguration(tunnelConfig));
+        recoveredTunnelId = adopted.tunnelId;
+      }
+
+      let actualInterfaceName: string | undefined;
+      if (typeof tunnelPlane.inspectInterfaceIdentity === 'function') {
+        const identity = await tunnelPlane.inspectInterfaceIdentity(recoveredTunnelId);
+        if (
+          !identity ||
+          identity.tunnelId !== recoveredTunnelId ||
+          !identity.interfaceName
+        ) {
+          throw new Error(
+            `tunnel control plane could not establish the actual interface identity for recovered tunnel ${recoveredTunnelId}`,
+          );
+        }
+        if (identity.status !== 'owned') {
+          throw new Error(
+            `recovered tunnel ${recoveredTunnelId} interface ${identity.interfaceName} is not owned (status: ${identity.status})`,
+          );
+        }
+        actualInterfaceName = identity.interfaceName;
+      }
+      if (actualInterfaceName === undefined) {
+        throw new Error(
+          `tunnel control plane did not return an actual interface identity for recovered tunnel ${recoveredTunnelId}`,
+        );
+      }
+      if (actualInterfaceName !== expectedInterfaceName) {
+        throw new Error(
+          `recovered tunnel identity mismatch: expected ${expectedInterfaceName}, observed ${actualInterfaceName}`,
+        );
+      }
+      if (typeof tunnelPlane.inspectInterface === 'function') {
+        const status = await tunnelPlane.inspectInterface();
+        if (status !== 'owned') {
+          throw new Error(`recovered tunnel interface is not owned (status: ${status})`);
+        }
+      }
+      const verified = await tunnelPlane.verify(recoveredTunnelId);
+      if (!verified) {
+        throw new Error(`recovered tunnel ${recoveredTunnelId} failed provider verification`);
+      }
+
+      // Rebind the in-memory tunnel record to the adopted tunnel id. The persisted session is
+      // updated by the service with the returned id; stale records for the old id are removed
+      // so route/counter lookups cannot resolve an identity the plane no longer manages.
+      if (recoveredTunnelId !== tunnelId) tunnelRecords.delete(tunnelId);
+      tunnelRecords.set(recoveredTunnelId, {
+        tunnelId: recoveredTunnelId,
+        tunnelConfig,
+        interfaceName: actualInterfaceName,
+        destinationPrefix:
+          typeof tunnelConfig.parameters.destinationPrefix === 'string'
+            ? tunnelConfig.parameters.destinationPrefix
+            : undefined,
+      });
+      return { tunnelId: recoveredTunnelId, interfaceName: actualInterfaceName };
+    },
     establishTunnel: async (tunnelConfig) => {
       if (!tunnelPlane) {
         throw new Error(
@@ -744,7 +873,11 @@ export function createCapacityDaemonIntegration(
             ? tunnelConfig.parameters.destinationPrefix
             : undefined,
       });
-      return { success: true, tunnelId: connection.tunnelId };
+      return {
+        success: true,
+        tunnelId: connection.tunnelId,
+        interfaceName: actualInterfaceName,
+      };
       } catch (error) {
         // Identity validation failed after connect: tear down this exact just-connected
         // tunnel (still the plane's managed tunnel) so it is not leaked unaccounted for.

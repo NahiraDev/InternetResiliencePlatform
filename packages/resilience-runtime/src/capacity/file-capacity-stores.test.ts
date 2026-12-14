@@ -91,6 +91,29 @@ describe('FileEntitlementStore', () => {
     await expect(store.updateUsage('missing', 1)).rejects.toThrow(/no entitlement missing/);
     store.close();
   });
+
+  it('reconciles cumulative ledger totals idempotently and survives a restart', async () => {
+    const path = join(dir, 'entitlements.jsonl');
+    const store = new FileEntitlementStore(path);
+    await store.put(entitlement({ quotaBytes: 0 }));
+    await store.reconcileUsage('ent-1', 'alloc-1', 400);
+    await store.reconcileUsage('ent-1', 'alloc-1', 400);
+    expect(await store.get('ent-1')).toMatchObject({ usedBytes: 400 });
+    store.close();
+
+    const reopened = new FileEntitlementStore(path);
+    // Replaying the same ledger total after a crash must not charge it twice.
+    await reopened.reconcileUsage('ent-1', 'alloc-1', 400);
+    expect(await reopened.get('ent-1')).toMatchObject({ usedBytes: 400 });
+    await reopened.reconcileUsage('ent-1', 'alloc-1', 650);
+    expect(await reopened.get('ent-1')).toMatchObject({ usedBytes: 650 });
+    // The reconciliation sidecar is internal and never leaks through the public contract.
+    expect(await reopened.get('ent-1')).not.toHaveProperty('appliedUsageByAllocation');
+    await expect(reopened.reconcileUsage('ent-1', 'alloc-1', 500)).rejects.toThrow(
+      /below the already applied total/,
+    );
+    reopened.close();
+  });
 });
 
 describe('FileAllocationStore', () => {
@@ -137,6 +160,17 @@ describe('FileProvisioningSessionStore', () => {
     const first = await store.get('session-1');
     first!.state = 'FAILED';
     expect(await store.get('session-1')).toMatchObject({ state: 'ACTIVE' });
+    store.close();
+  });
+
+  it('lists the latest persisted row per session for restart recovery', async () => {
+    const store = new FileProvisioningSessionStore(join(dir, 'sessions.jsonl'));
+    await store.put(session({ sessionId: 'session-1', state: 'PROVISIONED' }));
+    await store.put(session({ sessionId: 'session-1', state: 'ACTIVE' }));
+    await store.put(session({ sessionId: 'session-2', state: 'RELEASED' }));
+    const rows = await store.list();
+    expect(rows).toHaveLength(2);
+    expect(rows.find((row) => row.sessionId === 'session-1')).toMatchObject({ state: 'ACTIVE' });
     store.close();
   });
 

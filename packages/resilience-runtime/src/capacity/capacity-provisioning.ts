@@ -87,7 +87,9 @@ export function usageLedgerEntryFromCounterSnapshots(
   const bytesOut = current.bytesOut - previous.bytesOut;
   if (bytesIn === 0 && bytesOut === 0) return undefined;
   const entry: UsageLedgerEntry = {
-    entryId: `usage-${randomUUID()}`,
+    // Deterministic measurement identity: replaying the same cumulative sample cannot append
+    // a second charge under a new random ID.
+    entryId: `usage-${allocationId}-${current.measuredAt}`,
     allocationId,
     timestamp: current.measuredAt,
     bytesIn,
@@ -138,6 +140,31 @@ export interface UsageCounterReader {
   read(tunnelId: string): Promise<UsageCounterSnapshot>;
 }
 
+/** The durable result of applying one cumulative counter sample to the usage ledger. */
+export interface UsageSampleRecord {
+  readonly outcome: 'recorded' | 'no-change' | 'duplicate' | 'counter-reset';
+  readonly entry?: UsageLedgerEntry;
+  /** Cumulative measured bytes for the allocation after this sample. */
+  readonly total: { readonly bytesIn: number; readonly bytesOut: number };
+}
+
+/** Identity of the real allocation a usage ledger must account for. */
+export interface UsageAllocationSeed {
+  readonly allocationId: string;
+  readonly gatewayId: string;
+  readonly interfaceName: string;
+  readonly entitlementId?: string;
+  readonly startedAt: string;
+}
+
+export interface CapacityRecoveryReport {
+  readonly sessionId: string;
+  readonly outcome: 'recovered' | 'failed' | 'skipped';
+  readonly tunnelId?: string;
+  readonly interfaceName?: string;
+  readonly reason?: string;
+}
+
 export interface RollbackResult {
   readonly success: boolean;
   /** Every cleanup failure, preserved alongside the original provisioning error. */
@@ -162,6 +189,18 @@ export interface ProvisioningSession {
   verificationResult?: VerificationResult;
   adapterId?: string;
   tunnelId?: string;
+  /**
+   * The actual interface the tunnel provider established for {@link tunnelId}, as reported by
+   * the provider. Persisted so a restarted process can prove which interface it is resuming;
+   * the acquisition-requested interface name is never used as identity.
+   */
+  tunnelInterfaceName?: string;
+  /**
+   * The last cumulative counter snapshot whose bytes were durably accepted by the usage
+   * ledger and entitlement. Persisted so a restart can account for traffic that flowed while
+   * the process was down without re-charging bytes that were already recorded.
+   */
+  usageBaseline?: UsageCounterSnapshot;
   /**
    * The intended external destination prefix for this session. Stored so rollback can
    * reference the correct route destination (never the tunnel peer endpoint).
@@ -201,6 +240,17 @@ export interface EntitlementStore {
   getByTenantAndScope(tenantId: string, scope: string): Promise<Entitlement | undefined>;
   put(entitlement: Entitlement): Promise<void>;
   updateUsage(entitlementId: string, bytesUsed: number): Promise<void>;
+  /**
+   * Reconciles the entitlement's used bytes to the ledger's cumulative total for one
+   * allocation. Implementations must persist the highest applied total with the entitlement
+   * record so replaying the same total is a no-op and a crash between the ledger write and
+   * this update is repaired, rather than double-charged, on the next sample.
+   */
+  reconcileUsage?(
+    entitlementId: string,
+    allocationId: string,
+    totalBytes: number,
+  ): Promise<void>;
 }
 
 export interface AllocationStore {
@@ -213,6 +263,22 @@ export interface UsageLedgerStore {
   append(entry: UsageLedgerEntry): Promise<void>;
   getByAllocation(allocationId: string): Promise<UsageLedgerEntry[]>;
   getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }>;
+  /**
+   * Starts durable accounting for an allocation from a real cumulative baseline. Idempotent:
+   * an allocation that already exists is left untouched.
+   */
+  beginAllocation?(
+    allocation: UsageAllocationSeed,
+    baseline: UsageCounterSnapshot,
+  ): Promise<void>;
+  /**
+   * Applies one real cumulative sample. The implementation must be idempotent for repeated
+   * measurements, advance the stored baseline for no-change/reset samples, and return the
+   * cumulative total so entitlement reconciliation can repair a crash between writes.
+   */
+  recordSample?(allocationId: string, sample: UsageCounterSnapshot): Promise<UsageSampleRecord>;
+  /** Folds a finished allocation into closed totals. Idempotent when absent. */
+  closeAllocation?(allocationId: string): Promise<void>;
 }
 
 export interface ProvisioningSessionStore {
@@ -225,6 +291,8 @@ export interface ProvisioningSessionStore {
    * session for the one the caller is compensating.
    */
   findByCorrelationId?(correlationId: string): Promise<ProvisioningSession | undefined>;
+  /** Lists persisted sessions so a restarted process can reconcile non-terminal work. */
+  list?(): Promise<ProvisioningSession[]>;
 }
 
 export interface CapacityProvisioningDependencies {
@@ -233,8 +301,22 @@ export interface CapacityProvisioningDependencies {
   usageLedgerStore: UsageLedgerStore;
   sessionStore: ProvisioningSessionStore;
   adapters: Map<string, AcquisitionAdapter>;
-  // Tunnel establishment function (provided by tunnel subsystem)
-  establishTunnel: (config: TunnelConfig) => Promise<{ success: boolean; tunnelId: string }>;
+  // Tunnel establishment function (provided by tunnel subsystem). The actual interface name
+  // reported by the provider must be returned when the provider can identify it.
+  establishTunnel: (
+    config: TunnelConfig,
+  ) => Promise<{ success: boolean; tunnelId: string; interfaceName?: string }>;
+  /**
+   * Resumes the exact persisted tunnel after a restart and proves its actual interface
+   * identity. Must not create a second tunnel when the host still carries the persisted one,
+   * and must fail closed when ownership cannot be proven. The returned tunnel ID may differ
+   * from the persisted ID because providers create a new in-process tunnel object on adopt.
+   */
+  recoverTunnel?: (input: {
+    tunnelId: string;
+    tunnelConfig: TunnelConfig;
+    expectedInterfaceName: string;
+  }) => Promise<{ tunnelId: string; interfaceName: string }>;
   // Route installation function (provided by routing subsystem)
   installRoute: (tunnelId: string, destinationPrefix: string) => Promise<boolean>;
   // Route rollback function (provided by routing subsystem). Required for verified rollback
@@ -563,6 +645,9 @@ export class CapacityProvisioningService {
         throw new Error('tunnel establishment failed');
       }
       session.tunnelId = tunnelResult.tunnelId;
+      if (tunnelResult.interfaceName !== undefined) {
+        session.tunnelInterfaceName = tunnelResult.interfaceName;
+      }
       // Store the tunnel config with destinationPrefix for rollback/verification
       session.tunnelConfig = tunnelConfigWithDestination;
       // Install the route to the external destination through the new tunnel. This is a real
@@ -576,7 +661,11 @@ export class CapacityProvisioningService {
       const usageBaseline = assertUsageCounterSnapshot(
         await this.deps.usageCounterReader.read(tunnelResult.tunnelId),
       );
+      session.usageBaseline = usageBaseline;
       this.usageBaselines.set(session.sessionId, usageBaseline);
+      // Seed durable allocation accounting before the session can become ACTIVE. Without a
+      // ledger allocation, the first real sample would fail closed and never account usage.
+      await this.beginUsageAllocation(session, usageBaseline);
 
       // Step 7: Verification
       await this.transition(session, 'VERIFIED');
@@ -761,6 +850,15 @@ export class CapacityProvisioningService {
   ): Promise<RollbackResult> {
     const rollbackFailures: string[] = [];
     this.stopUsageMetering(session.sessionId);
+    if (session.allocation && this.deps.usageLedgerStore.closeAllocation) {
+      try {
+        await this.deps.usageLedgerStore.closeAllocation(session.allocation.allocationId);
+      } catch (closeError) {
+        rollbackFailures.push(
+          `usage-allocation-close-failed:${closeError instanceof Error ? closeError.message : String(closeError)}`,
+        );
+      }
+    }
     await this.transition(session, 'FAILED', error.message);
 
     // Roll back the route if it was installed. Route removal happens BEFORE tunnel teardown
@@ -979,6 +1077,9 @@ export class CapacityProvisioningService {
    * it stops the meter and moves the session to DEGRADED with the reason preserved.
    */
   private startUsageMetering(session: ProvisioningSession): void {
+    if (!this.usageBaselines.has(session.sessionId) && session.usageBaseline) {
+      this.usageBaselines.set(session.sessionId, session.usageBaseline);
+    }
     if (
       !session.allocation ||
       !session.entitlement ||
@@ -1050,27 +1151,112 @@ export class CapacityProvisioningService {
       !session.tunnelId
     )
       return;
-    const previous = this.usageBaselines.get(session.sessionId);
+    const previous = this.usageBaselines.get(session.sessionId) ?? session.usageBaseline;
     if (!previous) throw new Error('real usage counter baseline is unavailable');
     const current = assertUsageCounterSnapshot(
       await this.deps.usageCounterReader.read(session.tunnelId),
     );
     // A terminal transition must never be followed by a late ledger write.
     if (session.state !== 'ACTIVE') return;
+    const advanced = await this.applyUsageSample(session, previous, current);
+    if (!advanced) return;
+    // Advance and persist the baseline only after the ledger and entitlement stores
+    // acknowledge the sample. A crash before this write replays the same sample; the ledger
+    // treats it as a duplicate and cumulative entitlement reconciliation stays idempotent.
+    session.usageBaseline = current;
+    this.usageBaselines.set(session.sessionId, current);
+    await this.deps.sessionStore?.put(session);
+  }
+
+  /**
+   * Applies one real cumulative sample through the canonical ledger path when available.
+   * The ledger is the source of truth for measured bytes; entitlement reconciliation is
+   * derived from the ledger total so a crash between the two writes self-heals on replay.
+   */
+  private async applyUsageSample(
+    session: ProvisioningSession,
+    previous: UsageCounterSnapshot,
+    current: UsageCounterSnapshot,
+  ): Promise<boolean> {
+    const allocation = session.allocation;
+    const entitlement = session.entitlement;
+    if (!allocation || !entitlement) {
+      throw new Error('cannot apply usage without a real allocation and entitlement');
+    }
+    // The same measurement cannot be turned into a second charge. Keep the older baseline so
+    // the next advanced sample still covers the whole unrecorded window.
+    if (Date.parse(current.measuredAt) <= Date.parse(previous.measuredAt)) return false;
+    const ledger = this.deps.usageLedgerStore;
+    if (ledger.recordSample) {
+      const result = await ledger.recordSample(allocation.allocationId, current);
+      const totalBytes = result.total.bytesIn + result.total.bytesOut;
+      if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+        throw new Error('ledger returned an invalid cumulative byte total');
+      }
+      if (this.deps.entitlementStore.reconcileUsage) {
+        await this.deps.entitlementStore.reconcileUsage(
+          entitlement.entitlementId,
+          allocation.allocationId,
+          totalBytes,
+        );
+      } else if (result.outcome === 'recorded' && result.entry) {
+        await this.deps.entitlementStore.updateUsage(
+          entitlement.entitlementId,
+          result.entry.bytesIn + result.entry.bytesOut,
+        );
+      }
+      return true;
+    }
     const entry = usageLedgerEntryFromCounterSnapshots(
-      session.allocation.allocationId,
+      allocation.allocationId,
       previous,
       current,
     );
     if (entry) {
-      await this.deps.usageLedgerStore.append(entry);
+      await ledger.append(entry);
       await this.deps.entitlementStore.updateUsage(
-        session.entitlement.entitlementId,
+        entitlement.entitlementId,
         entry.bytesIn + entry.bytesOut,
       );
     }
-    // Advance the baseline only after the ledger and entitlement stores acknowledge the sample.
-    this.usageBaselines.set(session.sessionId, current);
+    return true;
+  }
+
+  /** Seeds the canonical usage allocation from the real persisted baseline. */
+  private async beginUsageAllocation(
+    session: ProvisioningSession,
+    baseline: UsageCounterSnapshot,
+  ): Promise<void> {
+    const begin = this.deps.usageLedgerStore.beginAllocation;
+    if (!begin) return;
+    const allocation = session.allocation;
+    const interfaceName = session.tunnelInterfaceName;
+    const gatewayId = this.resolveUsageGatewayId(session);
+    if (!allocation || !interfaceName || !gatewayId) {
+      throw new Error(
+        'cannot begin usage accounting without a real allocation, established interface and gateway identity',
+      );
+    }
+    await begin.call(
+      this.deps.usageLedgerStore,
+      {
+        allocationId: allocation.allocationId,
+        gatewayId,
+        interfaceName,
+        ...(session.entitlement ? { entitlementId: session.entitlement.entitlementId } : {}),
+        startedAt: allocation.startAt,
+      },
+      baseline,
+    );
+  }
+
+  private resolveUsageGatewayId(session: ProvisioningSession): string | undefined {
+    const configured = session.tunnelConfig?.parameters?.gatewayId;
+    if (typeof configured === 'string' && configured.length > 0) return configured;
+    if (session.acquisitionResult?.providerResourceId) {
+      return session.acquisitionResult.providerResourceId;
+    }
+    return session.offer?.providerId;
   }
 
   /**
@@ -1087,6 +1273,172 @@ export class CapacityProvisioningService {
       session.failureReason = failureReason;
     }
     await this.deps.sessionStore.put(session);
+  }
+
+  /**
+   * Reconciles persisted ACTIVE/DEGRADED capacity sessions after a process restart.
+   *
+   * Recovery re-proves the persisted tunnel's actual interface identity, restores the route,
+   * verifies real egress, then replays the gap between the persisted counter baseline and the
+   * current cumulative counters through the idempotent ledger/entitlement path. It never
+   * fabricates ownership: a missing identity, expired entitlement/allocation, or ownership
+   * conflict leaves the session DEGRADED with an explicit reason.
+   */
+  async recoverActiveSessions(): Promise<CapacityRecoveryReport[]> {
+    const list = this.deps.sessionStore.list;
+    if (!list) return [];
+    const sessions = await list.call(this.deps.sessionStore);
+    const recoverable = sessions.filter(
+      (session) => session.state === 'ACTIVE' || session.state === 'DEGRADED',
+    );
+    if (recoverable.length === 0) return [];
+    if (recoverable.length > 1) {
+      const reports: CapacityRecoveryReport[] = [];
+      for (const session of recoverable) {
+        const reason =
+          'multiple active capacity sessions require operator reconciliation; automatic tunnel recovery refuses to choose ownership';
+        this.stopUsageMetering(session.sessionId);
+        try {
+          await this.transition(session, 'DEGRADED', reason);
+        } catch {
+          // The report still surfaces the conflict even if persisting DEGRADED fails.
+        }
+        reports.push({ sessionId: session.sessionId, outcome: 'failed', reason });
+      }
+      return reports;
+    }
+
+    const session = recoverable[0]!;
+    const failed = async (reason: string): Promise<CapacityRecoveryReport[]> => {
+      this.stopUsageMetering(session.sessionId);
+      try {
+        await this.transition(session, 'DEGRADED', `capacity recovery failed: ${reason}`);
+      } catch {
+        // Never hide the original recovery failure behind a persistence failure.
+      }
+      return [{ sessionId: session.sessionId, outcome: 'failed', reason }];
+    };
+
+    this.stopUsageMetering(session.sessionId);
+    if (!this.deps.recoverTunnel) {
+      return [
+        {
+          sessionId: session.sessionId,
+          outcome: 'skipped',
+          reason: 'no recoverTunnel port is configured',
+        },
+      ];
+    }
+    if (
+      !session.allocation ||
+      !session.entitlement ||
+      !session.tunnelId ||
+      !session.tunnelConfig ||
+      !session.destinationPrefix
+    ) {
+      return failed('session is missing persisted allocation, entitlement, tunnel, config or destination');
+    }
+    const expectedInterfaceName = session.tunnelInterfaceName;
+    if (!expectedInterfaceName) {
+      return failed('session has no persisted actual tunnel interface identity');
+    }
+    if (!session.usageBaseline) {
+      return failed(
+        'session has no persisted real usage baseline; refusing to resume metering without double-counting or undercounting',
+      );
+    }
+
+    const entitlement = await this.deps.entitlementStore.get(
+      session.entitlement.entitlementId,
+    );
+    if (!entitlement) {
+      return failed('persisted entitlement no longer exists');
+    }
+    if (entitlement.status !== 'active') {
+      return failed(`entitlement status is ${entitlement.status}`);
+    }
+    if (Date.parse(entitlement.expiresAt) <= Date.now()) {
+      return failed('entitlement has expired');
+    }
+    const allocation = await this.deps.allocationStore.get(session.allocation.allocationId);
+    if (!allocation) {
+      return failed('persisted allocation no longer exists');
+    }
+    if (allocation.status !== 'active') {
+      return failed(`allocation status is ${allocation.status}`);
+    }
+    if (Date.parse(allocation.expiresAt) <= Date.now()) {
+      return failed('allocation has expired');
+    }
+
+    let recovered: { tunnelId: string; interfaceName: string };
+    try {
+      recovered = await this.deps.recoverTunnel({
+        tunnelId: session.tunnelId,
+        tunnelConfig: session.tunnelConfig,
+        expectedInterfaceName,
+      });
+    } catch (error) {
+      return failed(error instanceof Error ? error.message : String(error));
+    }
+    if (!recovered.tunnelId) {
+      return failed('tunnel recovery returned no tunnel identity');
+    }
+    if (!recovered.interfaceName || recovered.interfaceName !== expectedInterfaceName) {
+      return failed(
+        `tunnel identity mismatch: expected interface ${expectedInterfaceName}, observed ${recovered.interfaceName ?? 'none'}`,
+      );
+    }
+
+    session.entitlement = entitlement;
+    session.allocation = allocation;
+    session.tunnelId = recovered.tunnelId;
+    session.tunnelInterfaceName = recovered.interfaceName;
+
+    const routeInstalled = await this.deps.installRoute(
+      recovered.tunnelId,
+      session.destinationPrefix,
+    );
+    if (!routeInstalled) {
+      return failed('route reinstallation failed for the recovered tunnel');
+    }
+    const verification = await this.deps.verifyEgress(
+      recovered.tunnelId,
+      session.destinationPrefix,
+    );
+    session.verificationResult = verification;
+    if (!verification.verified || !verification.egressVerified) {
+      return failed(verification.failureReason ?? 'egress verification failed after recovery');
+    }
+
+    try {
+      const previous = session.usageBaseline;
+      await this.beginUsageAllocation(session, previous);
+      const current = assertUsageCounterSnapshot(
+        await this.deps.usageCounterReader.read(recovered.tunnelId),
+      );
+      const advanced = await this.applyUsageSample(session, previous, current);
+      if (advanced) {
+        session.usageBaseline = current;
+        this.usageBaselines.set(session.sessionId, current);
+      } else {
+        this.usageBaselines.set(session.sessionId, previous);
+      }
+      delete session.failureReason;
+      await this.transition(session, 'ACTIVE');
+      this.startUsageMetering(session);
+    } catch (error) {
+      return failed(error instanceof Error ? error.message : String(error));
+    }
+
+    return [
+      {
+        sessionId: session.sessionId,
+        outcome: 'recovered',
+        tunnelId: recovered.tunnelId,
+        interfaceName: recovered.interfaceName,
+      },
+    ];
   }
 
   /**
@@ -1197,7 +1549,23 @@ export class CapacityProvisioningService {
         console.error('In-flight usage sample failed during release:', error);
       }
     }
+    // Take one final observable sample before the allocation disappears. A failure here must
+    // not block release, but it is surfaced rather than silently dropped.
+    if (session.state === 'ACTIVE' && (this.usageBaselines.has(sessionId) || session.usageBaseline)) {
+      try {
+        await this.recordUsageSample(session);
+      } catch (error) {
+        console.error('Final usage sample failed during release:', error);
+      }
+    }
     this.usageBaselines.delete(sessionId);
+    if (session.allocation && this.deps.usageLedgerStore.closeAllocation) {
+      try {
+        await this.deps.usageLedgerStore.closeAllocation(session.allocation.allocationId);
+      } catch (error) {
+        console.error('Closing the usage allocation failed during release:', error);
+      }
+    }
 
     if (session.acquisitionResult && session.adapterId) {
       const adapter = this.deps.adapters.get(session.adapterId);
@@ -1223,6 +1591,7 @@ export class CapacityProvisioningService {
  */
 export class InMemoryEntitlementStore implements EntitlementStore {
   private readonly entitlements = new Map<string, Entitlement>();
+  private readonly appliedUsage = new Map<string, Map<string, number>>();
 
   async get(entitlementId: string): Promise<Entitlement | undefined> {
     return this.entitlements.get(entitlementId);
@@ -1248,6 +1617,31 @@ export class InMemoryEntitlementStore implements EntitlementStore {
       }
     }
   }
+
+  async reconcileUsage(
+    entitlementId: string,
+    allocationId: string,
+    totalBytes: number,
+  ): Promise<void> {
+    if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+      throw new Error('reconciled usage total must be a non-negative safe integer');
+    }
+    const ent = this.entitlements.get(entitlementId);
+    if (!ent) throw new Error(`entitlement ${entitlementId} not found`);
+    const applied = this.appliedUsage.get(entitlementId) ?? new Map<string, number>();
+    const previous = applied.get(allocationId) ?? 0;
+    if (totalBytes <= previous) return;
+    const delta = totalBytes - previous;
+    if (!Number.isSafeInteger(ent.usedBytes + delta)) {
+      throw new Error('entitlement usage exceeds the safe integer range');
+    }
+    ent.usedBytes += delta;
+    if (ent.quotaBytes > 0 && ent.usedBytes >= ent.quotaBytes) {
+      ent.status = 'exhausted';
+    }
+    applied.set(allocationId, totalBytes);
+    this.appliedUsage.set(entitlementId, applied);
+  }
 }
 
 export class InMemoryAllocationStore implements AllocationStore {
@@ -1271,6 +1665,79 @@ export class InMemoryAllocationStore implements AllocationStore {
 
 export class InMemoryUsageLedgerStore implements UsageLedgerStore {
   private readonly ledger = new Map<string, UsageLedgerEntry[]>(); // allocationId -> entries
+  private readonly allocations = new Map<
+    string,
+    { lastSnapshot: UsageCounterSnapshot; bytesIn: number; bytesOut: number }
+  >();
+
+  async beginAllocation(
+    allocation: UsageAllocationSeed,
+    baseline: UsageCounterSnapshot,
+  ): Promise<void> {
+    if (this.allocations.has(allocation.allocationId)) return;
+    const validated = assertUsageCounterSnapshot(baseline);
+    this.allocations.set(allocation.allocationId, {
+      lastSnapshot: validated,
+      bytesIn: 0,
+      bytesOut: 0,
+    });
+  }
+
+  async recordSample(
+    allocationId: string,
+    sampleInput: UsageCounterSnapshot,
+  ): Promise<UsageSampleRecord> {
+    const allocation = this.allocations.get(allocationId);
+    if (!allocation) throw new Error(`no usage allocation ${allocationId}`);
+    const sample = assertUsageCounterSnapshot(sampleInput);
+    const sampleAt = Date.parse(sample.measuredAt);
+    const previousAt = Date.parse(allocation.lastSnapshot.measuredAt);
+    const total = { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut };
+    if (sampleAt <= previousAt) return { outcome: 'duplicate', total };
+    if (sample.source !== allocation.lastSnapshot.source) {
+      throw new Error('usage counter source changed during an allocation');
+    }
+    if (
+      sample.bytesIn < allocation.lastSnapshot.bytesIn ||
+      sample.bytesOut < allocation.lastSnapshot.bytesOut
+    ) {
+      allocation.lastSnapshot = sample;
+      return { outcome: 'counter-reset', total };
+    }
+    const bytesIn = sample.bytesIn - allocation.lastSnapshot.bytesIn;
+    const bytesOut = sample.bytesOut - allocation.lastSnapshot.bytesOut;
+    allocation.lastSnapshot = sample;
+    if (bytesIn === 0 && bytesOut === 0) {
+      return { outcome: 'no-change', total };
+    }
+    if (!Number.isSafeInteger(allocation.bytesIn + bytesIn + allocation.bytesOut + bytesOut)) {
+      throw new Error('metered byte total exceeds the safe integer range');
+    }
+    const entry: UsageLedgerEntry = {
+      entryId: `usage-${allocationId}-${sample.measuredAt}`,
+      allocationId,
+      timestamp: sample.measuredAt,
+      bytesIn,
+      bytesOut,
+      windowMs: sampleAt - previousAt,
+      source: sample.source,
+    };
+    assertUsageLedgerEntry(entry);
+    allocation.bytesIn += bytesIn;
+    allocation.bytesOut += bytesOut;
+    const entries = this.ledger.get(allocationId) ?? [];
+    entries.push(entry);
+    this.ledger.set(allocationId, entries);
+    return {
+      outcome: 'recorded',
+      entry,
+      total: { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut },
+    };
+  }
+
+  async closeAllocation(allocationId: string): Promise<void> {
+    this.allocations.delete(allocationId);
+  }
 
   async append(entry: UsageLedgerEntry): Promise<void> {
     const entries = this.ledger.get(entry.allocationId) ?? [];
@@ -1320,5 +1787,9 @@ export class InMemoryProvisioningSessionStore implements ProvisioningSessionStor
       if (session.correlationId === correlationId) return { ...session };
     }
     return undefined;
+  }
+
+  async list(): Promise<ProvisioningSession[]> {
+    return [...this.sessions.values()].map((session) => ({ ...session }));
   }
 }
