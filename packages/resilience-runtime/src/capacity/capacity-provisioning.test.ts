@@ -3,6 +3,7 @@ import type { AcquisitionAdapter } from '@irp/gateway-registry';
 import {
   assertUsageCounterSnapshot,
   CapacityProvisioningService,
+  InMemoryUsageLedgerStore,
   estimateProvisioningBytes,
   usageLedgerEntryFromCounterSnapshots,
   type CapacityProvisioningDependencies,
@@ -146,6 +147,7 @@ const activeSession = (): ProvisioningSession => ({
 type MeteringTestAccess = {
   readonly usageBaselines: Map<string, UsageCounterSnapshot>;
   readonly usageInFlight: Map<string, Promise<void>>;
+  readonly usageTimers: Map<string, ReturnType<typeof setTimeout>>;
   startUsageMetering(session: ProvisioningSession): void;
   stopUsageMetering(sessionId: string): void;
 };
@@ -282,6 +284,100 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
       internals.stopUsageMetering(session.sessionId);
       vi.useRealTimers();
     }
+  });
+});
+
+describe('CapacityProvisioningService crash-boundary accounting', () => {
+  it('marks a counter reset as an explicit usage gap and stops metering', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-07T00:00:00.000Z'));
+    const session = activeSession();
+    const sessionStore = {
+      get: async () => session,
+      put: async (value: ProvisioningSession) => {
+        Object.assign(session, value);
+      },
+    };
+    const usageLedgerStore = new InMemoryUsageLedgerStore();
+    await usageLedgerStore.beginAllocation(
+      {
+        allocationId: session.allocation!.allocationId,
+        gatewayId: 'gateway-1',
+        interfaceName: 'wg-test',
+        entitlementId: session.entitlement!.entitlementId,
+        startedAt: session.createdAt,
+      },
+      previous,
+    );
+    const service = new CapacityProvisioningService({
+      usageCounterReader: {
+        read: async () => ({
+          bytesIn: 10,
+          bytesOut: 20,
+          measuredAt: '2026-12-07T00:01:00.000Z',
+          source: 'tunnel-counter',
+        }),
+      },
+      usageLedgerStore,
+      entitlementStore: {
+        updateUsage: async () => undefined,
+        reconcileUsage: async () => undefined,
+      },
+      sessionStore,
+    } as unknown as CapacityProvisioningDependencies);
+    const internals = service as unknown as MeteringTestAccess;
+    internals.usageBaselines.set(session.sessionId, previous);
+
+    try {
+      internals.startUsageMetering(session);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(session).toMatchObject({ state: 'DEGRADED', usageGap: true });
+      expect(session.failureReason).toMatch(/counter reset/);
+      expect(internals.usageTimers.has(session.sessionId)).toBe(false);
+    } finally {
+      internals.stopUsageMetering(session.sessionId);
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves the session DRAINING and the ledger open when provider release fails', async () => {
+    const session = activeSession();
+    const allocationPut = vi.fn(async () => undefined);
+    const closeAllocation = vi.fn(async () => undefined);
+    const service = new CapacityProvisioningService({
+      usageLedgerStore: {
+        append: async () => undefined,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+        closeAllocation,
+      },
+      entitlementStore: { updateUsage: async () => undefined },
+      allocationStore: { put: allocationPut, get: async () => session.allocation },
+      sessionStore: {
+        get: async () => session,
+        put: async () => undefined,
+      },
+      adapters: new Map([
+        [
+          'provider',
+          {
+            adapterId: 'provider',
+            release: async () => {
+              throw new Error('provider release unavailable');
+            },
+          },
+        ],
+      ]),
+    } as unknown as CapacityProvisioningDependencies);
+
+    await expect(service.release(session.sessionId)).rejects.toThrow(
+      /provider release unavailable/,
+    );
+
+    expect(session.state).toBe('DRAINING');
+    expect(allocationPut).not.toHaveBeenCalled();
+    expect(closeAllocation).not.toHaveBeenCalled();
   });
 });
 

@@ -319,8 +319,9 @@ export class RuntimeDaemonHost {
       runtimeId: 'daemon-capacity',
       netns: undefined,
       mutationBoundary: this.composition.runtime.mutationBoundary,
-      // Production live mode requires durable session, allocation and entitlement stores.
-      // No durable implementations exist yet, so live mode fails closed here until they are built.
+      // Production live mode requires durable session, allocation, entitlement and usage-ledger
+      // stores. The integration validates each durable store before provisioning can start and
+      // fails startup closed when one is missing or unreadable.
       requireDurableStores: this.authorization.effectiveMode === 'live',
     });
     // Register the capacity-provisioning adapter in the canonical adapter registry so
@@ -722,6 +723,30 @@ export class RuntimeDaemonHost {
     // Before anything observes or mutates: reconcile what a previous process left behind.
     // Failures are surfaced, not swallowed.
     await this.recoverInterruptedState();
+
+    // Capacity sessions are reconciled after route/gateway recovery so the capacity tunnel
+    // adoption can detect a gateway ownership conflict instead of sharing a tunnel. This
+    // only runs in live mode because it re-installs routes and resumes real metering.
+    if (this.authorization.liveActive) {
+      try {
+        const reports = await withOperationTimeout(
+          'startup-capacity-recovery',
+          this.capacityIntegration.service.recoverActiveSessions(),
+          OPERATION_TIMEOUT_MS,
+        );
+        for (const report of reports) {
+          if (report.outcome === 'failed') {
+            this.startupWarnings.push(
+              `capacity-recovery:${report.sessionId}: ${report.reason ?? 'unknown failure'}`,
+            );
+          }
+        }
+      } catch (error) {
+        this.startupWarnings.push(
+          `capacity-recovery: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
 
     // Startup must remain observable even when the host has no network or a platform
     // probe hangs. Bound discovery and DNS evaluation independently and run them in

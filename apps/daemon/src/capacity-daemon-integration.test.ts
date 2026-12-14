@@ -10,7 +10,7 @@
  * entitlement, adapter, tunnel or counter reader.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
@@ -41,6 +41,7 @@ interface TunnelControlPlaneStub {
   activeTunnel: string | undefined;
   managedTunnel: string | undefined;
   connectCalls: number;
+  adoptCalls: number;
   rollbackCalls: number;
   connectError: Error | undefined;
   verifyResult: boolean;
@@ -57,6 +58,7 @@ interface TunnelControlPlaneStub {
   }>;
   verify: (tunnelId: string) => Promise<boolean>;
   rollback: () => Promise<boolean>;
+  adopt: (configuration?: unknown) => Promise<{ tunnelId: string }>;
   inspectInterface: () => Promise<'absent' | 'owned' | 'foreign'>;
   inspectInterfaceIdentity: (
     tunnelId: string,
@@ -84,6 +86,7 @@ function makeTunnelControlPlane(
     activeTunnel: undefined,
     managedTunnel: undefined,
     connectCalls: 0,
+    adoptCalls: 0,
     rollbackCalls: 0,
     connectError: overrides.connectError,
     verifyResult,
@@ -102,6 +105,13 @@ function makeTunnelControlPlane(
       return result;
     },
     verify: async (_tunnelId: string) => stub.verifyResult,
+    adopt: async (_configuration?: unknown) => {
+      stub.adoptCalls += 1;
+      const tunnelId = 'tunnel-adopted-1';
+      stub.activeTunnel = tunnelId;
+      stub.managedTunnel = tunnelId;
+      return { tunnelId };
+    },
     rollback: async () => {
       stub.rollbackCalls += 1;
       stub.activeTunnel = undefined;
@@ -1285,6 +1295,18 @@ describe('daemon capacity-provisioning durable state', () => {
     ).toThrow(/state directory/);
   });
 
+  it('fails startup when the durable usage ledger is unreadable', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-corrupt-'));
+    try {
+      writeFileSync(join(dir, 'gateway-usage.json'), '{ not valid ledger json');
+      expect(() =>
+        createCapacityDaemonIntegration({ ...config(dir), requireDurableStores: true }),
+      ).toThrow(/usage ledger is unreadable/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the acknowledged session and entitlement across a daemon restart', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-'));
     try {
@@ -1302,6 +1324,18 @@ describe('daemon capacity-provisioning durable state', () => {
       const firstResult = await first.adapter.execute(plan, makeContext());
       expect(firstResult.status).toBe('success');
 
+      // Activation must seed the durable usage allocation before it reports ACTIVE; otherwise
+      // the first real sample would fail closed for the whole session lifetime.
+      const stored = await first.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      expect(stored?.allocation?.allocationId).toBeDefined();
+      const ledgerState = JSON.parse(
+        readFileSync(join(dir, 'gateway-usage.json'), 'utf8'),
+      ) as GatewayUsageState;
+      expect(ledgerState.allocations[stored!.allocation!.allocationId]).toMatchObject({
+        gatewayId: 'gateway-1',
+        interfaceName: 'wg-actual0',
+      });
+
       // A new process on the same state directory must resolve the persisted session
       // without a second acquisition (no adapter or tunnel plane state is carried over).
       const restartedTunnelPlane = makeTunnelControlPlane();
@@ -1313,6 +1347,17 @@ describe('daemon capacity-provisioning durable state', () => {
       const secondResult = await second.adapter.execute(plan, makeContext());
       expect(secondResult.status, secondResult.error).toBe('success');
       expect(restartedTunnelPlane.connectCalls).toBe(0);
+
+      const reports = await second.service.recoverActiveSessions();
+      (
+        second.service as unknown as { stopUsageMetering(id: string): void }
+      ).stopUsageMetering(reports[0]?.sessionId ?? '');
+      expect(reports[0]).toMatchObject({
+        outcome: 'recovered',
+        tunnelId: 'tunnel-adopted-1',
+        interfaceName: 'wg-actual0',
+      });
+      expect(restartedTunnelPlane.adoptCalls).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
