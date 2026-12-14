@@ -232,6 +232,10 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
         },
       },
       allocationStore: {
+        get: async () => session.allocation,
+        release: async () => {
+          order.push('allocation-release');
+        },
         put: async () => {
           order.push('allocation');
         },
@@ -249,6 +253,10 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
           adapterId: 'provider',
             release: async () => {
               order.push('provider-release');
+              return {
+                released: true,
+                releasedAt: '2026-12-07T00:01:00.000Z',
+              };
             },
         },
         ],
@@ -378,6 +386,218 @@ describe('CapacityProvisioningService crash-boundary accounting', () => {
     expect(session.state).toBe('DRAINING');
     expect(allocationPut).not.toHaveBeenCalled();
     expect(closeAllocation).not.toHaveBeenCalled();
+  });
+
+  it('keeps the session DRAINING and the allocation open when the provider does not confirm release', async () => {
+    const session = activeSession();
+    const allocationPut = vi.fn(async () => undefined);
+    const closeAllocation = vi.fn(async () => undefined);
+    const service = new CapacityProvisioningService({
+      usageLedgerStore: {
+        append: async () => undefined,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+        closeAllocation,
+      },
+      entitlementStore: { updateUsage: async () => undefined },
+      allocationStore: { put: allocationPut, get: async () => session.allocation },
+      sessionStore: {
+        get: async () => session,
+        put: async () => undefined,
+      },
+      adapters: new Map([
+        [
+          'provider',
+          {
+            adapterId: 'provider',
+            release: async () => ({
+              released: false,
+              releasedAt: '2026-12-07T00:01:00.000Z',
+            }),
+          },
+        ],
+      ]),
+    } as unknown as CapacityProvisioningDependencies);
+
+    await expect(service.release(session.sessionId)).rejects.toThrow(
+      /provider release was not confirmed/,
+    );
+
+    expect(session.state).toBe('DRAINING');
+    expect(allocationPut).not.toHaveBeenCalled();
+    expect(closeAllocation).not.toHaveBeenCalled();
+  });
+
+  it('does not release the provider twice when a retry follows an unverified allocation release', async () => {
+    const session = activeSession();
+    let providerReleaseCalls = 0;
+    let allocationReleased = false;
+    const service = new CapacityProvisioningService({
+      usageLedgerStore: {
+        append: async () => undefined,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+        closeAllocation: async () => undefined,
+      },
+      entitlementStore: { updateUsage: async () => undefined },
+      allocationStore: {
+        put: async () => undefined,
+        release: async () => {
+          if (!allocationReleased) {
+            allocationReleased = true;
+            throw new Error('allocation store unavailable');
+          }
+        },
+        get: async () => session.allocation,
+      },
+      sessionStore: {
+        get: async () => session,
+        put: async () => undefined,
+      },
+      adapters: new Map([
+        [
+          'provider',
+          {
+            adapterId: 'provider',
+            release: async () => {
+              providerReleaseCalls += 1;
+              return { released: true, releasedAt: '2026-12-07T00:01:00.000Z' };
+            },
+          },
+        ],
+      ]),
+    } as unknown as CapacityProvisioningDependencies);
+
+    await expect(service.release(session.sessionId)).rejects.toThrow(
+      /allocation release was not verified/,
+    );
+    expect(session.state).toBe('DRAINING');
+    expect(session.providerReleaseConfirmed).toBe(true);
+    expect(providerReleaseCalls).toBe(1);
+
+    await service.release(session.sessionId);
+    expect(providerReleaseCalls).toBe(1);
+    expect(session.state).toBe('RELEASED');
+  });
+
+  it('takes a final observable sample from DEGRADED before release', async () => {
+    const session = activeSession();
+    session.state = 'DEGRADED';
+    session.usageBaseline = {
+      bytesIn: 1_000,
+      bytesOut: 2_000,
+      measuredAt: '2026-12-07T00:00:00.000Z',
+      source: 'tunnel-counter',
+    };
+    const recordSample = vi.fn(async () => ({
+      outcome: 'recorded' as const,
+      entry: {
+        allocationId: 'allocation-1',
+        bytesIn: 600,
+        bytesOut: 750,
+        measuredAt: '2026-12-07T00:01:00.000Z',
+      },
+      total: { bytesIn: 1_600, bytesOut: 2_750 },
+    }));
+    const reconcileUsage = vi.fn(async () => undefined);
+    const service = new CapacityProvisioningService({
+      usageCounterReader: {
+        read: async () => ({
+          bytesIn: 1_600,
+          bytesOut: 2_750,
+          measuredAt: '2026-12-07T00:01:00.000Z',
+          source: 'tunnel-counter',
+        }),
+      },
+      usageLedgerStore: {
+        append: async () => undefined,
+        recordSample,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+        closeAllocation: async () => undefined,
+      },
+      entitlementStore: { updateUsage: async () => undefined, reconcileUsage },
+      allocationStore: {
+        put: async () => undefined,
+        release: async () => undefined,
+        get: async () => ({ ...session.allocation!, status: 'released' as const }),
+      },
+      sessionStore: {
+        get: async () => session,
+        put: async () => undefined,
+      },
+      adapters: new Map([
+        [
+          'provider',
+          {
+            adapterId: 'provider',
+            release: async () => ({
+              released: true,
+              releasedAt: '2026-12-07T00:02:00.000Z',
+            }),
+          },
+        ],
+      ]),
+    } as unknown as CapacityProvisioningDependencies);
+
+    await service.release(session.sessionId);
+
+    expect(recordSample).toHaveBeenCalledTimes(1);
+    expect(reconcileUsage).toHaveBeenCalledWith('entitlement-1', 'allocation-1', 4_350);
+    expect(session.usageGap).toBeUndefined();
+    expect(session.state).toBe('RELEASED');
+  });
+
+  it('surfaces a failed final DEGRADED sample as a gap without blocking release', async () => {
+    const session = activeSession();
+    session.state = 'DEGRADED';
+    session.usageBaseline = {
+      bytesIn: 1_000,
+      bytesOut: 2_000,
+      measuredAt: '2026-12-07T00:00:00.000Z',
+      source: 'tunnel-counter',
+    };
+    const service = new CapacityProvisioningService({
+      usageCounterReader: {
+        read: async () => {
+          throw new Error('counter interface disappeared');
+        },
+      },
+      usageLedgerStore: {
+        append: async () => undefined,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+        closeAllocation: async () => undefined,
+      },
+      entitlementStore: { updateUsage: async () => undefined },
+      allocationStore: {
+        put: async () => undefined,
+        release: async () => undefined,
+        get: async () => ({ ...session.allocation!, status: 'released' as const }),
+      },
+      sessionStore: {
+        get: async () => session,
+        put: async () => undefined,
+      },
+      adapters: new Map([
+        [
+          'provider',
+          {
+            adapterId: 'provider',
+            release: async () => ({
+              released: true,
+              releasedAt: '2026-12-07T00:02:00.000Z',
+            }),
+          },
+        ],
+      ]),
+    } as unknown as CapacityProvisioningDependencies);
+
+    await service.release(session.sessionId);
+
+    expect(session.usageGap).toBe(true);
+    expect(session.failureReason).toMatch(/unmeasured interval/);
+    expect(session.state).toBe('RELEASED');
   });
 });
 

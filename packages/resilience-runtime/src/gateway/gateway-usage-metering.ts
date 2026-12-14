@@ -22,12 +22,26 @@ export interface GatewayInterfaceCounterReader {
   read(interfaceName: string): Promise<UsageCounterSnapshot>;
 }
 
+/**
+ * The control plane that owns an allocation's lifecycle.
+ *
+ * Gateway selection and capacity provisioning can meter traffic for the same host, and both
+ * use one durable ledger. Ownership is recorded so one authority can never close, sample or
+ * replace the other's allocation and silently change what the other has measured.
+ */
+export type GatewayUsageAllocationOwner = 'gateway-selection' | 'capacity-provisioning';
+
 export interface GatewayUsageAllocation {
   readonly allocationId: string;
   readonly gatewayId: string;
   readonly interfaceName: string;
   /** The entitlement this allocation consumes, when one is enforced. */
   readonly entitlementId?: string;
+  /**
+   * The authority that started this allocation. Absent only for allocations written before
+   * ownership was recorded; such an allocation is never adopted by a different authority.
+   */
+  readonly owner?: GatewayUsageAllocationOwner;
   readonly startedAt: string;
   /** Cumulative counters at the last accepted sample. */
   lastSnapshot: UsageCounterSnapshot;
@@ -64,7 +78,14 @@ export const emptyUsageState = (): GatewayUsageState => ({
 
 export type UsageSampleOutcome = 'recorded' | 'no-change' | 'duplicate' | 'counter-reset';
 
-/** Starts accounting for an allocation from a real baseline. Replaces nothing that exists. */
+/**
+ * Starts accounting for an allocation from a real baseline. Replaces nothing that exists.
+ *
+ * A gateway has at most one open allocation: beginning a second one would charge the same
+ * counter window twice. An allocation owned by another authority is refused rather than
+ * closed or replaced. A caller may adopt an allocation written before ownership existed only
+ * by the exact allocation ID it already persisted; that annotation does not change its bytes.
+ */
 export function beginUsageAllocation(
   state: GatewayUsageState,
   allocation: Omit<
@@ -73,8 +94,37 @@ export function beginUsageAllocation(
   >,
   baseline: UsageCounterSnapshot,
 ): GatewayUsageState {
-  if (state.allocations[allocation.allocationId]) return state;
+  const existing = state.allocations[allocation.allocationId];
+  if (existing) {
+    if (allocation.owner === undefined) return state;
+    if (existing.owner !== undefined && existing.owner !== allocation.owner)
+      throw new Error(
+        `usage allocation ${allocation.allocationId} is owned by ${existing.owner}; ${allocation.owner} cannot adopt or replace it`,
+      );
+    if (existing.owner !== undefined) return state;
+    return {
+      ...state,
+      allocations: {
+        ...state.allocations,
+        [allocation.allocationId]: { ...existing, owner: allocation.owner },
+      },
+    };
+  }
   assertUsageCounterSnapshot(baseline);
+  const competing = Object.values(state.allocations).filter(
+    (current) => current.gatewayId === allocation.gatewayId,
+  );
+  const foreign = competing.find((current) => current.owner !== allocation.owner);
+  if (foreign)
+    throw new Error(
+      `gateway ${allocation.gatewayId} already has a usage allocation owned by ${
+        foreign.owner ?? 'an unknown authority'
+      } (${foreign.allocationId}); refusing to start or replace it`,
+    );
+  if (competing.length > 0)
+    throw new Error(
+      `gateway ${allocation.gatewayId} already has an open usage allocation (${competing[0]!.allocationId}); close it before beginning another`,
+    );
   return {
     ...state,
     allocations: {
@@ -166,6 +216,22 @@ export function meteredBytesForEntitlement(state: GatewayUsageState, entitlement
 export function allocationForGateway(
   state: GatewayUsageState,
   gatewayId: string,
+  owner?: GatewayUsageAllocationOwner,
 ): GatewayUsageAllocation | undefined {
-  return Object.values(state.allocations).find((allocation) => allocation.gatewayId === gatewayId);
+  return allocationsForGateway(state, gatewayId, owner)[0];
+}
+
+/**
+ * Allocations for a gateway, optionally limited to one owner. Callers that mutate an
+ * allocation pass their own owner so another authority's allocation is never touched.
+ */
+export function allocationsForGateway(
+  state: GatewayUsageState,
+  gatewayId: string,
+  owner?: GatewayUsageAllocationOwner,
+): GatewayUsageAllocation[] {
+  return Object.values(state.allocations).filter(
+    (allocation) =>
+      allocation.gatewayId === gatewayId && (owner === undefined || allocation.owner === owner),
+  );
 }

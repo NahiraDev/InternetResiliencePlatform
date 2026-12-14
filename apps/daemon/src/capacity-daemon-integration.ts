@@ -30,6 +30,8 @@ import {
   type UsageSampleRecord,
   type UsageAllocationSeed,
   type UsageCounterSnapshot,
+  type GatewayUsageState,
+  allocationsForGateway,
   beginUsageAllocation,
   recordUsageSample,
   closeUsageAllocation,
@@ -251,15 +253,57 @@ function buildTunnelRoutePlan(
  * cumulative bytesIn/bytesOut are updated atomically with the ledger write. Usage is never
  * silently dropped; a failed write throws so the caller cannot mistake a no-op for success.
  */
+const CAPACITY_USAGE_OWNER = 'capacity-provisioning' as const;
+
 export class LedgerStoreAdapter {
   constructor(private readonly ledger: GatewayUsageLedger) {}
+
+  /**
+   * Capacity provisioning may mutate only allocations it owns. An allocation written before
+   * ownership was recorded is adopted only when the caller supplies its exact persisted
+   * allocation ID; every other authority's allocation is refused, never closed or recharged.
+   */
+  private assertOwned(state: GatewayUsageState, allocationId: string): GatewayUsageState {
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return state;
+    if (allocation.owner === undefined)
+      return {
+        ...state,
+        allocations: {
+          ...state.allocations,
+          [allocationId]: { ...allocation, owner: CAPACITY_USAGE_OWNER },
+        },
+      };
+    if (allocation.owner !== CAPACITY_USAGE_OWNER)
+      throw new Error(
+        `usage allocation ${allocationId} is owned by ${allocation.owner}; capacity provisioning will not mutate it`,
+      );
+    return state;
+  }
 
   async beginAllocation(
     allocation: UsageAllocationSeed,
     baseline: UsageCounterSnapshot,
   ): Promise<void> {
     const state = this.ledger.read();
-    const next = beginUsageAllocation(state, allocation, baseline);
+    let next = state;
+    for (const current of allocationsForGateway(state, allocation.gatewayId)) {
+      if (current.allocationId === allocation.allocationId) continue;
+      if (current.owner !== CAPACITY_USAGE_OWNER)
+        throw new Error(
+          `gateway ${allocation.gatewayId} already has a usage allocation owned by ${
+            current.owner ?? 'an unknown authority'
+          } (${current.allocationId}); refusing to begin capacity accounting for it`,
+        );
+      // A leftover capacity allocation for the same gateway is finished: its last bytes were
+      // never observed and are not guessed.
+      next = closeUsageAllocation(next, current.allocationId);
+    }
+    next = beginUsageAllocation(
+      next,
+      { ...allocation, owner: CAPACITY_USAGE_OWNER },
+      baseline,
+    );
     if (next !== state) this.ledger.write(next);
   }
 
@@ -267,7 +311,8 @@ export class LedgerStoreAdapter {
     allocationId: string,
     sample: UsageCounterSnapshot,
   ): Promise<UsageSampleRecord> {
-    const state = this.ledger.read();
+    let state = this.ledger.read();
+    state = this.assertOwned(state, allocationId);
     const result = recordUsageSample(state, allocationId, sample);
     if (result.state !== state) this.ledger.write(result.state);
     const allocation = result.state.allocations[allocationId];
@@ -283,7 +328,8 @@ export class LedgerStoreAdapter {
 
   async closeAllocation(allocationId: string): Promise<void> {
     const state = this.ledger.read();
-    const next = closeUsageAllocation(state, allocationId);
+    const owned = this.assertOwned(state, allocationId);
+    const next = closeUsageAllocation(owned, allocationId);
     if (next !== state) this.ledger.write(next);
   }
 
@@ -296,7 +342,8 @@ export class LedgerStoreAdapter {
     readonly windowMs: number;
     readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
   }): Promise<void> {
-    const state = this.ledger.read();
+    let state = this.ledger.read();
+    state = this.assertOwned(state, entry.allocationId);
     const allocation = state.allocations[entry.allocationId];
     if (!allocation) {
       throw new Error(`no usage allocation ${entry.allocationId}; cannot append usage entry`);

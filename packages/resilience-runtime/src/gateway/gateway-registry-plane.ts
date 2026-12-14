@@ -31,7 +31,7 @@ import {
   type Entitlement,
 } from '@irp/gateway-registry';
 import {
-  allocationForGateway,
+  allocationsForGateway,
   beginUsageAllocation,
   closeUsageAllocation,
   emptyUsageState,
@@ -644,10 +644,21 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     if (!interfaceName) throw new Error(`gateway ${gatewayId} declares no tunnel interface; its bytes cannot be metered`);
     const baseline = await metering.counters.read(interfaceName);
     let state = this.readUsage();
-    // An allocation left by an earlier process for this gateway is finished: its last bytes were
-    // never observed and are not guessed.
-    const leftover = allocationForGateway(state, gatewayId);
-    if (leftover) state = closeUsageAllocation(state, leftover.allocationId);
+    // An allocation left by an earlier gateway-selection process for this gateway is finished:
+    // its last bytes were never observed and are not guessed. An allocation owned by any other
+    // authority (or written before ownership existed) is never closed, sampled or replaced
+    // here: doing so would silently change what that authority measured.
+    const owned = allocationsForGateway(state, gatewayId, 'gateway-selection');
+    const foreign = allocationsForGateway(state, gatewayId).filter(
+      (allocation) => allocation.owner !== 'gateway-selection',
+    );
+    if (foreign.length > 0)
+      throw new Error(
+        `gateway ${gatewayId} has a usage allocation owned by ${
+          foreign[0]!.owner ?? 'an unknown authority'
+        } (${foreign[0]!.allocationId}); gateway selection will not close or replace it`,
+      );
+    for (const leftover of owned) state = closeUsageAllocation(state, leftover.allocationId);
     const entitlementId = this.entitlementIdFor(gatewayId);
     state = beginUsageAllocation(
       state,
@@ -655,6 +666,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         allocationId,
         gatewayId,
         interfaceName,
+        owner: 'gateway-selection',
         ...(entitlementId === undefined ? {} : { entitlementId }),
         startedAt: baseline.measuredAt,
       },
@@ -667,7 +679,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   private async resumeUsage(gatewayId: string, interfaceName: string, allocationId: string): Promise<void> {
     if (!this.options.metering) return;
     try {
-      if (allocationForGateway(this.readUsage(), gatewayId)) await this.sampleUsage(gatewayId);
+      const own = allocationsForGateway(this.readUsage(), gatewayId, 'gateway-selection');
+      if (own.length > 0) await this.sampleUsage(gatewayId);
       else await this.beginUsage(gatewayId, allocationId, interfaceName);
     } catch (error) {
       this.lastMeteringError = error instanceof Error ? error.message : String(error);
@@ -676,14 +689,15 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
 
   /**
    * Reads the real interface counters and accounts the movement. Best effort by design: a transient
-   * read failure is reported in status and never tears down a working tunnel on its own.
+   * read failure is reported in status and never tears down a working tunnel on its own. Only a
+   * gateway-selection-owned allocation is ever sampled.
    */
   private async sampleUsage(gatewayId: string): Promise<UsageSampleOutcome | undefined> {
     const metering = this.options.metering;
     if (!metering) return undefined;
     try {
       const state = this.readUsage();
-      const allocation = allocationForGateway(state, gatewayId);
+      const allocation = allocationsForGateway(state, gatewayId, 'gateway-selection')[0];
       if (!allocation) return undefined;
       const sample = await metering.counters.read(allocation.interfaceName);
       const result = recordUsageSample(state, allocation.allocationId, sample);
@@ -701,8 +715,10 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     if (!metering) return;
     try {
       const state = this.readUsage();
-      const allocation = allocationForGateway(state, gatewayId);
-      if (allocation) metering.ledger.write(closeUsageAllocation(state, allocation.allocationId));
+      let next = state;
+      for (const allocation of allocationsForGateway(state, gatewayId, 'gateway-selection'))
+        next = closeUsageAllocation(next, allocation.allocationId);
+      if (next !== state) metering.ledger.write(next);
     } catch (error) {
       this.lastMeteringError = error instanceof Error ? error.message : String(error);
     }
