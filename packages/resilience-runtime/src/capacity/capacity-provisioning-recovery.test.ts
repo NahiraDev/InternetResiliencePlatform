@@ -72,7 +72,10 @@ const session = (overrides: Partial<ProvisioningSession> = {}): ProvisioningSess
 
 async function setup(
   overrides: Partial<ProvisioningSession> = {},
-  options: { omitBaseline?: boolean } = {},
+  options: {
+    omitBaseline?: boolean;
+    deps?: Partial<CapacityProvisioningDependencies>;
+  } = {},
 ) {
   const persisted = session(overrides);
   if (options.omitBaseline) delete persisted.usageBaseline;
@@ -111,9 +114,17 @@ async function setup(
     usageCounterReader: { read: async () => current },
     getDecisionEpoch: () => 1,
     generateFencingToken: () => 'fence-1',
+    ...options.deps,
   } as unknown as CapacityProvisioningDependencies;
   const service = new CapacityProvisioningService(deps);
-  return { service, sessionStore, entitlementStore, usageLedgerStore, persisted };
+  return {
+    service,
+    sessionStore,
+    entitlementStore,
+    allocationStore,
+    usageLedgerStore,
+    persisted,
+  };
 }
 
 function stopMetering(service: CapacityProvisioningService, sessionId: string): void {
@@ -196,5 +207,120 @@ describe('CapacityProvisioningService restart recovery', () => {
     expect(reports[0]).toMatchObject({ outcome: 'failed' });
     expect(reports[0]!.reason).toMatch(/identity mismatch/);
     expect(await sessionStore.get(persisted.sessionId)).toMatchObject({ state: 'DEGRADED' });
+  });
+});
+
+describe('CapacityProvisioningService interrupted-session reconciliation', () => {
+  it('releases a RESERVED allocation instead of reviving it after restart', async () => {
+    const { service, sessionStore, allocationStore, persisted } = await setup({
+      state: 'RESERVED',
+    });
+
+    const reports = await service.recoverActiveSessions();
+
+    expect(reports).toEqual([
+      expect.objectContaining({ sessionId: persisted.sessionId, outcome: 'released' }),
+    ]);
+    expect(await sessionStore.get(persisted.sessionId)).toMatchObject({ state: 'RELEASED' });
+    expect((await allocationStore.get('alloc-1'))?.status).toBe('released');
+  });
+
+  it('adopts and rolls back an interrupted PROVISIONED tunnel', async () => {
+    const teardown: string[] = [];
+    const { service, sessionStore, allocationStore, persisted } = await setup(
+      { state: 'PROVISIONED' },
+      {
+        deps: {
+          rollbackRoute: async () => true,
+          teardownTunnel: async (tunnelId: string) => {
+            teardown.push(tunnelId);
+            return true;
+          },
+        },
+      },
+    );
+
+    const reports = await service.recoverActiveSessions();
+
+    expect(reports).toEqual([
+      expect.objectContaining({
+        sessionId: persisted.sessionId,
+        outcome: 'released',
+        tunnelId: 'tunnel-new',
+      }),
+    ]);
+    expect(await sessionStore.get(persisted.sessionId)).toMatchObject({ state: 'FAILED' });
+    expect(teardown).toEqual(['tunnel-new']);
+    expect((await allocationStore.get('alloc-1'))?.status).toBe('released');
+  });
+
+  it('refuses to resume an ACTIVE session with an unreconciled usage gap', async () => {
+    const { service, sessionStore, persisted } = await setup({ usageGap: true });
+
+    const reports = await service.recoverActiveSessions();
+
+    expect(reports[0]).toMatchObject({ sessionId: persisted.sessionId, outcome: 'failed' });
+    expect(reports[0]!.reason).toMatch(/usage-counter gap/);
+    expect(await sessionStore.get(persisted.sessionId)).toMatchObject({
+      state: 'DEGRADED',
+      usageGap: true,
+    });
+  });
+});
+
+describe('CapacityProvisioningService idempotency and tenant/plan ambiguity', () => {
+  it('rejects a retry whose correlation id belongs to an interrupted session', async () => {
+    const sessionStore = new InMemoryProvisioningSessionStore();
+    await sessionStore.put(session({ state: 'RESERVED', correlationId: 'corr-interrupted' }));
+    const service = new CapacityProvisioningService({
+      sessionStore,
+      entitlementStore: new InMemoryEntitlementStore(),
+      allocationStore: new InMemoryAllocationStore(),
+      usageLedgerStore: new InMemoryUsageLedgerStore(),
+      adapters: new Map(),
+      establishTunnel: async () => ({ success: false, tunnelId: '' }),
+      installRoute: async () => false,
+      verifyEgress: async () => ({ verified: false, egressVerified: false }),
+      usageCounterReader: { read: async () => current },
+      getDecisionEpoch: () => 1,
+      generateFencingToken: () => 'fence-1',
+    } as unknown as CapacityProvisioningDependencies);
+
+    await expect(
+      service.provision({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 1,
+        correlationId: 'corr-interrupted',
+      }),
+    ).rejects.toThrow(/interrupted session .* RESERVED/);
+  });
+
+  it('reports ambiguity instead of choosing an arbitrary non-terminal session', async () => {
+    const sessionStore = new InMemoryProvisioningSessionStore();
+    await sessionStore.put(
+      session({ sessionId: 'session-a', correlationId: 'corr-a', state: 'ACTIVE' }),
+    );
+    await sessionStore.put(
+      session({ sessionId: 'session-b', correlationId: 'corr-b', state: 'DEGRADED' }),
+    );
+    const service = new CapacityProvisioningService({
+      sessionStore,
+      entitlementStore: new InMemoryEntitlementStore(),
+      allocationStore: new InMemoryAllocationStore(),
+      usageLedgerStore: new InMemoryUsageLedgerStore(),
+      adapters: new Map(),
+      establishTunnel: async () => ({ success: false, tunnelId: '' }),
+      installRoute: async () => false,
+      verifyEgress: async () => ({ verified: false, egressVerified: false }),
+      usageCounterReader: { read: async () => current },
+      getDecisionEpoch: () => 1,
+      generateFencingToken: () => 'fence-1',
+    } as unknown as CapacityProvisioningDependencies);
+
+    await expect(service.getSessionByTenantAndPlan('tenant-1', 'plan-1')).rejects.toThrow(
+      /match 2 non-terminal sessions/,
+    );
   });
 });

@@ -10,7 +10,7 @@
  * entitlement, adapter, tunnel or counter reader.
  */
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
@@ -1293,6 +1293,18 @@ describe('daemon capacity-provisioning durable state', () => {
     expect(() =>
       createCapacityDaemonIntegration({ ...config(undefined), requireDurableStores: true }),
     ).toThrow(/state directory/);
+  });
+
+  it('fails startup when the durable usage ledger is unreadable', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-corrupt-'));
+    try {
+      writeFileSync(join(dir, 'gateway-usage.json'), '{ not valid ledger json');
+      expect(() =>
+        createCapacityDaemonIntegration({ ...config(dir), requireDurableStores: true }),
+      ).toThrow(/usage ledger is unreadable/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('keeps the acknowledged session and entitlement across a daemon restart', async () => {

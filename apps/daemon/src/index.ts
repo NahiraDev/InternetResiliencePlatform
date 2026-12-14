@@ -319,8 +319,9 @@ export class RuntimeDaemonHost {
       runtimeId: 'daemon-capacity',
       netns: undefined,
       mutationBoundary: this.composition.runtime.mutationBoundary,
-      // Production live mode requires durable session, allocation and entitlement stores.
-      // No durable implementations exist yet, so live mode fails closed here until they are built.
+      // Production live mode requires durable session, allocation, entitlement and usage-ledger
+      // stores. The integration validates each durable store before provisioning can start and
+      // fails startup closed when one is missing or unreadable.
       requireDurableStores: this.authorization.effectiveMode === 'live',
     });
     // Register the capacity-provisioning adapter in the canonical adapter registry so

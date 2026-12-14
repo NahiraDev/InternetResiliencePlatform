@@ -611,9 +611,30 @@ export function createCapacityDaemonIntegration(
   if (stateDirectory) {
     try {
       usageLedger = new FileGatewayUsageLedger(join(stateDirectory, 'gateway-usage.json'));
-    } catch {
-      // If the ledger cannot be created (permissions, missing directory), usage metering
-      // will fail closed at the counter-reader step rather than silently degrading.
+    } catch (error) {
+      if (requireDurableStores) {
+        throw new Error(
+          `durable capacity accounting is required but the usage ledger could not be opened in ${stateDirectory}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      // Non-production integration may start without a ledger; provisioning still fails closed
+      // when metering is attempted because the adapter below throws.
+    }
+  }
+  if (requireDurableStores) {
+    if (!usageLedger) {
+      throw new Error(
+        'durable capacity accounting is required but no state directory-backed usage ledger exists',
+      );
+    }
+    try {
+      // Validate readability now, before the daemon accepts provisioning work. A corrupt or
+      // unreadable ledger must fail startup rather than surface only after a session is ACTIVE.
+      usageLedger.read();
+    } catch (error) {
+      throw new Error(
+        `durable capacity accounting is required but the usage ledger is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   }
 
@@ -998,6 +1019,7 @@ export function createCapacityDaemonIntegration(
     mutationBoundary,
     generateFencingToken: () => randomUUID(),
     runtimeId,
+    requireDurableAccounting: requireDurableStores,
   });
 
   const adapter = createCapacityProvisioningRuntimeAdapter({

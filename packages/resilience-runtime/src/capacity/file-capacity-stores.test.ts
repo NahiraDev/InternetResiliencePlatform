@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -161,6 +161,27 @@ describe('FileProvisioningSessionStore', () => {
     first!.state = 'FAILED';
     expect(await store.get('session-1')).toMatchObject({ state: 'ACTIVE' });
     store.close();
+  });
+
+  it('lists every session for a tenant/plan so ambiguity is visible', async () => {
+    const store = new FileProvisioningSessionStore(join(dir, 'sessions.jsonl'));
+    await store.put(session({ sessionId: 'session-a', correlationId: 'corr-a' }));
+    await store.put(session({ sessionId: 'session-b', correlationId: 'corr-b' }));
+    await store.put(session({ sessionId: 'session-c', planId: 'plan-2' }));
+
+    const rows = await store.findAllByTenantAndPlan('tenant-1', 'plan-1');
+
+    expect(rows.map((row) => row.sessionId).sort()).toEqual(['session-a', 'session-b']);
+    store.close();
+  });
+
+  it('fails closed on a corrupt middle record instead of dropping durable session state', () => {
+    const path = join(dir, 'sessions.jsonl');
+    const store = new FileProvisioningSessionStore(path);
+    store.close();
+    writeFileSync(path, `${JSON.stringify(session())}\n{ corrupt\n${JSON.stringify(session({ sessionId: 'session-2' }))}\n`);
+
+    expect(() => new FileProvisioningSessionStore(path)).toThrow(/unreadable record on line 2/);
   });
 
   it('lists the latest persisted row per session for restart recovery', async () => {

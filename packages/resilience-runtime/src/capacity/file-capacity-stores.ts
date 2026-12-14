@@ -75,7 +75,7 @@ export class FileEntitlementStore implements EntitlementStore {
       path,
       (entitlement) => entitlement.entitlementId,
       isEntitlement,
-      options,
+      { ...options, strict: options.strict ?? true },
     );
   }
 
@@ -199,7 +199,7 @@ export class FileAllocationStore implements AllocationStore {
       path,
       (allocation) => allocation.allocationId,
       isAllocation,
-      options,
+      { ...options, strict: options.strict ?? true },
     );
   }
 
@@ -238,7 +238,7 @@ export class FileProvisioningSessionStore implements ProvisioningSessionStore {
       path,
       (session) => session.sessionId,
       isProvisioningSession,
-      options,
+      { ...options, strict: options.strict ?? true },
     );
   }
 
@@ -265,6 +265,17 @@ export class FileProvisioningSessionStore implements ProvisioningSessionStore {
       if (session.tenantId === tenantId && session.planId === planId) return clone(session);
     }
     return undefined;
+  }
+
+  /** Every persisted session for this tenant/plan, oldest first. */
+  async findAllByTenantAndPlan(
+    tenantId: string,
+    planId: string,
+  ): Promise<ProvisioningSession[]> {
+    return this.log
+      .list()
+      .filter((session) => session.tenantId === tenantId && session.planId === planId)
+      .map((session) => clone(session));
   }
 
   /**
