@@ -5,6 +5,7 @@
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
+| MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/file-capacity-stores.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/incidents/incidents.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MINOR | duplicate-contract:AddressFamily | contract-duplication | packages/network-intelligence | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:AgentRecommendation | contract-duplication | packages/internet-intelligence-agent | pnpm run architecture:archaeology |
@@ -26,6 +27,7 @@
 | MINOR | duplicate-contract:EndpointRegistry | contract-duplication | packages/security | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:escapeHtml | contract-duplication | packages/linux-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:EventHandler | contract-duplication | packages/core | pnpm run architecture:archaeology |
+| MINOR | duplicate-contract:ExecFileProbeCommandRunner | contract-duplication | packages/linux-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:FailureEvidence | contract-duplication | packages/failover | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:ffiAvailable | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:ffiLoadError | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |
@@ -97,6 +99,7 @@
 | MINOR | duplicate-contract:Principal | contract-duplication | packages/auth | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:PrivilegeLevel | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:PrivilegeReport | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |
+| MINOR | duplicate-contract:ProbeCommandResult | contract-duplication | packages/linux-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:ProviderHealth | contract-duplication | packages/dns | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:readBoundedBody | contract-duplication | packages/linux-client | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:RecoveryPlan | contract-duplication | packages/failover | pnpm run architecture:archaeology |

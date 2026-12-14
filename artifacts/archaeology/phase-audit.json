@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "06a66f7243a82a4fbff370dba3a079d9a172b87b3ca8a7d7cf5fe3b88fe17ca1",
+  "generatedAt": "341eeb877764af1237b97141e8cab50f71be169ea62e7efd89b552961c36b721",
   "phases": [
     {
       "file": "docs/phases/README.md",
@@ -1579,7 +1579,9 @@
       "citesEvidence": true,
       "hasTestEvidence": false,
       "pinnedShas": [
-        "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2",
+        "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+        "b35392082b089beffd43cfe1da8db2d8f6b07514",
+        "813e0680dafd56d065fbeaea332b87fba1ddd00c",
         "01bab7cb7e196cc538ebc1d81c248d65da0dfca4",
         "73ce56669ab5ca0c2064489319a646409c7d2e27",
         "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2",
@@ -1588,7 +1590,9 @@
       ],
       "stalePins": [],
       "behindHead": [
-        "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2",
+        "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+        "b35392082b089beffd43cfe1da8db2d8f6b07514",
+        "813e0680dafd56d065fbeaea332b87fba1ddd00c",
         "01bab7cb7e196cc538ebc1d81c248d65da0dfca4",
         "73ce56669ab5ca0c2064489319a646409c7d2e27",
         "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2",
@@ -1606,11 +1610,15 @@
       "citesEvidence": true,
       "hasTestEvidence": false,
       "pinnedShas": [
-        "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2"
+        "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+        "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+        "7d73ee95fb7c89afd313180b51452a448f6d9002"
       ],
       "stalePins": [],
       "behindHead": [
-        "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2"
+        "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+        "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+        "7d73ee95fb7c89afd313180b51452a448f6d9002"
       ],
       "evidenceClass": "behind-head"
     }
@@ -1708,7 +1716,9 @@
       {
         "file": "PROJECT_STATE.md",
         "behindHead": [
-          "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2",
+          "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+          "b35392082b089beffd43cfe1da8db2d8f6b07514",
+          "813e0680dafd56d065fbeaea332b87fba1ddd00c",
           "01bab7cb7e196cc538ebc1d81c248d65da0dfca4",
           "73ce56669ab5ca0c2064489319a646409c7d2e27",
           "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2",
@@ -1719,7 +1729,9 @@
       {
         "file": ".github/ACTIVE_WORK.md",
         "behindHead": [
-          "6db5c99f20ef7fee0a4e6820a8567bd6999c60e2"
+          "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+          "d5769cdd8409d8e8121ef7c157be5c8e504b2649",
+          "7d73ee95fb7c89afd313180b51452a448f6d9002"
         ]
       }
     ]
