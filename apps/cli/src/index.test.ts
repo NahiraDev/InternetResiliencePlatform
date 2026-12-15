@@ -12,7 +12,9 @@ afterEach(() => {
   process.exitCode = undefined;
 });
 
-const serve = async (handler: (url: string, method: string, body: string) => unknown): Promise<string> => {
+const serve = async (
+  handler: (url: string, method: string, body: string) => unknown,
+): Promise<string> => {
   const dir = mkdtempSync(join(tmpdir(), 'irp-cli-'));
   const path = join(dir, 'irp.sock');
   const server: Server = createServer((req, res) => {
@@ -25,7 +27,10 @@ const serve = async (handler: (url: string, method: string, body: string) => unk
     });
   });
   await new Promise<void>((r) => server.listen(path, r));
-  cleanup.push(() => { server.close(); rmSync(dir, { recursive: true, force: true }); });
+  cleanup.push(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
   return path;
 };
 
@@ -40,7 +45,21 @@ describe('CLI command registration', () => {
   it('registers core commands without parsing process argv at import time', () => {
     const commands = createProgram().commands.map((command) => command.name());
     expect(commands).toEqual(
-      expect.arrayContaining(['version', 'status', 'config', 'providers', 'benchmark', 'metrics', 'events', 'reload', 'network', 'runtime', 'doctor']),
+      expect.arrayContaining([
+        'version',
+        'status',
+        'config',
+        'providers',
+        'benchmark',
+        'metrics',
+        'events',
+        'reload',
+        'network',
+        'runtime',
+        'gateway',
+        'capacity',
+        'doctor',
+      ]),
     );
   });
   it('no longer ships commands that only pretended to act', () => {
@@ -59,27 +78,59 @@ describe('CLI command registration', () => {
 describe('CLI talks to the running daemon', () => {
   it('status/decisions read from the daemon socket', async () => {
     const socket = await serve((url) => {
-      if (url === '/v1/health') return { lifecycle: 'running', authorization: { requestedMode: 'safe', effectiveMode: 'safe', liveActive: false, blockers: [] }, storage: { persistent: true }, scheduler: { enabled: true } };
+      if (url === '/v1/health')
+        return {
+          lifecycle: 'running',
+          authorization: {
+            requestedMode: 'safe',
+            effectiveMode: 'safe',
+            liveActive: false,
+            blockers: [],
+          },
+          storage: { persistent: true },
+          scheduler: { enabled: true },
+        };
       if (url === '/v1/snapshot') return { health: { status: 'healthy' } };
       return [{ decisionId: 'd1', outcome: 'noop' }];
     });
     const status = JSON.parse(await run('status', '--socket', socket));
-    expect(status).toMatchObject({ reachable: true, state: 'healthy', effectiveMode: 'safe', storage: 'persistent' });
+    expect(status).toMatchObject({
+      reachable: true,
+      state: 'healthy',
+      effectiveMode: 'safe',
+      storage: 'persistent',
+    });
     expect(process.exitCode).toBe(0);
-    expect(JSON.parse(await run('runtime', 'decisions', '--socket', socket))).toEqual([expect.objectContaining({ decisionId: 'd1', outcome: 'noop', execution: 'none', executedAndVerified: false })]);
+    expect(JSON.parse(await run('runtime', 'decisions', '--socket', socket))).toEqual([
+      expect.objectContaining({
+        decisionId: 'd1',
+        outcome: 'noop',
+        execution: 'none',
+        executedAndVerified: false,
+      }),
+    ]);
   });
 
   it('cycle posts safe by default, simulation on request', async () => {
     const seen: string[] = [];
-    const socket = await serve((url, method, body) => { seen.push(`${method} ${url} ${body}`); return { ok: true }; });
+    const socket = await serve((url, method, body) => {
+      seen.push(`${method} ${url} ${body}`);
+      return { ok: true };
+    });
     await run('runtime', 'cycle', '--socket', socket);
     await run('runtime', 'cycle', '--simulate', '--socket', socket);
-    expect(seen).toEqual(['POST /v1/cycle {"mode":"safe"}', 'POST /v1/cycle {"mode":"simulation"}']);
+    expect(seen).toEqual([
+      'POST /v1/cycle {"mode":"safe"}',
+      'POST /v1/cycle {"mode":"simulation"}',
+    ]);
   });
 
   it('refuses a live cycle without contacting the daemon', async () => {
     const seen: string[] = [];
-    const socket = await serve((url) => { seen.push(url); return {}; });
+    const socket = await serve((url) => {
+      seen.push(url);
+      return {};
+    });
     await expect(run('runtime', 'cycle', '--live', '--socket', socket)).rejects.toThrow(CliError);
     expect(seen).toEqual([]);
   });
@@ -91,7 +142,10 @@ describe('CLI talks to the running daemon', () => {
 
   it('doctor reports unreachable daemon and exits non-zero', async () => {
     const socket = join(tmpdir(), 'irp-cli-missing', 'none.sock');
-    const out = JSON.parse(await run('doctor', '--socket', socket)) as { running: boolean; state: string };
+    const out = JSON.parse(await run('doctor', '--socket', socket)) as {
+      running: boolean;
+      state: string;
+    };
     expect(out.running).toBe(false);
     expect(out.state).toBe('unreachable');
     expect(process.exitCode).toBe(3);
@@ -119,6 +173,73 @@ describe('irp gateway', () => {
   it('exits non-zero when the revert is incomplete', async () => {
     const socket = await serve(() => ({ outcome: 'incomplete', remaining: ['interface'] }));
     expect(await run('gateway', 'revert', 'gw', '--socket', socket)).toContain('incomplete');
+    expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('irp capacity', () => {
+  it('inspects, releases, rolls back and recovers through the daemon', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url, method, body) => {
+      seen.push(`${method} ${url} ${body}`);
+      if (url === '/v1/capacity') return { total: 1, operatorActionRequired: 0 };
+      if (url === '/v1/capacity/sessions') return { sessions: [{ sessionId: 'prov-1' }], count: 1 };
+      if (url.startsWith('/v1/capacity/sessions/')) return { sessionId: 'prov-1', state: 'ACTIVE' };
+      if (url === '/v1/capacity/release')
+        return { sessionId: 'prov-1', released: true, state: 'RELEASED' };
+      if (url === '/v1/capacity/rollback')
+        return { sessionId: 'prov-1', success: true, verified: true, failures: [] };
+      return { total: 1, recovered: 1, released: 0, failed: 0, skipped: 0, reports: [] };
+    });
+    await run('capacity', 'status', '--socket', socket);
+    await run('capacity', 'list', '--socket', socket);
+    await run('capacity', 'show', 'prov/1', '--socket', socket);
+    await run('capacity', 'release', 'prov-1', '--socket', socket);
+    await run('capacity', 'rollback', 'prov-1', '--socket', socket);
+    await run('capacity', 'recover', '--socket', socket);
+    expect(seen).toEqual([
+      'GET /v1/capacity ',
+      'GET /v1/capacity/sessions ',
+      'GET /v1/capacity/sessions/prov%2F1 ',
+      'POST /v1/capacity/release {"sessionId":"prov-1"}',
+      'POST /v1/capacity/rollback {"sessionId":"prov-1"}',
+      'POST /v1/capacity/recovery {}',
+    ]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('exits non-zero when release is unconfirmed or rollback is unverified', async () => {
+    const releaseSocket = await serve(() => ({
+      sessionId: 'prov-1',
+      released: false,
+      state: 'DRAINING',
+    }));
+    await run('capacity', 'release', 'prov-1', '--socket', releaseSocket);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+
+    const rollbackSocket = await serve(() => ({
+      sessionId: 'prov-1',
+      success: false,
+      verified: false,
+      failures: ['route-rollback-failed:tunnel-1'],
+    }));
+    expect(await run('capacity', 'rollback', 'prov-1', '--socket', rollbackSocket)).toContain(
+      'route-rollback-failed',
+    );
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('exits non-zero when recovery reports failed sessions', async () => {
+    const socket = await serve(() => ({
+      total: 1,
+      recovered: 0,
+      released: 0,
+      failed: 1,
+      skipped: 0,
+      reports: [],
+    }));
+    await run('capacity', 'recover', '--socket', socket);
     expect(process.exitCode).toBe(1);
   });
 });

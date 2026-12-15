@@ -47,10 +47,7 @@ interface TunnelControlPlaneStub {
   verifyResult: boolean;
   /** The actual interface the provider established, distinct from any requested name. */
   actualInterfaceName: string;
-  connect: (request?: {
-    providerId?: string;
-    configuration?: unknown;
-  }) => Promise<{
+  connect: (request?: { providerId?: string; configuration?: unknown }) => Promise<{
     tunnelId: string;
     providerId: string;
     connectionId: string;
@@ -75,8 +72,8 @@ function makeTunnelControlPlane(
       connectionId: string;
       interfaceName?: string;
     };
-  connectError?: Error;
-  verifyResult?: boolean;
+    connectError?: Error;
+    verifyResult?: boolean;
     actualInterfaceName?: string;
   } = {},
 ): TunnelControlPlaneStub {
@@ -146,12 +143,12 @@ interface NetworkControlPlaneStub {
 
 function makeNetworkControlPlane(
   overrides: {
-  verifyDestinationResult?: {
-    status: 'reachable' | 'failed' | 'unknown';
-    reason?: string;
-    latencyMs?: number;
-  };
-  verifyDestinationError?: Error;
+    verifyDestinationResult?: {
+      status: 'reachable' | 'failed' | 'unknown';
+      reason?: string;
+      latencyMs?: number;
+    };
+    verifyDestinationError?: Error;
   } = {},
 ): NetworkControlPlaneStub {
   const verifyDestinationResult = overrides.verifyDestinationResult ?? {
@@ -180,10 +177,10 @@ interface RoutingEngineStub {
 
 function makeRoutingEngine(
   overrides: {
-  applyPlanResult?: { verification: { status: 'succeeded' | 'failed' } };
-  applyPlanError?: Error;
-  rollbackPlanResult?: boolean;
-  rollbackPlanError?: Error;
+    applyPlanResult?: { verification: { status: 'succeeded' | 'failed' } };
+    applyPlanError?: Error;
+    rollbackPlanResult?: boolean;
+    rollbackPlanError?: Error;
   } = {},
 ): RoutingEngineStub {
   const applyPlanResult = overrides.applyPlanResult ?? { verification: { status: 'succeeded' } };
@@ -330,24 +327,24 @@ function insertTestAdapter(integration: CapacityDaemonIntegration): void {
     model: 'shared-infrastructure',
     discoverOffers: async () => [
       {
-      offerId: 'offer-1',
-      providerId: 'provider-1',
-      region: 'us',
-      model: 'shared-infrastructure',
-      protocols: ['wireguard'],
-      throughputClassMbps: 10,
-      quotaBytes: 0,
-      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-      termsRef: 'terms-1',
-      trust: 0.9,
-      failureDomain: 'domain-1',
-      entitlementScope: 'bandwidth.mbps.10.region.us',
-      validatedAt: new Date().toISOString(),
-      providerMetadata: {
-        gatewayId: 'gateway-1',
-        evidenceRef: 'ev-1',
-        evidenceSource: 'operator-authorized',
-      },
+        offerId: 'offer-1',
+        providerId: 'provider-1',
+        region: 'us',
+        model: 'shared-infrastructure',
+        protocols: ['wireguard'],
+        throughputClassMbps: 10,
+        quotaBytes: 0,
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        termsRef: 'terms-1',
+        trust: 0.9,
+        failureDomain: 'domain-1',
+        entitlementScope: 'bandwidth.mbps.10.region.us',
+        validatedAt: new Date().toISOString(),
+        providerMetadata: {
+          gatewayId: 'gateway-1',
+          evidenceRef: 'ev-1',
+          evidenceSource: 'operator-authorized',
+        },
       },
     ],
     acquire: async () => ({
@@ -791,6 +788,94 @@ describe('daemon capacity-provisioning lifecycle', () => {
     const second = await adapter.execute(plan, makeContext());
     expect(second.status).toBe('success');
   });
+
+  it('releases provider allocation without removing network path, then rollback cleans it without double provider release', async () => {
+    setupProvisioning(integration);
+    const provider = integration.adapters.get('shared-infrastructure')!;
+    const providerRelease = vi.spyOn(provider, 'release');
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const execution = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+    expect(execution.status).toBe('success');
+    const sessionId = (execution.afterState as { sessionId: string }).sessionId;
+    expect(tunnelPlane.activeTunnel).toBeDefined();
+
+    await integration.service.release(sessionId);
+    expect(providerRelease).toHaveBeenCalledTimes(1);
+    expect(tunnelPlane.rollbackCalls).toBe(0);
+    expect(tunnelPlane.activeTunnel).toBeDefined();
+    const released = await integration.service.getSession(sessionId);
+    expect(released).toMatchObject({
+      state: 'RELEASED',
+      providerReleaseConfirmed: true,
+      allocation: { status: 'released' },
+    });
+    await expect(integration.service.verifyRollback(sessionId)).resolves.toBe(false);
+
+    const rollbackPlan = vi.spyOn(routing, 'rollbackPlan');
+    const rollback = await integration.service.rollbackProvisioning(sessionId);
+    expect(rollback.success).toBe(true);
+    expect(providerRelease).toHaveBeenCalledTimes(1);
+    expect(rollbackPlan).toHaveBeenCalled();
+    expect(tunnelPlane.rollbackCalls).toBe(1);
+    expect(tunnelPlane.activeTunnel).toBeUndefined();
+    await expect(integration.service.verifyRollback(sessionId)).resolves.toBe(true);
+    expect(await integration.service.getSession(sessionId)).toMatchObject({
+      state: 'RELEASED',
+      providerReleaseConfirmed: true,
+      rollbackResult: { success: true, failures: [] },
+    });
+    const listed = (await integration.service.listSessions()).map((session) => session.sessionId);
+    expect(listed).toContain(sessionId);
+  });
+
+  it('keeps a failed provider release draining and retries it without double provider release on success', async () => {
+    setupProvisioning(integration);
+    const provider = integration.adapters.get('shared-infrastructure')!;
+    const providerRelease = vi
+      .spyOn(provider, 'release')
+      .mockResolvedValueOnce({ released: false, releasedAt: new Date().toISOString() })
+      .mockResolvedValue({ released: true, releasedAt: new Date().toISOString() });
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const execution = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+    expect(execution.status).toBe('success');
+    const sessionId = (execution.afterState as { sessionId: string }).sessionId;
+
+    await expect(integration.service.release(sessionId)).rejects.toThrow(
+      /provider release was not confirmed/,
+    );
+    const draining = await integration.service.getSession(sessionId);
+    expect(draining).toMatchObject({ state: 'DRAINING' });
+    expect(draining?.allocation?.status).toBe('active');
+    expect(draining?.providerReleaseConfirmed).not.toBe(true);
+
+    await integration.service.release(sessionId);
+    expect(providerRelease).toHaveBeenCalledTimes(2);
+    expect(await integration.service.getSession(sessionId)).toMatchObject({
+      state: 'RELEASED',
+      providerReleaseConfirmed: true,
+      allocation: { status: 'released' },
+    });
+  });
 });
 
 describe('daemon capacity-provisioning adapter verification and rollback', () => {
@@ -1000,13 +1085,13 @@ describe('LedgerStoreAdapter usage accounting', () => {
 
     await expect(
       adapter.append({
-      entryId: 'e-1',
-      allocationId: 'missing-alloc',
-      timestamp: '2026-01-01T00:01:00.000Z',
-      bytesIn: 100,
-      bytesOut: 200,
-      windowMs: 60_000,
-      source: 'tunnel-counter',
+        entryId: 'e-1',
+        allocationId: 'missing-alloc',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        bytesIn: 100,
+        bytesOut: 200,
+        windowMs: 60_000,
+        source: 'tunnel-counter',
       }),
     ).rejects.toThrow(/no usage allocation/);
   });
@@ -1036,13 +1121,13 @@ describe('LedgerStoreAdapter usage accounting', () => {
 
     await expect(
       adapter.append({
-      entryId: 'e-1',
-      allocationId: 'alloc-1',
-      timestamp: '2026-01-01T00:01:00.000Z',
-      bytesIn: -1,
-      bytesOut: 200,
-      windowMs: 60_000,
-      source: 'tunnel-counter',
+        entryId: 'e-1',
+        allocationId: 'alloc-1',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        bytesIn: -1,
+        bytesOut: 200,
+        windowMs: 60_000,
+        source: 'tunnel-counter',
       }),
     ).rejects.toThrow(/bytesIn/);
   });
@@ -1072,13 +1157,13 @@ describe('LedgerStoreAdapter usage accounting', () => {
 
     await expect(
       adapter.append({
-      entryId: 'e-1',
-      allocationId: 'alloc-1',
-      timestamp: '2026-01-01T00:01:00.000Z',
-      bytesIn: Number.MAX_SAFE_INTEGER + 1,
-      bytesOut: 200,
-      windowMs: 60_000,
-      source: 'tunnel-counter',
+        entryId: 'e-1',
+        allocationId: 'alloc-1',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        bytesIn: Number.MAX_SAFE_INTEGER + 1,
+        bytesOut: 200,
+        windowMs: 60_000,
+        source: 'tunnel-counter',
       }),
     ).rejects.toThrow(/bytesIn/);
   });
@@ -1462,9 +1547,9 @@ describe('daemon capacity-provisioning durable state', () => {
       expect(restartedTunnelPlane.connectCalls).toBe(0);
 
       const reports = await second.service.recoverActiveSessions();
-      (
-        second.service as unknown as { stopUsageMetering(id: string): void }
-      ).stopUsageMetering(reports[0]?.sessionId ?? '');
+      (second.service as unknown as { stopUsageMetering(id: string): void }).stopUsageMetering(
+        reports[0]?.sessionId ?? '',
+      );
       expect(reports[0]).toMatchObject({
         outcome: 'recovered',
         tunnelId: 'tunnel-adopted-1',

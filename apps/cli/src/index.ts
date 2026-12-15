@@ -114,18 +114,30 @@ export const createProgram = (): Command => {
       ask(opts, 'GET', '/v1/snapshot'),
       ask(opts, 'GET', '/v1/decisions'),
     ]);
-    return { health, snapshot, decisions, assessment: assessDaemon({ health, snapshot, decisions }) };
+    return {
+      health,
+      snapshot,
+      decisions,
+      assessment: assessDaemon({ health, snapshot, decisions }),
+    };
   };
   remote(
-    program.command('status').description('One-screen daemon state: reachable, mode, health, last decision'),
+    program
+      .command('status')
+      .description('One-screen daemon state: reachable, mode, health, last decision'),
   ).action(async (opts: { socket?: string }) => {
     const { assessment } = await probe(opts);
-    printJson({ reachable: true, state: assessment.state, ...assessment.summary, findings: assessment.findings });
+    printJson({
+      reachable: true,
+      state: assessment.state,
+      ...assessment.summary,
+      findings: assessment.findings,
+    });
     process.exitCode = assessment.exitCode;
   });
-  remote(program.command('reload').description('Ask the running daemon to reload its configuration')).action(
-    async (opts: { socket?: string }) => printJson(await ask(opts, 'POST', '/v1/reload')),
-  );
+  remote(
+    program.command('reload').description('Ask the running daemon to reload its configuration'),
+  ).action(async (opts: { socket?: string }) => printJson(await ask(opts, 'POST', '/v1/reload')));
 
   const gateway = program
     .command('gateway')
@@ -138,7 +150,9 @@ export const createProgram = (): Command => {
   remote(
     gateway
       .command('revert <gatewayId>')
-      .description('Remove the committed gateway, verify it is gone, and hold selection until resume')
+      .description(
+        'Remove the committed gateway, verify it is gone, and hold selection until resume',
+      )
       .option('--revision <revision>', 'only revert this commit, as shown by gateway status'),
   ).action(async (gatewayId: string, opts: { socket?: string; revision?: string }) => {
     const result = (await ask(
@@ -160,12 +174,73 @@ export const createProgram = (): Command => {
     printJson(await ask(opts, 'POST', '/v1/gateway/resume', { gatewayId }, 60_000)),
   );
 
+  const capacity = program
+    .command('capacity')
+    .description(
+      'Inspect and operate autonomous capacity-provisioning sessions in the running daemon',
+    );
+  remote(
+    capacity
+      .command('status')
+      .description('Show capacity session counts, usage gaps and operator-action state'),
+  ).action(async (opts: { socket?: string }) => printJson(await ask(opts, 'GET', '/v1/capacity')));
+  remote(
+    capacity
+      .command('list')
+      .description(
+        'List persisted capacity sessions as safe summaries (no credentials or raw tunnel config)',
+      ),
+  ).action(async (opts: { socket?: string }) =>
+    printJson(await ask(opts, 'GET', '/v1/capacity/sessions')),
+  );
+  remote(
+    capacity.command('show <sessionId>').description('Show one exact capacity session summary'),
+  ).action(async (sessionId: string, opts: { socket?: string }) =>
+    printJson(await ask(opts, 'GET', `/v1/capacity/sessions/${encodeURIComponent(sessionId)}`)),
+  );
+  remote(
+    capacity
+      .command('release <sessionId>')
+      .description(
+        'Release the provider allocation and stop metering; does not remove the tunnel or route (use rollback)',
+      ),
+  ).action(async (sessionId: string, opts: { socket?: string }) => {
+    const result = (await ask(opts, 'POST', '/v1/capacity/release', { sessionId }, 90_000)) as {
+      released?: boolean;
+    };
+    printJson(result);
+    if (result.released !== true) process.exitCode = EXIT.error;
+  });
+  remote(
+    capacity
+      .command('rollback <sessionId>')
+      .description('Remove the route and tunnel, release provider allocation, and verify rollback'),
+  ).action(async (sessionId: string, opts: { socket?: string }) => {
+    const result = (await ask(opts, 'POST', '/v1/capacity/rollback', { sessionId }, 90_000)) as {
+      success?: boolean;
+      verified?: boolean;
+    };
+    printJson(result);
+    if (result.success !== true || result.verified !== true) process.exitCode = EXIT.error;
+  });
+  remote(
+    capacity
+      .command('recover')
+      .description('Reconcile persisted active or interrupted capacity sessions now'),
+  ).action(async (opts: { socket?: string }) => {
+    const result = (await ask(opts, 'POST', '/v1/capacity/recovery', {}, 120_000)) as {
+      failed?: number;
+    };
+    printJson(result);
+    if ((result.failed ?? 0) > 0) process.exitCode = EXIT.error;
+  });
+
   const runtime = program
     .command('runtime')
     .description('Inspect and drive the running daemon runtime (talks to the daemon, not a copy)');
   const view = (name: string, path: string, description: string) =>
-    remote(runtime.command(name).description(description)).action(async (opts: { socket?: string }) =>
-      printJson(await ask(opts, 'GET', path)),
+    remote(runtime.command(name).description(description)).action(
+      async (opts: { socket?: string }) => printJson(await ask(opts, 'GET', path)),
     );
   view('status', '/v1/health', 'Show daemon runtime health');
   view('snapshot', '/v1/snapshot', 'Show the daemon runtime snapshot');
@@ -191,11 +266,15 @@ export const createProgram = (): Command => {
       throw new CliError(
         'live cycles cannot be requested from the CLI; configure the daemon with IRP_RUNTIME_MODE=live and IRP_ENABLE_LIVE_ROUTE_MUTATION=true',
       );
-    printJson(await ask(opts, 'POST', '/v1/cycle', { mode: opts.simulate ? 'simulation' : 'safe' }));
+    printJson(
+      await ask(opts, 'POST', '/v1/cycle', { mode: opts.simulate ? 'simulation' : 'safe' }),
+    );
   });
   runtime
     .command('local-simulation')
-    .description('SIMULATION ONLY: run a throwaway in-process runtime. Not the daemon; changes nothing.')
+    .description(
+      'SIMULATION ONLY: run a throwaway in-process runtime. Not the daemon; changes nothing.',
+    )
     .action(async () => {
       const rt = (await createCanonicalRuntime({ executionMode: 'simulation' })).runtime;
       printJson({
@@ -208,11 +287,15 @@ export const createProgram = (): Command => {
     program
       .command('doctor')
       .option('--full', 'also run local network probes (read-only)')
-      .description('Diagnose installation, daemon reachability, authorization and recovery state (read-only)'),
+      .description(
+        'Diagnose installation, daemon reachability, authorization and recovery state (read-only)',
+      ),
   ).action(async (opts: { socket?: string; full?: boolean }) => {
     const socket = opts.socket ?? resolveControlSocketPath(process.env) ?? null;
     const installed = {
-      systemdUnit: existsSync('/etc/systemd/system/irp-daemon.service') || existsSync('/lib/systemd/system/irp-daemon.service'),
+      systemdUnit:
+        existsSync('/etc/systemd/system/irp-daemon.service') ||
+        existsSync('/lib/systemd/system/irp-daemon.service'),
       installDirectory: existsSync('/opt/irp/daemon/dist/index.js'),
     };
     const report: Record<string, unknown> = { socket, installed };

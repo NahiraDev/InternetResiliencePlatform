@@ -31,11 +31,11 @@ Without systemd: `IRP_STATE_DIR=$HOME/.irp IRP_CONTROL_SOCKET=$HOME/.irp/irp.soc
 
 ## Modes
 
-| `IRP_RUNTIME_MODE` | Behaviour |
-| --- | --- |
-| `safe` (default) | Observes the host, decides, records decisions and incidents. Never changes routes or DNS. |
-| `simulation` | Same, decisions marked simulated. |
-| `live` | May apply route/DNS changes. Refused at startup unless `IRP_ENABLE_LIVE_ROUTE_MUTATION=true` is also set. Needs `CAP_NET_ADMIN`. |
+| `IRP_RUNTIME_MODE` | Behaviour                                                                                                                        |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `safe` (default)   | Observes the host, decides, records decisions and incidents. Never changes routes or DNS.                                        |
+| `simulation`       | Same, decisions marked simulated.                                                                                                |
+| `live`             | May apply route/DNS changes. Refused at startup unless `IRP_ENABLE_LIVE_ROUTE_MUTATION=true` is also set. Needs `CAP_NET_ADMIN`. |
 
 `IRP_RUNTIME_ENABLED=1` starts the periodic 30 s cycle; otherwise cycles run when requested.
 Live mode can never be requested over the control socket or from the CLI.
@@ -45,11 +45,11 @@ Live mode can never be requested over the control socket or from the CLI.
 Trust is derived by the daemon itself, never supplied by a caller. It is the intersection of the
 operator's request and facts probed from the host:
 
-| Granted | Requires |
-| --- | --- |
-| `network.observe` (always) | nothing |
-| route mutation | Linux + CAP_NET_ADMIN + `ip` on PATH + dual live opt-in |
-| DNS write | root + `resolvectl`, or `User=irp` + `resolvectl` + `polkitd` + the packaged root-owned Polkit rule |
+| Granted                    | Requires                                                                                            |
+| -------------------------- | --------------------------------------------------------------------------------------------------- |
+| `network.observe` (always) | nothing                                                                                             |
+| route mutation             | Linux + CAP_NET_ADMIN + `ip` on PATH + dual live opt-in                                             |
+| DNS write                  | root + `resolvectl`, or `User=irp` + `resolvectl` + `polkitd` + the packaged root-owned Polkit rule |
 
 The Polkit rule grants only `org.freedesktop.resolve1.set-dns-servers` to the exact `irp` account. It does not grant DNS domains, DNSSEC, DNS-over-TLS, default-route changes, route mutation or other system administration. If the rule or `polkitd` is missing, the daemon withholds `dns.write` and reports the blocker. DNS snapshots are restored by resetting only that interface's DNS server list; the daemon does not use `resolvectl revert`, which would also clear unrelated per-link resolver settings.
 
@@ -70,9 +70,24 @@ gateway selection plane refuse any gateway that has no fresh capacity evidence. 
 provider, partner or operator agent, never by IRP:
 
 ```json
-{ "schemaVersion": 1, "gateways": { "<gatewayId>": { "region": "...", "throughputClassMbps": 0, "quotaBytes": 0,
-  "termsRef": "...", "trustScore": 0, "failureDomain": "...", "entitlementScope": "...", "evidenceRef": "...",
-  "evidenceSource": "provider-reported", "validatedAt": "<ISO>", "expiresAt": "<ISO>" } } }
+{
+  "schemaVersion": 1,
+  "gateways": {
+    "<gatewayId>": {
+      "region": "...",
+      "throughputClassMbps": 0,
+      "quotaBytes": 0,
+      "termsRef": "...",
+      "trustScore": 0,
+      "failureDomain": "...",
+      "entitlementScope": "...",
+      "evidenceRef": "...",
+      "evidenceSource": "provider-reported",
+      "validatedAt": "<ISO>",
+      "expiresAt": "<ISO>"
+    }
+  }
+}
 ```
 
 The file must be a regular file of at most 256 KiB, owned by root or the daemon user and not writable by group or
@@ -90,9 +105,22 @@ to charge a gateway to a plan-issued tenant entitlement. IRP never creates or ra
 writes it, with the same ownership and permission rules as the evidence file:
 
 ```json
-{ "schemaVersion": 1, "gateways": { "<gatewayId>": { "entitlementId": "...", "tenantId": "...", "planId": "...",
-  "scope": "<must equal the evidence entitlementScope>", "quotaBytes": 0, "usedBytes": 0, "expiresAt": "<ISO>",
-  "renewal": { "autoRenew": false }, "status": "active" } } }
+{
+  "schemaVersion": 1,
+  "gateways": {
+    "<gatewayId>": {
+      "entitlementId": "...",
+      "tenantId": "...",
+      "planId": "...",
+      "scope": "<must equal the evidence entitlementScope>",
+      "quotaBytes": 0,
+      "usedBytes": 0,
+      "expiresAt": "<ISO>",
+      "renewal": { "autoRenew": false },
+      "status": "active"
+    }
+  }
+}
 ```
 
 - Before any capacity is reserved or the network changed, a gateway is refused unless its entitlement is `active`,
@@ -133,6 +161,21 @@ sudo irp status
 ```
 
 Status includes `releaseStatus` (`prerelease / developer-preview`), `prereleaseBlockers`, `liveActive`, and authorization blockers.
+
+## Capacity sessions
+
+Autonomous capacity-provisioning sessions are visible and operable through the same control socket:
+
+```bash
+sudo irp capacity status     # GET /v1/capacity
+sudo irp capacity list       # GET /v1/capacity/sessions (safe summaries only)
+sudo irp capacity show <id>  # GET /v1/capacity/sessions/<id>
+sudo irp capacity release <id>  # POST /v1/capacity/release
+sudo irp capacity rollback <id> # POST /v1/capacity/rollback
+sudo irp capacity recover       # POST /v1/capacity/recovery
+```
+
+Reads work in any mode. `release`, `rollback` and `recover` are refused with HTTP 403 unless the daemon is running and live-authorized, and with HTTP 409 while another release/rollback/recovery is already operating on the same session. `release` stops metering and frees the provider allocation but deliberately leaves the tunnel and route in place; `rollback` removes the route (before the tunnel), tears the tunnel down and verifies the cleanup, and never re-releases a provider resource that a prior release already confirmed released. Session summaries never include credentials, raw tunnel configuration or fencing tokens. With no real authorized capacity source (#463) these commands report zero sessions.
 
 ## Safety
 
