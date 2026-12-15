@@ -164,7 +164,15 @@ export class RuntimeDaemonHost {
             ? { gatewaySelection: this.networking.gatewaySelection }
             : {}),
           ...(this.networking.uplinkFailover
-            ? { uplinkFailover: this.networking.uplinkFailover }
+            ? {
+                uplinkFailover: {
+                  ...this.networking.uplinkFailover,
+                  startProbing: true,
+                  onActiveUplinkDown: () => {
+                    void this.scheduler?.wake();
+                  },
+                },
+              }
             : {}),
           canonicalExtensions: this.canonicalExtensions,
         })
@@ -352,7 +360,9 @@ export class RuntimeDaemonHost {
       mode: this.authorization.effectiveMode,
       cycleIntervalMs: 30_000,
       maxConcurrentCycles: 1,
-      cooldownMs: 5_000,
+      // 1 s cooldown keeps wake-on-uplink-down latency inside the failover budget;
+      // the 10 s execution budget still bounds total cycle work.
+      cooldownMs: 1_000,
       executionBudgetMs: 10_000,
       ...config,
     });
@@ -1453,6 +1463,7 @@ export class RuntimeDaemonHost {
   }
   async stop() {
     this.lifecycle = 'stopping';
+    this.linuxPlane?.uplinkFailover?.stopProbing();
     this.scheduler.stop();
     // Stop taking new requests, then let any cycle already running reach verification or its own
     // rollback. Exiting mid-mutation would leave an unverified change for the next start to undo.

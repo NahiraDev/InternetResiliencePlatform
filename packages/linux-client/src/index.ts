@@ -339,7 +339,7 @@ export class LinuxProductionRuntime {
       ),
       cooldownMs: schedulerInteger(
         options.scheduler?.cooldownMs,
-        5_000,
+        1_000,
         'cooldownMs',
         0,
         3_600_000,
@@ -380,7 +380,17 @@ export class LinuxProductionRuntime {
         options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
       ...(options.wireGuard ? { wireGuard: options.wireGuard } : {}),
       ...(options.gatewaySelection ? { gatewaySelection: options.gatewaySelection } : {}),
-      ...(options.uplinkFailover ? { uplinkFailover: options.uplinkFailover } : {}),
+      ...(options.uplinkFailover
+        ? {
+            uplinkFailover: {
+              ...options.uplinkFailover,
+              startProbing: true,
+              onActiveUplinkDown: () => {
+                void this.scheduler?.wake();
+              },
+            },
+          }
+        : {}),
     });
     this.observer = new LinuxObservationProvider(this.controlPlane.connectivity);
     this.composition =
@@ -463,6 +473,7 @@ export class LinuxProductionRuntime {
   }
 
   async stop(): Promise<void> {
+    this.controlPlane.uplinkFailover?.stopProbing();
     this.scheduler?.stop();
     if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
       throw new Error('Linux runtime scheduler did not become idle before shutdown');

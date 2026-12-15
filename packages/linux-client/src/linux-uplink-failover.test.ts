@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { TcpProbeResult } from './linux-destination-probe.js';
 import { LinuxUplinkFailover } from './linux-uplink-failover.js';
 import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
@@ -24,12 +24,13 @@ function build(opts: {
     ...(opts.threshold ? { failureThreshold: opts.threshold } : {}),
     ...(opts.failback ? { failback: opts.failback } : {}),
     now: () => clock,
-    probe: async (name) => ({
-      outcome: results[name]?.() ?? 'connected',
-      latencyMs: 3,
-      host: '203.0.113.10',
-      port: 443,
-    }) as unknown as TcpProbeResult,
+    probe: async (name) =>
+      ({
+        outcome: results[name]?.() ?? 'connected',
+        latencyMs: 3,
+        host: '203.0.113.10',
+        port: 443,
+      }) as unknown as TcpProbeResult,
     ipRunner: async () => ({ stdout: JSON.stringify(opts.routes?.() ?? native), exitCode: 0 }),
   });
   return { failover, tick: (ms: number) => (clock += ms) };
@@ -39,10 +40,16 @@ describe('LinuxUplinkFailover', () => {
   it('needs two distinct, valid uplinks and an IPv4 probe target', () => {
     const base = { probeHost: '203.0.113.10', probePort: 443 };
     expect(() => new LinuxUplinkFailover({ ...base, uplinks: ['eth0'] })).toThrow(RangeError);
-    expect(() => new LinuxUplinkFailover({ ...base, uplinks: ['eth0', 'eth0'] })).toThrow(RangeError);
+    expect(() => new LinuxUplinkFailover({ ...base, uplinks: ['eth0', 'eth0'] })).toThrow(
+      RangeError,
+    );
     expect(() => new LinuxUplinkFailover({ ...base, uplinks: ['eth0', '-x'] })).toThrow(RangeError);
-    expect(() => new LinuxUplinkFailover({ ...base, probeHost: 'example.com', uplinks: ['a', 'b'] })).toThrow(RangeError);
-    expect(() => new LinuxUplinkFailover({ ...base, probeHost: '2001:db8::1', uplinks: ['a', 'b'] })).toThrow(RangeError);
+    expect(
+      () => new LinuxUplinkFailover({ ...base, probeHost: 'example.com', uplinks: ['a', 'b'] }),
+    ).toThrow(RangeError);
+    expect(
+      () => new LinuxUplinkFailover({ ...base, probeHost: '2001:db8::1', uplinks: ['a', 'b'] }),
+    ).toThrow(RangeError);
   });
 
   it('treats an uplink as down only after consecutive failures, and recovers on one success', async () => {
@@ -58,6 +65,41 @@ describe('LinuxUplinkFailover', () => {
     eth0 = 'connected';
     await failover.measure();
     expect(failover.measurementFor('eth0')?.reachable).toBe(true);
+  });
+
+  it('wakes the host exactly once when the active uplink transitions to down', async () => {
+    vi.useFakeTimers();
+    let eth0: TcpProbeResult['outcome'] = 'connected';
+    const onActiveUplinkDown = vi.fn();
+    const failover = new LinuxUplinkFailover({
+      uplinks: ['eth0', 'eth1'],
+      probeHost: '203.0.113.10',
+      probePort: 443,
+      probe: async (name) =>
+        ({
+          outcome: name === 'eth0' ? eth0 : 'connected',
+          latencyMs: 3,
+          host: '203.0.113.10',
+          port: 443,
+        }) as unknown as TcpProbeResult,
+      ipRunner: async () => ({ stdout: JSON.stringify(native), exitCode: 0 }),
+      onActiveUplinkDown,
+    });
+    try {
+      failover.startProbing(1_000);
+      await vi.advanceTimersByTimeAsync(1_000); // both reachable; eth0 active+healthy
+      expect(onActiveUplinkDown).not.toHaveBeenCalled();
+      eth0 = 'timeout';
+      await vi.advanceTimersByTimeAsync(1_000); // first failure: still reachable (threshold 2)
+      expect(onActiveUplinkDown).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000); // second failure: transition to down
+      expect(onActiveUplinkDown).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(3_000); // stays down: no repeated wake
+      expect(onActiveUplinkDown).toHaveBeenCalledTimes(1);
+    } finally {
+      failover.stopProbing();
+      vi.useRealTimers();
+    }
   });
 
   it('never concludes anything from a probe that could not run', async () => {
@@ -105,10 +147,17 @@ describe('LinuxUplinkFailover', () => {
   });
 
   it('reports the kernel-preferred uplink as the current route, including its own tagged route', async () => {
-    const routes: Route[] = [...native, { dev: 'eth1', gateway: '10.1.0.1', metric: 10, protocol: '250' }];
+    const routes: Route[] = [
+      ...native,
+      { dev: 'eth1', gateway: '10.1.0.1', metric: 10, protocol: '250' },
+    ];
     const { failover } = build({ routes: () => routes });
     await failover.routeProvider.discoverRoutes({} as never);
-    const current = await failover.routeProvider.currentRouteId!({ kind: 'default', value: 'default', family: 'dual' });
+    const current = await failover.routeProvider.currentRouteId!({
+      kind: 'default',
+      value: 'default',
+      family: 'dual',
+    });
     expect(current).toBe('uplink-default:01:eth1');
     expect(failover.status().owned).toMatchObject({ interfaceName: 'eth1', metric: 10 });
   });
@@ -126,15 +175,20 @@ describe('LinuxUplinkFailover', () => {
     const ctx = { correlationId: 'c' } as never;
     await failover.routeProvider.discoverRoutes({} as never);
     const healthy = await failover.observationProvider.collect(ctx);
-    expect(healthy.observations[0]).toMatchObject({ metric: 'destination_egress_reachable', value: true });
+    expect(healthy.observations[0]).toMatchObject({
+      metric: 'destination_egress_reachable',
+      value: true,
+    });
     expect(healthy.observations[0]!.metadata).not.toHaveProperty('destination');
     eth0 = 'timeout';
     await failover.observationProvider.collect(ctx);
     const down = await failover.observationProvider.collect(ctx);
-    expect(down.observations[0]).toMatchObject({ value: false, metadata: { destination: '0.0.0.0/0', uplink: 'eth0' } });
+    expect(down.observations[0]).toMatchObject({
+      value: false,
+      metadata: { destination: '0.0.0.0/0', uplink: 'eth0' },
+    });
   });
 });
-
 
 describe('controlled uplink failback', () => {
   const ownedSecondary: Route[] = [
@@ -228,8 +282,13 @@ describe('controlled uplink failback', () => {
     await unavailable.failover.routeProvider.discoverRoutes({} as never);
     await unavailable.failover.measure();
     expect(unavailable.failover.status().failback).toMatchObject({ eligible: false });
-    expect((await unavailable.failover.observationProvider.collect({ correlationId: 'no-probe' } as never)).observations)
-      .not.toContainEqual(expect.objectContaining({ metric: 'uplink_failback_available' }));
+    expect(
+      (
+        await unavailable.failover.observationProvider.collect({
+          correlationId: 'no-probe',
+        } as never)
+      ).observations,
+    ).not.toContainEqual(expect.objectContaining({ metric: 'uplink_failback_available' }));
 
     const foreign = build({
       routes: () => native,
@@ -255,7 +314,11 @@ describe('uplink failover configuration', () => {
     expect(readLinuxNetworkingEnvironment({}).uplinkFailover).toBeUndefined();
     const env = readLinuxNetworkingEnvironment(base);
     expect(env.errors).toEqual([]);
-    expect(env.uplinkFailover).toMatchObject({ uplinks: ['eth0', 'eth1'], probeHost: '203.0.113.10', probePort: 443 });
+    expect(env.uplinkFailover).toMatchObject({
+      uplinks: ['eth0', 'eth1'],
+      probeHost: '203.0.113.10',
+      probePort: 443,
+    });
   });
   it('reports a missing or invalid input instead of silently disabling the feature', () => {
     for (const patch of [
@@ -276,7 +339,6 @@ describe('uplink failover configuration', () => {
     expect(env.uplinkFailover).toBeUndefined();
   });
 });
-
 
 describe('uplink failback environment configuration', () => {
   const base = {

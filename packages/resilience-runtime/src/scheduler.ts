@@ -72,6 +72,22 @@ export class RuntimeScheduler {
     }
   }
 
+  /**
+   * Wakes the scheduler for a time-critical signal (e.g. an uplink going down): starts a
+   * cycle now, retrying boundedly while a cycle is active or the cooldown has not elapsed,
+   * instead of losing the wake. Resolves true only when a cycle actually started.
+   */
+  async wake(maxWaitMs = 10_000): Promise<boolean> {
+    const deadline = Date.now() + maxWaitMs;
+    for (;;) {
+      const runsBefore = this.runsTotal;
+      await this.runOnce();
+      if (this.runsTotal > runsBefore) return true;
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
   /** Resolves once no scheduled cycle is running (or false after `timeoutMs`). */
   async whenIdle(timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;

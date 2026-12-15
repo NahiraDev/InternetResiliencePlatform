@@ -58,6 +58,8 @@ describe('CLI command registration', () => {
         'runtime',
         'gateway',
         'capacity',
+        'enable',
+        'disable',
         'doctor',
       ]),
     );
@@ -174,6 +176,19 @@ describe('irp gateway', () => {
     const socket = await serve(() => ({ outcome: 'incomplete', remaining: ['interface'] }));
     expect(await run('gateway', 'revert', 'gw', '--socket', socket)).toContain('incomplete');
     expect(process.exitCode).toBe(1);
+  });
+});
+
+describe('irp enable/disable --direct', () => {
+  it('refuses activation without the explicit --direct acknowledgement', async () => {
+    await expect(run('enable')).rejects.toThrow(/--direct/);
+    await expect(run('disable')).rejects.toThrow(/--direct/);
+  });
+
+  it('refuses a non-IPv4 failover probe before doing anything', async () => {
+    await expect(
+      run('enable', '--direct', '--probe-host', 'deb.debian.org', '--probe-port', '443'),
+    ).rejects.toThrow(/IPv4 literal/);
   });
 });
 

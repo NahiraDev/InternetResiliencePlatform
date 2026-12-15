@@ -33,7 +33,7 @@ import type { RoutingDestination } from '@irp/routing';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PROBE_TIMEOUT_MS = 2_000;
+export const DEFAULT_PROBE_TIMEOUT_MS = 900;
 const MIN_PROBE_TIMEOUT_MS = 100;
 const MAX_PROBE_TIMEOUT_MS = 30_000;
 /** Extra wall-clock allowance for the probe child to start, connect and report. */
@@ -105,12 +105,7 @@ const INTERFACE_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}$/;
 
 /** What the TCP connection attempt did. `unavailable` means the probe itself could not run. */
 export type TcpProbeOutcome =
-  | 'connected'
-  | 'refused'
-  | 'timeout'
-  | 'unreachable'
-  | 'error'
-  | 'unavailable';
+  'connected' | 'refused' | 'timeout' | 'unreachable' | 'error' | 'unavailable';
 
 export interface TcpProbeResult {
   readonly outcome: TcpProbeOutcome;
@@ -134,7 +129,11 @@ export interface ProbeCommandResult {
 
 /** Pluggable runner so the mapping logic can be unit tested without spawning processes. */
 export interface ProbeCommandRunner {
-  run(file: string, args: readonly string[], options: { timeoutMs: number }): Promise<ProbeCommandResult>;
+  run(
+    file: string,
+    args: readonly string[],
+    options: { timeoutMs: number },
+  ): Promise<ProbeCommandResult>;
 }
 
 export class ExecFileProbeCommandRunner implements ProbeCommandRunner {
@@ -190,7 +189,9 @@ export interface LinuxDestinationProbeOptions {
 
 function assertValidPort(port: number, label: string): void {
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    throw new RangeError(`${label} must be an integer between 1 and 65535, received ${String(port)}`);
+    throw new RangeError(
+      `${label} must be an integer between 1 and 65535, received ${String(port)}`,
+    );
   }
 }
 
@@ -211,7 +212,10 @@ export class LinuxTcpDestinationProbe {
     if (options.netns !== undefined && !NETNS_NAME_PATTERN.test(options.netns)) {
       throw new RangeError(`invalid network namespace name '${options.netns}'`);
     }
-    if (options.interfaceName !== undefined && !INTERFACE_NAME_PATTERN.test(options.interfaceName)) {
+    if (
+      options.interfaceName !== undefined &&
+      !INTERFACE_NAME_PATTERN.test(options.interfaceName)
+    ) {
       throw new RangeError(`invalid interface name '${options.interfaceName}'`);
     }
     this.runner = options.runner ?? new ExecFileProbeCommandRunner();
@@ -346,7 +350,10 @@ export class LinuxTcpDestinationProbe {
     destination: RoutingDestination,
     _context: RuntimeContext,
   ): Promise<CanonicalDestinationOutcome> => {
-    if (destination.kind !== 'ip' && !(destination.kind === 'hostname' && isIP(destination.value) !== 0)) {
+    if (
+      destination.kind !== 'ip' &&
+      !(destination.kind === 'hostname' && isIP(destination.value) !== 0)
+    ) {
       return {
         status: 'unknown',
         reason: `destination kind '${destination.kind}' cannot be probed: an IP address is required`,

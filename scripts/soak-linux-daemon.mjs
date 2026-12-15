@@ -111,7 +111,7 @@ const env = {
   IRP_UPLINK_FAILOVER_INTERFACES: `${primary.interfaceName},${secondary.interfaceName}`,
   IRP_UPLINK_FAILOVER_PROBE_HOST: lab.destination,
   IRP_UPLINK_FAILOVER_PROBE_PORT: String(lab.destinationPort),
-  IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS: '2000',
+  IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS: '900',
 };
 
 let child;

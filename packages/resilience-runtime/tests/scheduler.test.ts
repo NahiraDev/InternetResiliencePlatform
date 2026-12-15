@@ -11,6 +11,29 @@ const config = {
 };
 
 describe('RuntimeScheduler', () => {
+  it('wake() retries through cooldown until a cycle actually starts', async () => {
+    const cycle = vi.fn().mockResolvedValue({});
+    const scheduler = new RuntimeScheduler({ cycle } as never, {
+      ...config,
+      cooldownMs: 400,
+    });
+    await scheduler.runOnce();
+    expect(scheduler.status().runsTotal).toBe(1);
+
+    // Immediately after a run, the cooldown would skip a plain runOnce; wake() must
+    // retry boundedly instead of losing the signal.
+    await expect(scheduler.wake(3_000)).resolves.toBe(true);
+    expect(scheduler.status().runsTotal).toBe(2);
+  });
+
+  it('wake() gives up boundedly when a cycle stays active', async () => {
+    const cycle = vi.fn(() => new Promise<void>(() => undefined));
+    const scheduler = new RuntimeScheduler({ cycle } as never, config);
+    const running = scheduler.runOnce();
+    void running;
+    await expect(scheduler.wake(300)).resolves.toBe(false);
+    expect(cycle).toHaveBeenCalledTimes(1);
+  });
   it('passes its execution budget to the canonical runtime as a mutation deadline', async () => {
     const cycle = vi.fn().mockResolvedValue({});
     const scheduler = new RuntimeScheduler({ cycle } as never, config);
