@@ -15,7 +15,9 @@
  * - Gateway revert is the one request that changes the host. It grants no authority: it runs only
  *   when the daemon is already live-authorized, through the same privileged boundary as a cycle,
  *   and names the exact gateway to remove.
- * - Capacity reads project safe session summaries. Capacity release/rollback/recovery mutations
+ * - Capacity reads project safe session summaries. Capacity provisioning is an operator
+ *   activation request that enters only through the canonical runtime's privileged boundary
+ *   (never a direct socket-to-service call). Capacity release/rollback/recovery mutations
  *   require the daemon to be running and live-authorized, name one exact session (or trigger
  *   canonical recovery), and are serialized by the capacity service.
  * - Bodies are size-limited and JSON-only.
@@ -43,6 +45,7 @@ export interface ControlPort {
   gatewayStatus(): Promise<unknown>;
   gatewayRevert(request: { gatewayId: string; revision?: string }): Promise<GatewayOperationResult>;
   gatewayResume(gatewayId: string): Promise<GatewayOperationResult>;
+  capacityProvision(request: CapacityProvisionRequest): Promise<GatewayOperationResult>;
   capacityStatus(): Promise<unknown>;
   capacitySessions(): Promise<unknown>;
   capacitySession(sessionId: string): Promise<unknown>;
@@ -55,6 +58,17 @@ export interface GatewayOperationResult {
   readonly code?: string;
   readonly reason?: string;
   readonly [key: string]: unknown;
+}
+
+/** Operator activation request for authorized capacity; validated field-by-field below. */
+export interface CapacityProvisionRequest {
+  readonly tenantId: string;
+  readonly planId: string;
+  readonly targetThroughputMbps: number;
+  readonly durationDays: number;
+  readonly region?: string;
+  readonly destinationPrefix?: string;
+  readonly correlationId?: string;
 }
 
 const GATEWAY_REFUSAL_STATUS: Readonly<Record<string, number>> = {
@@ -136,6 +150,94 @@ const emptyRequest = (body: unknown): void => {
     !Array.isArray(body) &&
     Object.keys(body).length === 0;
   if (!valid) throw Object.assign(new Error('expected an empty JSON object'), { status: 400 });
+};
+
+const REGION_PATTERN = /^[A-Za-z0-9._-]+$/;
+const DESTINATION_PATTERN = /^[A-Za-z0-9._:/-]+$/;
+
+/**
+ * Exact-field validation for an activation request. Numeric bounds mirror the capacity
+ * service's own (`targetThroughputMbps` finite positive, `durationDays` a positive safe
+ * integer); the service re-validates and fails closed without an issued entitlement.
+ * Unknown fields are refused so a mistyped option can never silently mean something else.
+ */
+const capacityProvisionRequest = (body: unknown): CapacityProvisionRequest => {
+  const fail = (): never => {
+    throw Object.assign(
+      new Error(
+        'expected tenantId, planId, targetThroughputMbps and durationDays (optional region, destinationPrefix, correlationId) with valid values',
+      ),
+      { status: 400 },
+    );
+  };
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return fail();
+  const fields = body as Record<string, unknown>;
+  const allowed = new Set([
+    'tenantId',
+    'planId',
+    'targetThroughputMbps',
+    'durationDays',
+    'region',
+    'destinationPrefix',
+    'correlationId',
+  ]);
+  if (Object.keys(fields).some((key) => !allowed.has(key))) return fail();
+  const identifier = (value: unknown): string | undefined =>
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    SESSION_ID_PATTERN.test(value)
+      ? value
+      : undefined;
+  const tenantId = identifier(fields['tenantId']);
+  const planId = identifier(fields['planId']);
+  const targetThroughputMbps = fields['targetThroughputMbps'];
+  const durationDays = fields['durationDays'];
+  if (
+    tenantId === undefined ||
+    planId === undefined ||
+    typeof targetThroughputMbps !== 'number' ||
+    !Number.isFinite(targetThroughputMbps) ||
+    targetThroughputMbps <= 0 ||
+    typeof durationDays !== 'number' ||
+    !Number.isSafeInteger(durationDays) ||
+    durationDays < 1
+  )
+    return fail();
+  let region: string | undefined;
+  const rawRegion = fields['region'];
+  if (rawRegion !== undefined) {
+    if (typeof rawRegion === 'string' && rawRegion.length <= 64 && REGION_PATTERN.test(rawRegion))
+      region = rawRegion;
+    else return fail();
+  }
+  let destinationPrefix: string | undefined;
+  const rawDestination = fields['destinationPrefix'];
+  if (rawDestination !== undefined) {
+    if (
+      typeof rawDestination === 'string' &&
+      rawDestination.length > 0 &&
+      rawDestination.length <= 128 &&
+      DESTINATION_PATTERN.test(rawDestination)
+    )
+      destinationPrefix = rawDestination;
+    else return fail();
+  }
+  let correlationId: string | undefined;
+  const rawCorrelation = identifier(fields['correlationId']);
+  if (fields['correlationId'] !== undefined) {
+    if (rawCorrelation !== undefined) correlationId = rawCorrelation;
+    else return fail();
+  }
+  return {
+    tenantId,
+    planId,
+    targetThroughputMbps,
+    durationDays,
+    ...(region !== undefined ? { region } : {}),
+    ...(destinationPrefix !== undefined ? { destinationPrefix } : {}),
+    ...(correlationId !== undefined ? { correlationId } : {}),
+  };
 };
 
 const MAX_BODY_BYTES = 4 * 1024;
@@ -262,6 +364,11 @@ export class ControlServer {
           return sendGatewayResult(
             res,
             await this.port.gatewayResume(gatewayRequest(await readJson(req)).gatewayId),
+          );
+        case 'POST /v1/capacity/provision':
+          return sendGatewayResult(
+            res,
+            await this.port.capacityProvision(capacityProvisionRequest(await readJson(req))),
           );
         case 'GET /v1/capacity':
           return send(res, 200, await this.port.capacityStatus());

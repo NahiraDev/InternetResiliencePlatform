@@ -53,7 +53,7 @@ sed -i 's#WorkingDirectory=/opt/irp/daemon#WorkingDirectory=/usr/lib/irp/daemon#
 sed -i 's#ExecStart=/usr/bin/node dist/index.js#ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js#' \
   "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service"
 
-for line in 'WorkingDirectory=/usr/lib/irp/daemon' 'ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js' 'ImportCredential=irp-wireguard-key'; do
+for line in 'WorkingDirectory=/usr/lib/irp/daemon' 'ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js' 'ImportCredential=irp-wireguard-key' 'StateDirectory=irp' 'StateDirectoryMode=0700'; do
   grep -qxF "$line" "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service" ||
     { echo "ERROR: packaged unit is missing: $line" >&2; exit 1; }
 done

@@ -181,6 +181,61 @@ export const createProgram = (): Command => {
     );
   remote(
     capacity
+      .command('provision <tenantId> <planId>')
+      .description(
+        'Activate authorized capacity through the canonical runtime (requires a plan-issued entitlement and an authorized gateway with fresh evidence; fails closed otherwise)',
+      )
+      .requiredOption(
+        '--throughput <mbps>',
+        'target throughput in Mbps, matching the entitlement scope',
+      )
+      .requiredOption('--days <days>', 'provisioning duration in days')
+      .option('--region <region>', 'capacity region (default: any)')
+      .option(
+        '--destination <prefix>',
+        'destination prefix routed through the tunnel (CIDR or host)',
+      )
+      .option('--correlation <id>', 'idempotency correlation id for this activation'),
+  ).action(
+    async (
+      tenantId: string,
+      planId: string,
+      opts: {
+        socket?: string;
+        throughput?: string;
+        days?: string;
+        region?: string;
+        destination?: string;
+        correlation?: string;
+      },
+    ) => {
+      const targetThroughputMbps = Number(opts.throughput);
+      const durationDays = Number(opts.days);
+      if (!Number.isFinite(targetThroughputMbps) || targetThroughputMbps <= 0)
+        throw new CliError('--throughput must be a positive number of Mbps');
+      if (!Number.isSafeInteger(durationDays) || durationDays < 1)
+        throw new CliError('--days must be a positive whole number of days');
+      const result = (await ask(
+        opts,
+        'POST',
+        '/v1/capacity/provision',
+        {
+          tenantId,
+          planId,
+          targetThroughputMbps,
+          durationDays,
+          ...(opts.region !== undefined ? { region: opts.region } : {}),
+          ...(opts.destination !== undefined ? { destinationPrefix: opts.destination } : {}),
+          ...(opts.correlation !== undefined ? { correlationId: opts.correlation } : {}),
+        },
+        240_000,
+      )) as { outcome?: string };
+      printJson(result);
+      if (result.outcome !== 'provisioned') process.exitCode = EXIT.error;
+    },
+  );
+  remote(
+    capacity
       .command('status')
       .description('Show capacity session counts, usage gaps and operator-action state'),
   ).action(async (opts: { socket?: string }) => printJson(await ask(opts, 'GET', '/v1/capacity')));

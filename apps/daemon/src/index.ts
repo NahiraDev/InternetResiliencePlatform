@@ -48,6 +48,7 @@ import {
   type RuntimeSchedulerConfig,
   type CapacityRecoveryReport,
   type ProvisioningSession,
+  type ProvisioningRequest,
 } from '@irp/resilience-runtime';
 import {
   NetworkSecurityProtectionEngine,
@@ -138,6 +139,7 @@ export class RuntimeDaemonHost {
       engine: this.dns,
       getActiveProviderId: () => this.dns.status().activeProviderId,
       applyProvider: async (provider: { id: string }) => this.applyDnsProvider(provider.id),
+      verifyActiveServers: async (providerId: string) => this.verifyDnsServers(providerId),
     },
     ...(configuredDestination
       ? { destination: parseDestination(configuredDestination.hostname) }
@@ -474,7 +476,13 @@ export class RuntimeDaemonHost {
       intervalMsRaw === undefined &&
       stopWhenHealthyRaw === undefined
     )
-      return { signal: this.closedLoopAbortController.signal };
+      // The loop runs in the mode this host is actually authorized for — the same
+      // effective mode the scheduler uses. Omitting it made the loop observe-only
+      // (context default 'safe') even on a live-authorized host.
+      return {
+        mode: this.authorization.effectiveMode,
+        signal: this.closedLoopAbortController.signal,
+      };
     // Validate inputs. Out-of-range or invalid values fail closed by throwing —
     // the controller's own bound checks (`assertIntegerInRange`) already provide
     // the runtime guarantee; we mirror that for early validation.
@@ -496,6 +504,7 @@ export class RuntimeDaemonHost {
       );
     const stopWhenHealthy = stopWhenHealthyRaw === undefined ? true : stopWhenHealthyRaw === '1';
     return {
+      mode: this.authorization.effectiveMode,
       maxCycles,
       intervalMs,
       stopWhenHealthy,
@@ -666,7 +675,31 @@ export class RuntimeDaemonHost {
       timeout: 5_000,
       maxBuffer: 64 * 1024,
     });
+    // The command succeeding is not the change landing: read the link's resolvers back
+    // and refuse to report the switch until they match the provider's endpoints.
+    const readback = await this.dnsJournal.readServers(interfaceName);
+    if (readback.length !== servers.length || !servers.every((server) => readback.includes(server)))
+      throw new Error(
+        `DNS readback for ${interfaceName} (${readback.join(', ') || 'none'}) does not match provider ${providerId} endpoints (${servers.join(', ')})`,
+      );
     this.dns.selectProvider(providerId);
+  }
+
+  /**
+   * DNS postcondition for the canonical adapter: the active link's resolvers, read back
+   * from `resolvectl`, are exactly the named provider's IPv4 endpoints.
+   */
+  private async verifyDnsServers(providerId: string): Promise<boolean> {
+    const provider = this.dnsProviders.find((candidate) => candidate.id === providerId);
+    if (!provider || process.platform !== 'linux') return false;
+    const interfaceName = this.connectivity.getActiveSource()?.interfaceName;
+    if (!interfaceName) return false;
+    const expected = provider.metadata().endpoints.ipv4;
+    if (expected.length === 0) return false;
+    const readback = await this.dnsJournal.readServers(interfaceName);
+    return (
+      readback.length === expected.length && expected.every((server) => readback.includes(server))
+    );
   }
 
   /**
@@ -1071,6 +1104,12 @@ export class RuntimeDaemonHost {
     return {
       persistent: this.stateDirectory !== undefined,
       liveAuthorized: this.authorization.liveActive,
+      // Issuer-file configuration only (booleans/counts, never file contents): whether
+      // fresh gateway evidence and plan-issued entitlements can reach provisioning.
+      capacityEvidenceConfigured:
+        this.networking.gatewaySelection?.capacityEvidenceFile !== undefined,
+      entitlementFileConfigured: this.networking.gatewaySelection?.entitlementFile !== undefined,
+      authorizedGateways: this.authorizedGatewayIds.length,
       total: sessions.length,
       byState,
       active: byState.ACTIVE ?? 0,
@@ -1117,6 +1156,41 @@ export class RuntimeDaemonHost {
       // The mutation result returned to the caller carries the outcome; a lost audit
       // event must not turn a committed cleanup into a reported failure.
     }
+  }
+
+  /**
+   * Operator activation of authorized capacity. This handler never calls the capacity
+   * service directly: it stamps fresh gateway evidence onto the shared registry, replicates
+   * the issuer's entitlement records into the capacity store, then delegates to
+   * `ResilienceRuntime.provisionCapacity`, which runs the privileged boundary transaction
+   * whose capability triple uniquely selects the capacity adapter. Without a real
+   * entitlement, authorized gateway evidence or tunnel, provisioning fails closed inside
+   * the service and the failure is reported, not hidden.
+   */
+  private async capacityProvision(request: ProvisioningRequest) {
+    this.assertCapacityMutationAuthorized();
+    await this.gatewaySelection?.inspect().catch(() => undefined);
+    let entitlementsImported = 0;
+    let entitlementUnavailable: readonly string[] = [];
+    const entitlementFile = this.networking.gatewaySelection?.entitlementFile;
+    if (entitlementFile) {
+      const imported = await this.capacityIntegration.importGatewayEntitlements(entitlementFile);
+      entitlementsImported = imported.imported;
+      entitlementUnavailable = imported.unavailable;
+    }
+    const result = await this.runtime.provisionCapacity(request);
+    await this.emitCapacityEvent('daemon.capacity-provision', {
+      tenantId: request.tenantId,
+      planId: request.planId,
+      outcome: result.outcome,
+      ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}),
+      entitlementsImported,
+    });
+    return {
+      ...result,
+      entitlementsImported,
+      ...(entitlementUnavailable.length > 0 ? { entitlementUnavailable } : {}),
+    };
   }
 
   private async capacityRelease(sessionId: string) {
@@ -1354,6 +1428,7 @@ export class RuntimeDaemonHost {
         await this.runtime.events.emit('daemon.gateway-resume', { gatewayId, ...result });
         return { gatewayId, ...result };
       },
+      capacityProvision: (request) => this.capacityProvision(request),
       capacityStatus: () => this.capacityStatus(),
       capacitySessions: () => this.capacitySessions(),
       capacitySession: (sessionId) => this.capacitySession(sessionId),

@@ -46,6 +46,15 @@ export interface CanonicalDnsControlPlane {
   };
   readonly applyProvider: (provider: CanonicalDnsProvider) => Promise<void>;
   readonly getActiveProviderId?: () => string | undefined;
+  /**
+   * Optional DNS-specific postcondition: true when the host's resolver configuration
+   * was read back from the OS and matches the active provider's endpoints. When a plane
+   * provides it, `dns_switch` verification uses this instead of the HTTP destination
+   * outcome — a resolver change does not route packets to the probe destination, so an
+   * unconfigured/unknown HTTP probe can never verify it (and previously always rolled
+   * a successful switch back). Planes without it keep destination-outcome verification.
+   */
+  readonly verifyActiveServers?: (providerId: string) => Promise<boolean>;
 }
 
 export interface CanonicalTunnelControlPlane {
@@ -611,6 +620,22 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
           health !== null &&
           'healthy' in health &&
           (health as { healthy?: unknown }).healthy === true;
+        if (dns.verifyActiveServers) {
+          // Resolver readback is the DNS postcondition: the host must actually carry
+          // the active provider's endpoints. A healthy provider whose servers never
+          // landed (or only partially landed) is a failed switch, not a success.
+          let readbackMatches = false;
+          try {
+            readbackMatches = await dns.verifyActiveServers(activeId);
+          } catch {
+            readbackMatches = false;
+          }
+          return createAdapterVerification(
+            plan,
+            context,
+            healthy && readbackMatches ? 'success' : 'failed',
+          );
+        }
         return this.verifyDestinationOutcome(
           plan,
           context,
