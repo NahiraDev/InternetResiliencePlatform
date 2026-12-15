@@ -3,6 +3,7 @@ import type { AcquisitionAdapter } from '@irp/gateway-registry';
 import {
   assertUsageCounterSnapshot,
   CapacityProvisioningService,
+  InMemoryProvisioningSessionStore,
   InMemoryUsageLedgerStore,
   estimateProvisioningBytes,
   usageLedgerEntryFromCounterSnapshots,
@@ -244,13 +245,13 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
         get: async () => session,
         put: async () => {
           order.push('session');
-      },
+        },
       },
       adapters: new Map([
         [
-        'provider',
-        {
-          adapterId: 'provider',
+          'provider',
+          {
+            adapterId: 'provider',
             release: async () => {
               order.push('provider-release');
               return {
@@ -258,7 +259,7 @@ describe('CapacityProvisioningService usage metering lifecycle', () => {
                 releasedAt: '2026-12-07T00:01:00.000Z',
               };
             },
-        },
+          },
         ],
       ]),
     } as unknown as CapacityProvisioningDependencies);
@@ -607,16 +608,16 @@ describe('CapacityProvisioningService destination prefix recording', () => {
       get: async () => undefined as never,
       getByTenantAndScope: async () =>
         ({
-        entitlementId: 'ent-1',
-        tenantId: 'tenant-1',
-        planId: 'plan-1',
-        scope: 'bandwidth.mbps.10.region.us',
-        quotaBytes: 10_000_000_000_000,
-        usedBytes: 0,
-        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-        renewal: { autoRenew: false },
-        status: 'active',
-      }) as never,
+          entitlementId: 'ent-1',
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          scope: 'bandwidth.mbps.10.region.us',
+          quotaBytes: 10_000_000_000_000,
+          usedBytes: 0,
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          renewal: { autoRenew: false },
+          status: 'active',
+        }) as never,
       put: async () => undefined,
       updateUsage: async () => undefined,
     };
@@ -849,33 +850,33 @@ describe('CapacityProvisioningService truthful rollback', () => {
           return undefined;
         },
       },
-    adapters: new Map([
-      [
-        'shared-infrastructure',
-        {
-          adapterId: 'shared-infrastructure',
-          model: 'shared-infrastructure',
-          release: async () => ({ released: true }),
-          discoverOffers: async () => [],
-          verify: async () => ({ verified: true, egressVerified: true }),
-        },
-      ],
-    ]),
-    establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1' }),
-    installRoute: async () => true,
-    verifyEgress: async () => ({ verified: false, egressVerified: false }),
-    usageCounterReader: {
+      adapters: new Map([
+        [
+          'shared-infrastructure',
+          {
+            adapterId: 'shared-infrastructure',
+            model: 'shared-infrastructure',
+            release: async () => ({ released: true }),
+            discoverOffers: async () => [],
+            verify: async () => ({ verified: true, egressVerified: true }),
+          },
+        ],
+      ]),
+      establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1' }),
+      installRoute: async () => true,
+      verifyEgress: async () => ({ verified: false, egressVerified: false }),
+      usageCounterReader: {
         read: async () => ({
           bytesIn: 1000,
           bytesOut: 2000,
           measuredAt: new Date().toISOString(),
           source: 'tunnel-counter',
         }),
-    },
-    getDecisionEpoch: () => 1,
-    generateFencingToken: () => 'fence-1',
-    ...overrides,
-  } as CapacityProvisioningDependencies;
+      },
+      getDecisionEpoch: () => 1,
+      generateFencingToken: () => 'fence-1',
+      ...overrides,
+    } as CapacityProvisioningDependencies;
   };
 
   async function storeSession(deps: CapacityProvisioningDependencies, s: ProvisioningSession) {
@@ -1041,7 +1042,7 @@ describe('CapacityProvisioningService truthful rollback', () => {
           release: async (id: string) => {
             const stored = allocations.get(id);
             if (stored) stored.status = 'released';
-      },
+          },
         };
       })(),
     });
@@ -1410,6 +1411,63 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
     expect(counts.establish).toBe(1);
   });
 
+  it('refuses operator rollback, release and recovery while provisioning is in flight, then allows rollback after it settles', async () => {
+    const gate = deferred<{ success: boolean; tunnelId: string }>();
+    const { service, counts } = makeHarness(() => gate.promise);
+
+    const pending = service.provisionAndWait(request('corr-op-race'), 5_000);
+    await flushMicrotasks();
+    expect(counts.establish).toBe(1);
+
+    const inFlight = await service.getSessionByCorrelationId('corr-op-race', 'tenant-1', 'plan-1');
+    expect(inFlight).toBeDefined();
+    const sessionId = inFlight!.sessionId;
+
+    // Provisioning holds the per-session operation slot from before the session is first
+    // persisted, so operator operations conflict instead of racing its transitions.
+    await expect(service.rollbackProvisioning(sessionId)).rejects.toThrow(
+      /already has provisioning in progress/,
+    );
+    await expect(service.release(sessionId)).rejects.toThrow(
+      /already has provisioning in progress/,
+    );
+    await expect(service.recoverActiveSessions()).rejects.toThrow(/another capacity operation/);
+
+    gate.resolve({ success: true, tunnelId: 'tunnel-1' });
+    const done = await pending;
+    expect(done.sessionId).toBe(sessionId);
+    expect(done.state).toBe('ACTIVE');
+
+    // Once provisioning settles, the slot is free and operator rollback proceeds.
+    const rollback = await service.rollbackProvisioning(sessionId);
+    expect(rollback.success).toBe(true);
+    expect((await service.getSession(sessionId))?.state).toBe('FAILED');
+  });
+
+  it('fails provisioning closed while recovery is in progress instead of racing it', async () => {
+    const { service, counts } = makeHarness();
+    const internals = service as unknown as { recoveryInProgress: boolean };
+    internals.recoveryInProgress = true;
+    try {
+      await expect(
+        service.provisionAndWait(request('corr-during-recovery'), 5_000),
+      ).rejects.toThrow(/recovery is in progress/);
+    } finally {
+      internals.recoveryInProgress = false;
+    }
+
+    // Nothing was acquired, established or persisted for the refused attempt.
+    expect(counts.acquire).toBe(0);
+    expect(counts.establish).toBe(0);
+    expect(
+      await service.getSessionByCorrelationId('corr-during-recovery', 'tenant-1', 'plan-1'),
+    ).toBeUndefined();
+
+    // Provisioning works again once recovery finishes.
+    const session = await service.provisionAndWait(request('corr-during-recovery'), 5_000);
+    expect(session.state).toBe('ACTIVE');
+  });
+
   it('cleans up after a late failure without stale entries and lets a retry start fresh', async () => {
     const gate = deferred<{ success: boolean; tunnelId: string }>();
     let establishCalls = 0;
@@ -1440,5 +1498,268 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
     expect(session.state).toBe('ACTIVE');
     expect(counts.acquire).toBe(2);
     expect(counts.establish).toBe(2);
+  });
+});
+
+describe('CapacityProvisioningService operator lifecycle', () => {
+  const session = (overrides: Partial<ProvisioningSession> = {}): ProvisioningSession => ({
+    sessionId: 'session-operator',
+    tenantId: 'tenant-1',
+    planId: 'plan-1',
+    state: 'ACTIVE',
+    entitlement: {
+      entitlementId: 'ent-1',
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      scope: 'bandwidth.mbps.10.region.us',
+      quotaBytes: 10_000_000_000_000,
+      usedBytes: 0,
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      renewal: { autoRenew: false },
+      status: 'active',
+    },
+    allocation: { allocationId: 'alloc-1', status: 'active' } as never,
+    acquisitionResult: { acquisitionId: 'acq-1' } as never,
+    adapterId: 'shared-infrastructure',
+    tunnelId: 'tunnel-1',
+    tunnelConfig: {
+      protocol: 'wireguard',
+      localEndpoint: { host: '10.0.0.1', port: 51820, family: 'ipv4' },
+      remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
+      parameters: {
+        gatewayId: 'gateway-1',
+        offerId: 'offer-1',
+        allocationId: 'alloc-1',
+        credentialRef: 'cred-1',
+        interfaceName: 'wg-test',
+      },
+    } as never,
+    destinationPrefix: '198.51.100.0/24',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    decisionEpoch: 1,
+    correlationId: 'corr-operator',
+    ...overrides,
+  });
+
+  const depsFor = (
+    initial: ProvisioningSession,
+    overrides: Partial<CapacityProvisioningDependencies> = {},
+  ) => {
+    const sessions = new Map<string, ProvisioningSession>([[initial.sessionId, initial]]);
+    const allocations = new Map<string, { allocationId: string; status: string }>();
+    if (initial.allocation) {
+      allocations.set(initial.allocation.allocationId, {
+        allocationId: initial.allocation.allocationId,
+        status: initial.allocation.status,
+      });
+    }
+    const deps = {
+      entitlementStore: {
+        get: async () => initial.entitlement,
+        getByTenantAndScope: async () => initial.entitlement,
+        put: async () => undefined,
+        updateUsage: async () => undefined,
+      },
+      allocationStore: {
+        get: async (id: string) => allocations.get(id) as never,
+        put: async (allocation: { allocationId: string; status: string }) => {
+          allocations.set(allocation.allocationId, { ...allocation });
+        },
+        release: async (id: string) => {
+          const stored = allocations.get(id);
+          if (stored) stored.status = 'released';
+        },
+      },
+      usageLedgerStore: {
+        append: async () => undefined,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+        closeAllocation: async () => undefined,
+      },
+      sessionStore: {
+        get: async (id: string) => sessions.get(id),
+        put: async (value: ProvisioningSession) => sessions.set(value.sessionId, { ...value }),
+        findByTenantAndPlan: async () => undefined,
+        list: async () => [...sessions.values()],
+      },
+      adapters: new Map(),
+      establishTunnel: async () => ({ success: false, tunnelId: '' }),
+      installRoute: async () => false,
+      verifyEgress: async () => ({
+        verified: false,
+        egressVerified: false,
+        verifiedAt: new Date().toISOString(),
+      }),
+      usageCounterReader: {
+        read: async () => ({
+          bytesIn: 0,
+          bytesOut: 0,
+          measuredAt: new Date().toISOString(),
+          source: 'tunnel-counter' as const,
+        }),
+      },
+      getDecisionEpoch: () => 1,
+      generateFencingToken: () => 'fence-1',
+      ...overrides,
+    } as unknown as CapacityProvisioningDependencies;
+    return deps;
+  };
+
+  it('lists persisted sessions and fails closed when the store cannot list', async () => {
+    const store = new InMemoryProvisioningSessionStore();
+    await store.put(session({ sessionId: 'listed-session' }));
+    const service = new CapacityProvisioningService({
+      sessionStore: store,
+    } as unknown as CapacityProvisioningDependencies);
+    expect(await service.listSessions()).toEqual([
+      expect.objectContaining({ sessionId: 'listed-session', state: 'ACTIVE' }),
+    ]);
+
+    const noList = new CapacityProvisioningService({
+      sessionStore: {
+        get: async () => undefined,
+        put: async () => undefined,
+        findByTenantAndPlan: async () => undefined,
+      },
+    } as unknown as CapacityProvisioningDependencies);
+    await expect(noList.listSessions()).rejects.toThrow(/does not support listing/);
+  });
+
+  it('rolls back a released session by removing the route then tunnel without releasing the provider again', async () => {
+    const order: string[] = [];
+    let providerReleases = 0;
+    const released = session({
+      sessionId: 'released-session',
+      state: 'RELEASED',
+      providerReleaseConfirmed: true,
+      allocation: { allocationId: 'alloc-1', status: 'released' } as never,
+    });
+    const deps = depsFor(released, {
+      rollbackRoute: async () => {
+        order.push('route');
+        return true;
+      },
+      teardownTunnel: async () => {
+        order.push('tunnel');
+        return true;
+      },
+      adapters: new Map([
+        [
+          'shared-infrastructure',
+          {
+            adapterId: 'shared-infrastructure',
+            model: 'shared-infrastructure',
+            release: async () => {
+              providerReleases += 1;
+              return { released: true, releasedAt: new Date().toISOString() };
+            },
+            discoverOffers: async () => [],
+            verify: async () => ({ verified: true, egressVerified: true }),
+          },
+        ],
+      ]) as never,
+    });
+    const service = new CapacityProvisioningService(deps);
+
+    const result = await service.rollbackProvisioning('released-session');
+    expect(result).toMatchObject({ success: true, failures: [] });
+    expect(order).toEqual(['route', 'tunnel']);
+    expect(providerReleases).toBe(0);
+    const stored = await deps.sessionStore.get('released-session');
+    expect(stored).toMatchObject({
+      state: 'RELEASED',
+      providerReleaseConfirmed: true,
+      rollbackResult: { success: true, failures: [] },
+    });
+    expect(await service.verifyRollback('released-session')).toBe(true);
+  });
+
+  it('does not release the provider twice when a failed rollback is retried', async () => {
+    let providerReleases = 0;
+    const active = session({ sessionId: 'retry-rollback' });
+    const deps = depsFor(active, {
+      rollbackRoute: async () => false,
+      teardownTunnel: async () => true,
+      adapters: new Map([
+        [
+          'shared-infrastructure',
+          {
+            adapterId: 'shared-infrastructure',
+            model: 'shared-infrastructure',
+            release: async () => {
+              providerReleases += 1;
+              return { released: true, releasedAt: new Date().toISOString() };
+            },
+            discoverOffers: async () => [],
+            verify: async () => ({ verified: true, egressVerified: true }),
+          },
+        ],
+      ]) as never,
+    });
+    const service = new CapacityProvisioningService(deps);
+
+    const first = await service.rollbackProvisioning('retry-rollback');
+    expect(first.success).toBe(false);
+    expect(first.failures.some((failure) => failure.includes('route-rollback-failed'))).toBe(true);
+    expect(providerReleases).toBe(1);
+    expect((await deps.sessionStore.get('retry-rollback'))?.providerReleaseConfirmed).toBe(true);
+
+    const second = await service.rollbackProvisioning('retry-rollback');
+    expect(second.success).toBe(false);
+    expect(providerReleases).toBe(1);
+  });
+
+  it('serializes release, rollback and recovery operations for the same service', async () => {
+    let resolveProvider: (result: { released: boolean; releasedAt: string }) => void = () =>
+      undefined;
+    const providerGate = new Promise<{ released: boolean; releasedAt: string }>((resolve) => {
+      resolveProvider = resolve;
+    });
+    const active = session({ sessionId: 'serialized-session' });
+    const deps = depsFor(active, {
+      adapters: new Map([
+        [
+          'shared-infrastructure',
+          {
+            adapterId: 'shared-infrastructure',
+            model: 'shared-infrastructure',
+            release: async () => providerGate,
+            discoverOffers: async () => [],
+            verify: async () => ({ verified: true, egressVerified: true }),
+          },
+        ],
+      ]) as never,
+    });
+    const service = new CapacityProvisioningService(deps);
+
+    const first = service.release('serialized-session');
+    await expect(service.release('serialized-session')).rejects.toThrow(
+      /already has release in progress/,
+    );
+    await expect(service.rollbackProvisioning('serialized-session')).rejects.toThrow(
+      /already has release in progress/,
+    );
+    await expect(service.recoverActiveSessions()).rejects.toThrow(/another capacity operation/);
+    resolveProvider({ released: true, releasedAt: new Date().toISOString() });
+    await first;
+    expect((await deps.sessionStore.get('serialized-session'))?.state).toBe('RELEASED');
+  });
+
+  it('rejects rollback after a successful rollback idempotently', async () => {
+    const released = session({
+      sessionId: 'idempotent-rollback',
+      state: 'RELEASED',
+      providerReleaseConfirmed: true,
+      allocation: { allocationId: 'alloc-1', status: 'released' } as never,
+      rollbackResult: { success: true, failures: [] },
+    });
+    const deps = depsFor(released);
+    const service = new CapacityProvisioningService(deps);
+    expect(await service.rollbackProvisioning('idempotent-rollback')).toMatchObject({
+      success: true,
+      failures: [],
+    });
+    expect(await service.verifyRollback('idempotent-rollback')).toBe(true);
   });
 });

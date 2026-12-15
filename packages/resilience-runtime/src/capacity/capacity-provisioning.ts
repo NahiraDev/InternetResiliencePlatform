@@ -258,11 +258,7 @@ export interface EntitlementStore {
    * record so replaying the same total is a no-op and a crash between the ledger write and
    * this update is repaired, rather than double-charged, on the next sample.
    */
-  reconcileUsage?(
-    entitlementId: string,
-    allocationId: string,
-    totalBytes: number,
-  ): Promise<void>;
+  reconcileUsage?(entitlementId: string, allocationId: string, totalBytes: number): Promise<void>;
 }
 
 export interface AllocationStore {
@@ -279,10 +275,7 @@ export interface UsageLedgerStore {
    * Starts durable accounting for an allocation from a real cumulative baseline. Idempotent:
    * an allocation that already exists is left untouched.
    */
-  beginAllocation?(
-    allocation: UsageAllocationSeed,
-    baseline: UsageCounterSnapshot,
-  ): Promise<void>;
+  beginAllocation?(allocation: UsageAllocationSeed, baseline: UsageCounterSnapshot): Promise<void>;
   /**
    * Applies one real cumulative sample. The implementation must be idempotent for repeated
    * measurements, advance the stored baseline for no-change/reset samples, and return the
@@ -303,10 +296,7 @@ export interface ProvisioningSessionStore {
    */
   findByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession | undefined>;
   /** Every persisted session for a tenant/plan, so ambiguity can be reported honestly. */
-  findAllByTenantAndPlan?(
-    tenantId: string,
-    planId: string,
-  ): Promise<ProvisioningSession[]>;
+  findAllByTenantAndPlan?(tenantId: string, planId: string): Promise<ProvisioningSession[]>;
   /**
    * Exact-execution lookup used by recovery after a restart. When a store can provide it,
    * the service prefers it over the tenant/plan fallback and never mistakes another
@@ -389,9 +379,42 @@ export class CapacityProvisioningService {
   private readonly pendingProvisioning = new Map<string, Promise<ProvisioningSession>>();
   /** Completed sessions keyed by the canonical idempotency key (`prov-${correlationId}`). */
   private readonly completedProvisioning = new Map<string, ProvisioningSession>();
+  /**
+   * Serializes every mutating operation on a session — provisioning itself, operator
+   * release/rollback, and operator recovery (via `recoveryInProgress`). Registration is
+   * synchronous (check-then-set with no awaits between), so an operation that registers
+   * first always wins and later operations fail with a conflict instead of racing the
+   * winner's last-write-wins persistence.
+   */
+  private readonly sessionOperations = new Map<string, string>();
+  private recoveryInProgress = false;
 
   constructor(deps: CapacityProvisioningDependencies) {
     this.deps = deps;
+  }
+
+  private async withSessionOperation<T>(
+    sessionId: string,
+    operation: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    if (this.recoveryInProgress) {
+      throw new Error(
+        `capacity recovery is in progress; ${operation} for session ${sessionId} cannot start until it finishes`,
+      );
+    }
+    const active = this.sessionOperations.get(sessionId);
+    if (active) {
+      throw new Error(
+        `capacity session ${sessionId} already has ${active} in progress; cannot start ${operation} until it finishes`,
+      );
+    }
+    this.sessionOperations.set(sessionId, operation);
+    try {
+      return await run();
+    } finally {
+      this.sessionOperations.delete(sessionId);
+    }
   }
 
   /**
@@ -523,27 +546,39 @@ export class CapacityProvisioningService {
         : {}),
     };
 
-    await this.deps.sessionStore.put(session);
-    this.activeSessions.set(sessionId, session);
+    // Provisioning itself registers in the per-session serialization BEFORE the session is
+    // first persisted, so an operator release/rollback/recovery can never observe an
+    // unguarded REQUESTED session and transition it underneath the still-running
+    // provisioning (which would resurrect the session or leak its tunnel/allocation via
+    // last-write-wins persistence). While provisioning is registered, operator operations
+    // on this session fail with a conflict; provisioning likewise fails closed while a
+    // recovery is in progress, before anything is persisted.
+    return this.withSessionOperation(sessionId, 'provisioning', async () => {
+      await this.deps.sessionStore.put(session);
+      this.activeSessions.set(sessionId, session);
 
-    try {
-      await this.executeProvisioning(session, request, fencingToken);
-    } catch (error) {
-      await this.handleFailure(session, error instanceof Error ? error : new Error(String(error)));
-      throw error;
-    }
+      try {
+        await this.executeProvisioning(session, request, fencingToken);
+      } catch (error) {
+        await this.handleFailure(
+          session,
+          error instanceof Error ? error : new Error(String(error)),
+        );
+        throw error;
+      }
 
-    const result = await this.deps.sessionStore.get(sessionId);
-    if (!result) throw new Error('session was not persisted after provisioning');
+      const result = await this.deps.sessionStore.get(sessionId);
+      if (!result) throw new Error('session was not persisted after provisioning');
 
-    // Store the completed session under the same canonical idempotency key used for the
-    // completed-result lookup in `provisionAndWait`/`provision`, so a sequential retry
-    // returns this session instead of starting a duplicate allocation and tunnel.
-    if (result.state === 'ACTIVE' || result.state === 'FAILED') {
-      this.completedProvisioning.set(idempotencyKey, result);
-    }
+      // Store the completed session under the same canonical idempotency key used for the
+      // completed-result lookup in `provisionAndWait`/`provision`, so a sequential retry
+      // returns this session instead of starting a duplicate allocation and tunnel.
+      if (result.state === 'ACTIVE' || result.state === 'FAILED') {
+        this.completedProvisioning.set(idempotencyKey, result);
+      }
 
-    return result;
+      return result;
+    });
   }
 
   /**
@@ -733,8 +768,8 @@ export class CapacityProvisioningService {
     // Filter by freshness and minimum throughput
     return allOffers.filter(
       (offer) =>
-      offer.throughputClassMbps >= request.targetThroughputMbps &&
-      new Date(offer.expiresAt) > new Date(),
+        offer.throughputClassMbps >= request.targetThroughputMbps &&
+        new Date(offer.expiresAt) > new Date(),
     );
   }
 
@@ -831,14 +866,15 @@ export class CapacityProvisioningService {
    * are recorded separately and never silently treated as success. Each cleanup step is
    * attempted independently so one failure does not prevent another.
    */
-  private async performRollback(
+  /**
+   * Removes the route (before the tunnel) for a session that recorded a tunnel identity.
+   * Failures are appended to the caller's list so they stay visible instead of being hidden
+   * behind earlier cleanup errors.
+   */
+  private async rollbackNetworkPath(
     session: ProvisioningSession,
-    error: Error,
-  ): Promise<RollbackResult> {
-    const rollbackFailures: string[] = [];
-    this.stopUsageMetering(session.sessionId);
-    await this.transition(session, 'FAILED', error.message);
-
+    rollbackFailures: string[],
+  ): Promise<void> {
     // Roll back the route if it was installed. Route removal happens BEFORE tunnel teardown
     // so traffic stops flowing through the tunnel before it is destroyed. A false result or
     // exception is a rollback failure; it must be surfaced alongside the original error.
@@ -893,35 +929,58 @@ export class CapacityProvisioningService {
         `tunnel-teardown-failed:${session.tunnelId}: no teardownTunnel configured`,
       );
     }
+  }
+
+  private async performRollback(
+    session: ProvisioningSession,
+    error: Error,
+  ): Promise<RollbackResult> {
+    const rollbackFailures: string[] = [];
+    this.stopUsageMetering(session.sessionId);
+    await this.transition(session, 'FAILED', error.message);
+
+    await this.rollbackNetworkPath(session, rollbackFailures);
 
     // Release acquisition if one was made. The adapter must confirm the release; a missing
     // adapter identity or a `released: false` result is a rollback failure, not a success.
-    if (session.acquisitionResult) {
+    // A previously confirmed provider release is never repeated.
+    if (session.acquisitionResult && !session.providerReleaseConfirmed) {
       if (!session.adapterId) {
         rollbackFailures.push(
           'acquisition-release-failed: missing adapterId for recorded acquisition',
         );
       } else {
-      const adapter = this.deps.adapters.get(session.adapterId);
+        const adapter = this.deps.adapters.get(session.adapterId);
         if (!adapter) {
           rollbackFailures.push(
             `acquisition-release-failed: adapter ${session.adapterId} not found`,
           );
         } else {
-        try {
+          try {
             const releaseResult = await adapter.release(session.acquisitionResult.acquisitionId);
             if (!releaseResult?.released) {
               rollbackFailures.push(
                 `acquisition-release-failed:${session.acquisitionResult.acquisitionId}: provider did not confirm release`,
               );
+            } else {
+              session.providerReleaseConfirmed = true;
+              try {
+                await this.deps.sessionStore.put(session);
+              } catch (persistError) {
+                rollbackFailures.push(
+                  `provider-release-confirmation-persist-failed:${
+                    persistError instanceof Error ? persistError.message : String(persistError)
+                  }`,
+                );
+              }
             }
-        } catch (releaseError) {
-          rollbackFailures.push(
-            `acquisition-release-failed:${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
-          );
+          } catch (releaseError) {
+            rollbackFailures.push(
+              `acquisition-release-failed:${releaseError instanceof Error ? releaseError.message : String(releaseError)}`,
+            );
+          }
         }
       }
-    }
     }
 
     // Release the allocation if one was reserved, and verify the release persisted.
@@ -987,6 +1046,12 @@ export class CapacityProvisioningService {
    * result is returned without re-running destructive cleanup steps.
    */
   async rollbackProvisioning(sessionId: string): Promise<RollbackResult> {
+    return this.withSessionOperation(sessionId, 'rollback', () =>
+      this.rollbackProvisioningExclusive(sessionId),
+    );
+  }
+
+  private async rollbackProvisioningExclusive(sessionId: string): Promise<RollbackResult> {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) {
       return {
@@ -1002,6 +1067,19 @@ export class CapacityProvisioningService {
     // that has since been established on the same single-tunnel control plane.
     if (session.rollbackResult?.success === true) {
       return { success: true, failures: [], session };
+    }
+
+    // A capacity release ends provider/allocation ownership but deliberately does not remove
+    // the route or tunnel. An operator rollback of a RELEASED session therefore performs only
+    // the remaining network cleanup, never a second provider release, and preserves RELEASED.
+    if (session.state === 'RELEASED') {
+      this.stopUsageMetering(session.sessionId);
+      const failures: string[] = [];
+      await this.rollbackNetworkPath(session, failures);
+      session.rollbackResult = { success: failures.length === 0, failures: [...failures] };
+      await this.deps.sessionStore.put(session);
+      this.activeSessions.delete(session.sessionId);
+      return { success: failures.length === 0, failures, session };
     }
 
     // If the session never reached a mutating state, there is nothing network-facing to undo.
@@ -1214,19 +1292,12 @@ export class CapacityProvisioningService {
       }
       return true;
     }
-    if (
-      current.bytesIn < previous.bytesIn ||
-      current.bytesOut < previous.bytesOut
-    ) {
+    if (current.bytesIn < previous.bytesIn || current.bytesOut < previous.bytesOut) {
       throw new UsageAccountingGapError(
         'usage counter reset or regressed during an allocation; the unmeasured interval requires operator reconciliation',
       );
     }
-    const entry = usageLedgerEntryFromCounterSnapshots(
-      allocation.allocationId,
-      previous,
-      current,
-    );
+    const entry = usageLedgerEntryFromCounterSnapshots(allocation.allocationId, previous, current);
     if (entry) {
       await ledger.append(entry);
       await this.deps.entitlementStore.updateUsage(
@@ -1307,6 +1378,20 @@ export class CapacityProvisioningService {
    * conflict leaves the session DEGRADED with an explicit reason.
    */
   async recoverActiveSessions(): Promise<CapacityRecoveryReport[]> {
+    if (this.recoveryInProgress || this.sessionOperations.size > 0) {
+      throw new Error(
+        'cannot recover capacity sessions while another capacity operation is in progress',
+      );
+    }
+    this.recoveryInProgress = true;
+    try {
+      return await this.recoverActiveSessionsInternal();
+    } finally {
+      this.recoveryInProgress = false;
+    }
+  }
+
+  private async recoverActiveSessionsInternal(): Promise<CapacityRecoveryReport[]> {
     const list = this.deps.sessionStore.list;
     if (!list) return [];
     const sessions = await list.call(this.deps.sessionStore);
@@ -1314,9 +1399,15 @@ export class CapacityProvisioningService {
       (session) => session.state === 'ACTIVE' || session.state === 'DEGRADED',
     );
     const interrupted = sessions.filter((session) =>
-      ['REQUESTED', 'AUTHORIZED', 'RESERVED', 'ACQUIRING', 'PROVISIONED', 'VERIFIED', 'DRAINING'].includes(
-        session.state,
-      ),
+      [
+        'REQUESTED',
+        'AUTHORIZED',
+        'RESERVED',
+        'ACQUIRING',
+        'PROVISIONED',
+        'VERIFIED',
+        'DRAINING',
+      ].includes(session.state),
     );
     if (recoverable.length === 0 && interrupted.length === 0) return [];
 
@@ -1411,7 +1502,9 @@ export class CapacityProvisioningService {
       !session.tunnelConfig ||
       !session.destinationPrefix
     ) {
-      return failed('session is missing persisted allocation, entitlement, tunnel, config or destination');
+      return failed(
+        'session is missing persisted allocation, entitlement, tunnel, config or destination',
+      );
     }
     const expectedInterfaceName = session.tunnelInterfaceName;
     if (!expectedInterfaceName) {
@@ -1423,9 +1516,7 @@ export class CapacityProvisioningService {
       );
     }
 
-    const entitlement = await this.deps.entitlementStore.get(
-      session.entitlement.entitlementId,
-    );
+    const entitlement = await this.deps.entitlementStore.get(session.entitlement.entitlementId);
     if (!entitlement) {
       return failed('persisted entitlement no longer exists');
     }
@@ -1575,7 +1666,11 @@ export class CapacityProvisioningService {
           }
         }
       }
-      await this.transition(session, 'RELEASED', 'interrupted after reservation; allocation released');
+      await this.transition(
+        session,
+        'RELEASED',
+        'interrupted after reservation; allocation released',
+      );
       return {
         sessionId: session.sessionId,
         outcome: 'released',
@@ -1665,6 +1760,16 @@ export class CapacityProvisioningService {
   }
 
   /**
+   * Lists persisted capacity sessions for operator inspection and recovery. Fails closed when
+   * the configured session store cannot list instead of pretending there are no sessions.
+   */
+  async listSessions(): Promise<ProvisioningSession[]> {
+    const list = this.deps.sessionStore.list;
+    if (!list) throw new Error('capacity session store does not support listing sessions');
+    return list.call(this.deps.sessionStore);
+  }
+
+  /**
    * Find the session for a tenant and plan. Queries the durable session store first, then the
    * in-flight active sessions map. Tenant/plan equality alone must not select an arbitrary old
    * session: the caller is responsible for disambiguating by correlationId or sessionId when
@@ -1735,7 +1840,10 @@ export class CapacityProvisioningService {
 
     if (tenantId !== undefined && planId !== undefined) {
       if (this.deps.sessionStore.findAllByTenantAndPlan) {
-        for (const stored of await this.deps.sessionStore.findAllByTenantAndPlan(tenantId, planId)) {
+        for (const stored of await this.deps.sessionStore.findAllByTenantAndPlan(
+          tenantId,
+          planId,
+        )) {
           if (matches(stored)) return stored;
         }
         return undefined;
@@ -1775,6 +1883,10 @@ export class CapacityProvisioningService {
    * never releases the same provider resource twice.
    */
   async release(sessionId: string): Promise<void> {
+    return this.withSessionOperation(sessionId, 'release', () => this.releaseExclusive(sessionId));
+  }
+
+  private async releaseExclusive(sessionId: string): Promise<void> {
     const session = await this.deps.sessionStore.get(sessionId);
     if (!session) throw new Error(`session ${sessionId} not found`);
     if (session.state === 'RELEASED') return;
@@ -2096,10 +2208,7 @@ export class InMemoryProvisioningSessionStore implements ProvisioningSessionStor
     return undefined;
   }
 
-  async findAllByTenantAndPlan(
-    tenantId: string,
-    planId: string,
-  ): Promise<ProvisioningSession[]> {
+  async findAllByTenantAndPlan(tenantId: string, planId: string): Promise<ProvisioningSession[]> {
     return [...this.sessions.values()]
       .filter((session) => session.tenantId === tenantId && session.planId === planId)
       .map((session) => ({ ...session }));

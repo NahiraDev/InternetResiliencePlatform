@@ -15,6 +15,9 @@
  * - Gateway revert is the one request that changes the host. It grants no authority: it runs only
  *   when the daemon is already live-authorized, through the same privileged boundary as a cycle,
  *   and names the exact gateway to remove.
+ * - Capacity reads project safe session summaries. Capacity release/rollback/recovery mutations
+ *   require the daemon to be running and live-authorized, name one exact session (or trigger
+ *   canonical recovery), and are serialized by the capacity service.
  * - Bodies are size-limited and JSON-only.
  */
 
@@ -40,6 +43,12 @@ export interface ControlPort {
   gatewayStatus(): Promise<unknown>;
   gatewayRevert(request: { gatewayId: string; revision?: string }): Promise<GatewayOperationResult>;
   gatewayResume(gatewayId: string): Promise<GatewayOperationResult>;
+  capacityStatus(): Promise<unknown>;
+  capacitySessions(): Promise<unknown>;
+  capacitySession(sessionId: string): Promise<unknown>;
+  capacityRelease(sessionId: string): Promise<unknown>;
+  capacityRollback(sessionId: string): Promise<unknown>;
+  capacityRecover(): Promise<unknown>;
 }
 
 export interface GatewayOperationResult {
@@ -90,11 +99,54 @@ export class ControlConflictError extends Error {
   }
 }
 
+/** Thrown by a ControlPort when the request is valid but not authorized on this host. */
+export class ControlForbiddenError extends Error {
+  readonly status = 403;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ControlForbiddenError';
+  }
+}
+
+const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
+const sessionIdRequest = (body: unknown): { sessionId: string } => {
+  const entries =
+    typeof body === 'object' && body !== null && !Array.isArray(body) ? Object.entries(body) : [];
+  const value = entries[0]?.[1];
+  const valid =
+    entries.length === 1 &&
+    entries[0]?.[0] === 'sessionId' &&
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    SESSION_ID_PATTERN.test(value);
+  if (!valid)
+    throw Object.assign(
+      new Error('expected only sessionId as a non-empty identifier string (max 128 chars)'),
+      { status: 400 },
+    );
+  return { sessionId: value };
+};
+
+const emptyRequest = (body: unknown): void => {
+  const valid =
+    typeof body === 'object' &&
+    body !== null &&
+    !Array.isArray(body) &&
+    Object.keys(body).length === 0;
+  if (!valid) throw Object.assign(new Error('expected an empty JSON object'), { status: 400 });
+};
+
 const MAX_BODY_BYTES = 4 * 1024;
 
 const send = (response: ServerResponse, status: number, body: unknown): void => {
   const text = JSON.stringify(body);
-  response.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text), 'cache-control': 'no-store' });
+  response.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(text),
+    'cache-control': 'no-store',
+  });
   response.end(text);
 };
 
@@ -103,7 +155,8 @@ const readJson = async (request: IncomingMessage): Promise<unknown> => {
   let size = 0;
   for await (const chunk of request) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw Object.assign(new Error('request body too large'), { status: 413 });
+    if (size > MAX_BODY_BYTES)
+      throw Object.assign(new Error('request body too large'), { status: 413 });
     chunks.push(chunk as Buffer);
   }
   if (size === 0) return {};
@@ -118,19 +171,26 @@ const readJson = async (request: IncomingMessage): Promise<unknown> => {
 const isLive = (path: string): Promise<boolean> =>
   new Promise((resolve) => {
     const probe = connect(path);
-    probe.once('connect', () => { probe.destroy(); resolve(true); });
+    probe.once('connect', () => {
+      probe.destroy();
+      resolve(true);
+    });
     probe.once('error', () => resolve(false));
   });
 
 export class ControlServer {
   private server: Server | undefined;
 
-  constructor(private readonly socketPath: string, private readonly port: ControlPort) {}
+  constructor(
+    private readonly socketPath: string,
+    private readonly port: ControlPort,
+  ) {}
 
   async start(): Promise<void> {
     mkdirSync(dirname(this.socketPath), { recursive: true, mode: 0o700 });
     if (existsSync(this.socketPath)) {
-      if (await isLive(this.socketPath)) throw new Error(`another daemon is already listening on ${this.socketPath}`);
+      if (await isLive(this.socketPath))
+        throw new Error(`another daemon is already listening on ${this.socketPath}`);
       unlinkSync(this.socketPath); // stale socket from a crashed process
     }
     this.server = createServer((req, res) => void this.handle(req, res));
@@ -150,15 +210,23 @@ export class ControlServer {
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      const route = `${req.method} ${req.url?.split('?')[0]}`;
+      const pathname = req.url?.split('?')[0] ?? '/';
+      const route = `${req.method} ${pathname}`;
       switch (route) {
-        case 'GET /v1/health': return send(res, 200, await this.port.health());
-        case 'GET /v1/snapshot': return send(res, 200, await this.port.snapshot());
-        case 'GET /v1/decisions': return send(res, 200, await this.port.decisions());
-        case 'GET /v1/incidents': return send(res, 200, await this.port.incidents());
-        case 'GET /v1/capabilities': return send(res, 200, this.port.capabilities());
-        case 'GET /v1/events': return send(res, 200, await this.port.events());
-        case 'GET /v1/topology': return send(res, 200, await this.port.topology());
+        case 'GET /v1/health':
+          return send(res, 200, await this.port.health());
+        case 'GET /v1/snapshot':
+          return send(res, 200, await this.port.snapshot());
+        case 'GET /v1/decisions':
+          return send(res, 200, await this.port.decisions());
+        case 'GET /v1/incidents':
+          return send(res, 200, await this.port.incidents());
+        case 'GET /v1/capabilities':
+          return send(res, 200, this.port.capabilities());
+        case 'GET /v1/events':
+          return send(res, 200, await this.port.events());
+        case 'GET /v1/topology':
+          return send(res, 200, await this.port.topology());
         case 'POST /v1/connect-device': {
           const body = (await readJson(req)) as { deviceId?: unknown };
           const deviceId = typeof body.deviceId === 'string' ? body.deviceId : undefined;
@@ -171,20 +239,66 @@ export class ControlServer {
           if (!deviceId) return send(res, 400, { error: 'deviceId is required' });
           return send(res, 200, await this.port.disconnectDevice(deviceId));
         }
-        case 'POST /v1/reload': return send(res, 200, await this.port.reload());
+        case 'POST /v1/reload':
+          return send(res, 200, await this.port.reload());
         case 'POST /v1/cycle': {
           const body = (await readJson(req)) as { mode?: unknown };
           const mode = body.mode ?? 'safe';
           if (mode !== 'simulation' && mode !== 'safe')
-            return send(res, 400, { error: 'mode must be simulation or safe; live execution is configured on the daemon, not requested over the socket' });
+            return send(res, 400, {
+              error:
+                'mode must be simulation or safe; live execution is configured on the daemon, not requested over the socket',
+            });
           return send(res, 200, await this.port.cycle(mode));
         }
-        case 'GET /v1/gateway': return send(res, 200, await this.port.gatewayStatus());
+        case 'GET /v1/gateway':
+          return send(res, 200, await this.port.gatewayStatus());
         case 'POST /v1/gateway/revert':
-          return sendGatewayResult(res, await this.port.gatewayRevert(gatewayRequest(await readJson(req), ['revision'])));
+          return sendGatewayResult(
+            res,
+            await this.port.gatewayRevert(gatewayRequest(await readJson(req), ['revision'])),
+          );
         case 'POST /v1/gateway/resume':
-          return sendGatewayResult(res, await this.port.gatewayResume(gatewayRequest(await readJson(req)).gatewayId));
-        default: return send(res, 404, { error: 'not found' });
+          return sendGatewayResult(
+            res,
+            await this.port.gatewayResume(gatewayRequest(await readJson(req)).gatewayId),
+          );
+        case 'GET /v1/capacity':
+          return send(res, 200, await this.port.capacityStatus());
+        case 'GET /v1/capacity/sessions':
+          return send(res, 200, await this.port.capacitySessions());
+        case 'POST /v1/capacity/release':
+          return send(
+            res,
+            200,
+            await this.port.capacityRelease(sessionIdRequest(await readJson(req)).sessionId),
+          );
+        case 'POST /v1/capacity/rollback':
+          return send(
+            res,
+            200,
+            await this.port.capacityRollback(sessionIdRequest(await readJson(req)).sessionId),
+          );
+        case 'POST /v1/capacity/recovery': {
+          emptyRequest(await readJson(req));
+          return send(res, 200, await this.port.capacityRecover());
+        }
+        default: {
+          if (req.method === 'GET' && pathname.startsWith('/v1/capacity/sessions/')) {
+            const raw = pathname.slice('/v1/capacity/sessions/'.length);
+            if (!raw) return send(res, 400, { error: 'sessionId is required' });
+            let decoded: string;
+            try {
+              decoded = decodeURIComponent(raw);
+            } catch {
+              return send(res, 400, { error: 'sessionId is not valid URL encoding' });
+            }
+            if (raw.includes('/') || !SESSION_ID_PATTERN.test(decoded) || decoded.length > 128)
+              return send(res, 400, { error: 'invalid sessionId' });
+            return send(res, 200, await this.port.capacitySession(decoded));
+          }
+          return send(res, 404, { error: 'not found' });
+        }
       }
     } catch (error) {
       const status = (error as { status?: number }).status ?? 500;
