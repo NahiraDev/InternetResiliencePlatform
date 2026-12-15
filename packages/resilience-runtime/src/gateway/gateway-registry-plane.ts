@@ -2078,18 +2078,35 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     const application = this.applications.get(gatewayId);
     const { tunnelControlPlane, verifyDestination, destination } = this.options;
     if (!application || !tunnelControlPlane || !verifyDestination || !destination) return false;
-    const healthy = await tunnelControlPlane.verify(application.tunnelId).catch(() => false);
-    let outcome: CanonicalDestinationOutcome;
-    if (!healthy) outcome = { status: 'failed', reason: 'tunnel handshake is not healthy' };
-    else if (!(await this.usesTunnel(gatewayId)))
-      outcome = { status: 'failed', reason: 'the destination is not routed through the tunnel' };
-    else if (!(await this.usesOwnUplink(gatewayId)))
-      outcome = { status: 'failed', reason: LEFT_UPLINK };
-    else
-      outcome = await verifyDestination(destination, this.runtimeContext(context)).catch(() => ({
+    // Bounded retry of the transient legs: immediately after adoption/establishment the
+    // tunnel handshake may be stale (peer has not answered yet) and the route reinstall
+    // may not be visible this instant. A single instantaneous attempt permanently
+    // recorded operational:false with no scheduler running to re-verify. Retry tunnel
+    // health and route presence for up to ~6 s; the destination itself is probed once
+    // those legs hold, so a genuinely unreachable destination still fails promptly.
+    // LEFT_UPLINK is terminal: this uplink no longer owns the tunnel's path.
+    let legFailure: CanonicalDestinationOutcome | undefined;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const healthy = await tunnelControlPlane.verify(application.tunnelId).catch(() => false);
+      if (!healthy) {
+        legFailure = { status: 'failed', reason: 'tunnel handshake is not healthy' };
+      } else if (!(await this.usesOwnUplink(gatewayId))) {
+        legFailure = { status: 'failed', reason: LEFT_UPLINK };
+        break;
+      } else if (!(await this.usesTunnel(gatewayId))) {
+        legFailure = { status: 'failed', reason: 'the destination is not routed through the tunnel' };
+      } else {
+        legFailure = undefined;
+        break;
+      }
+      if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, 1_000));
+    }
+    const outcome: CanonicalDestinationOutcome =
+      legFailure ??
+      (await verifyDestination(destination, this.runtimeContext(context)).catch(() => ({
         status: 'failed' as const,
         reason: 'destination verifier failed',
-      }));
+      })));
     this.recordVerification(gatewayId, outcome);
     return outcome.status === 'reachable';
   }
