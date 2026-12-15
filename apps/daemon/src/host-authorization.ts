@@ -91,7 +91,11 @@ export const hasExactIrpDnsPolkitRule = (rule: string): boolean =>
   rule.trim() === EXPECTED_IRP_DNS_POLKIT_RULE.trim();
 
 /** Match the service account by its local passwd entry; never assume a fixed numeric UID. */
-export const isAccountUid = (passwdText: string, account: string, uid: number | undefined): boolean => {
+export const isAccountUid = (
+  passwdText: string,
+  account: string,
+  uid: number | undefined,
+): boolean => {
   if (uid === undefined) return false;
   return passwdText.split(/\r?\n/).some((line) => {
     const fields = line.split(':');
@@ -151,12 +155,23 @@ export const probeHostFacts = (): HostFacts => {
   };
 };
 
-const SAFE_ACTIONS: readonly ActionIntent[] = ['health_reprobe', 'noop', 'degraded_mode', 'recovery', 'rollback'];
+const SAFE_ACTIONS: readonly ActionIntent[] = [
+  'health_reprobe',
+  'noop',
+  'degraded_mode',
+  'recovery',
+  'rollback',
+];
 
-export const authorizeHost = (request: DaemonModeResolution, facts: HostFacts): HostAuthorization => {
+export const authorizeHost = (
+  request: DaemonModeResolution,
+  facts: HostFacts,
+): HostAuthorization => {
   const blockers: string[] = [];
   const capNetAdmin =
-    facts.effectiveCapabilities === undefined ? null : (facts.effectiveCapabilities & (1n << CAP_NET_ADMIN)) !== 0n;
+    facts.effectiveCapabilities === undefined
+      ? null
+      : (facts.effectiveCapabilities & (1n << CAP_NET_ADMIN)) !== 0n;
   const evidence = {
     platform: facts.platform,
     euid: facts.euid ?? null,
@@ -171,15 +186,23 @@ export const authorizeHost = (request: DaemonModeResolution, facts: HostFacts): 
   const actions: ActionIntent[] = [...SAFE_ACTIONS];
 
   if (request.mode === 'live') {
-    if (facts.platform !== 'linux') blockers.push(`live mutation is only implemented for Linux, not ${facts.platform}`);
-    if (capNetAdmin === null) blockers.push('cannot read /proc/self/status, so CAP_NET_ADMIN cannot be confirmed');
-    else if (!capNetAdmin) blockers.push('process lacks CAP_NET_ADMIN (route changes would be refused by the kernel)');
+    if (facts.platform !== 'linux')
+      blockers.push(`live mutation is only implemented for Linux, not ${facts.platform}`);
+    if (capNetAdmin === null)
+      blockers.push('cannot read /proc/self/status, so CAP_NET_ADMIN cannot be confirmed');
+    else if (!capNetAdmin)
+      blockers.push('process lacks CAP_NET_ADMIN (route changes would be refused by the kernel)');
     if (!facts.hasIp) blockers.push('the `ip` (iproute2) binary is not available');
 
     const routingAllowed = facts.platform === 'linux' && capNetAdmin === true && facts.hasIp;
     if (routingAllowed) {
-      capabilities.push('route.write', 'connectivity.failover');
-      actions.push('route_change', 'connectivity_failover', 'gateway_revert');
+      // Tunnel establishment and capacity route installation need the same kernel
+      // privilege (CAP_NET_ADMIN + iproute2) as plain route writes. Granting the
+      // capability is not configuring a tunnel: execution still fails closed without a
+      // configured WireGuard plane, an authorized gateway with fresh evidence and an
+      // issued entitlement.
+      capabilities.push('route.write', 'connectivity.failover', 'tunnel.write', 'network.route');
+      actions.push('route_change', 'connectivity_failover', 'gateway_revert', 'tunnel_switch');
     }
 
     // systemd-resolved authorizes SetLinkDNS over D-Bus through Polkit, not CAP_NET_ADMIN.
@@ -201,7 +224,8 @@ export const authorizeHost = (request: DaemonModeResolution, facts: HostFacts): 
   }
 
   const liveActive = request.mode === 'live' && capabilities.includes('route.write');
-  const effectiveMode: DaemonModeResolution['mode'] = request.mode === 'live' && !liveActive ? 'safe' : request.mode;
+  const effectiveMode: DaemonModeResolution['mode'] =
+    request.mode === 'live' && !liveActive ? 'safe' : request.mode;
   return {
     requestedMode: request.mode,
     effectiveMode,
@@ -230,7 +254,12 @@ const isPrivileged = (capability: string): boolean =>
  * daemon's host authorization is live-active and covers every privileged capability it needs.
  */
 export const classifyAdapters = (
-  adapters: readonly { adapterId: string; subsystem: string; capabilities: readonly string[]; supportsLive: boolean }[],
+  adapters: readonly {
+    adapterId: string;
+    subsystem: string;
+    capabilities: readonly string[];
+    supportsLive: boolean;
+  }[],
   authorization: HostAuthorization,
 ): readonly AdapterAuthorization[] =>
   adapters.map((adapter) => {

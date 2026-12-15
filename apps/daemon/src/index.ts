@@ -48,6 +48,7 @@ import {
   type RuntimeSchedulerConfig,
   type CapacityRecoveryReport,
   type ProvisioningSession,
+  type ProvisioningRequest,
 } from '@irp/resilience-runtime';
 import {
   NetworkSecurityProtectionEngine,
@@ -1078,6 +1079,12 @@ export class RuntimeDaemonHost {
     return {
       persistent: this.stateDirectory !== undefined,
       liveAuthorized: this.authorization.liveActive,
+      // Issuer-file configuration only (booleans/counts, never file contents): whether
+      // fresh gateway evidence and plan-issued entitlements can reach provisioning.
+      capacityEvidenceConfigured:
+        this.networking.gatewaySelection?.capacityEvidenceFile !== undefined,
+      entitlementFileConfigured: this.networking.gatewaySelection?.entitlementFile !== undefined,
+      authorizedGateways: this.authorizedGatewayIds.length,
       total: sessions.length,
       byState,
       active: byState.ACTIVE ?? 0,
@@ -1124,6 +1131,41 @@ export class RuntimeDaemonHost {
       // The mutation result returned to the caller carries the outcome; a lost audit
       // event must not turn a committed cleanup into a reported failure.
     }
+  }
+
+  /**
+   * Operator activation of authorized capacity. This handler never calls the capacity
+   * service directly: it stamps fresh gateway evidence onto the shared registry, replicates
+   * the issuer's entitlement records into the capacity store, then delegates to
+   * `ResilienceRuntime.provisionCapacity`, which runs the privileged boundary transaction
+   * whose capability triple uniquely selects the capacity adapter. Without a real
+   * entitlement, authorized gateway evidence or tunnel, provisioning fails closed inside
+   * the service and the failure is reported, not hidden.
+   */
+  private async capacityProvision(request: ProvisioningRequest) {
+    this.assertCapacityMutationAuthorized();
+    await this.gatewaySelection?.inspect().catch(() => undefined);
+    let entitlementsImported = 0;
+    let entitlementUnavailable: readonly string[] = [];
+    const entitlementFile = this.networking.gatewaySelection?.entitlementFile;
+    if (entitlementFile) {
+      const imported = await this.capacityIntegration.importGatewayEntitlements(entitlementFile);
+      entitlementsImported = imported.imported;
+      entitlementUnavailable = imported.unavailable;
+    }
+    const result = await this.runtime.provisionCapacity(request);
+    await this.emitCapacityEvent('daemon.capacity-provision', {
+      tenantId: request.tenantId,
+      planId: request.planId,
+      outcome: result.outcome,
+      ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}),
+      entitlementsImported,
+    });
+    return {
+      ...result,
+      entitlementsImported,
+      ...(entitlementUnavailable.length > 0 ? { entitlementUnavailable } : {}),
+    };
   }
 
   private async capacityRelease(sessionId: string) {
@@ -1361,6 +1403,7 @@ export class RuntimeDaemonHost {
         await this.runtime.events.emit('daemon.gateway-resume', { gatewayId, ...result });
         return { gatewayId, ...result };
       },
+      capacityProvision: (request) => this.capacityProvision(request),
       capacityStatus: () => this.capacityStatus(),
       capacitySessions: () => this.capacitySessions(),
       capacitySession: (sessionId) => this.capacitySession(sessionId),

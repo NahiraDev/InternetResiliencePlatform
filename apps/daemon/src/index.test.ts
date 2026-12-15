@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, afterEach, vi } from 'vitest';
@@ -732,5 +732,137 @@ describe('RuntimeDaemonHost capacity control', () => {
     ]);
     const recovery = (await port.capacityRecover()) as Record<string, unknown>;
     expect(recovery).toMatchObject({ total: 1, recovered: 1, failed: 0 });
+  });
+
+  it('refuses capacity provision until running and live-authorized', async () => {
+    const host = createRuntimeDaemonHost();
+    const port = host.controlPort();
+    const provision = vi.spyOn(host.runtime, 'provisionCapacity');
+    const request = {
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+    };
+    expect(host.lifecycle).toBe('created');
+    await expect(port.capacityProvision(request)).rejects.toMatchObject({ status: 409 });
+
+    host.lifecycle = 'running';
+    await expect(port.capacityProvision(request)).rejects.toMatchObject({ status: 403 });
+    expect(provision).not.toHaveBeenCalled();
+  });
+
+  it('bridges issuer entitlements from the gateway file and delegates activation to the runtime', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'irp-capacity-provision-'));
+    vi.stubEnv('IRP_GATEWAY_TRUSTED_SOURCE_IDS', 'gw-1');
+    try {
+      const entitlementFile = join(directory, 'entitlements.json');
+      writeFileSync(
+        entitlementFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          gateways: {
+            'gw-1': {
+              entitlementId: 'ent-1',
+              tenantId: 'tenant-1',
+              planId: 'plan-1',
+              scope: 'bandwidth.mbps.10.region.us',
+              quotaBytes: 10_000_000_000_000,
+              usedBytes: 0,
+              expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+              renewal: { autoRenew: false },
+              status: 'active',
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const host = createRuntimeDaemonHost();
+      expect(host.authorizedGatewayIds).toEqual(['gw-1']);
+      host.lifecycle = 'running';
+      (host as unknown as { authorization: HostAuthorization }).authorization = {
+        ...host.authorization,
+        effectiveMode: 'live',
+        liveActive: true,
+      };
+      (host as unknown as { networking: { gatewaySelection?: unknown } }).networking = {
+        gatewaySelection: { entitlementFile },
+      };
+      const provisionCapacity = vi
+        .spyOn(host.runtime, 'provisionCapacity')
+        .mockResolvedValue({ outcome: 'provisioned', sessionId: 'prov-1' });
+      const port = host.controlPort();
+
+      const result = (await port.capacityProvision({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      })) as Record<string, unknown>;
+
+      expect(provisionCapacity).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+        }),
+      );
+      expect(result).toMatchObject({
+        outcome: 'provisioned',
+        sessionId: 'prov-1',
+        entitlementsImported: 1,
+      });
+      // The issuer record was replicated into the capacity store provisioning reads.
+      const stored = await host.capacityIntegration.entitlementStore.getByTenantAndScope(
+        'tenant-1',
+        'bandwidth.mbps.10.region.us',
+      );
+      expect(stored).toMatchObject({ entitlementId: 'ent-1', tenantId: 'tenant-1' });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('reports entitlement bridge refusals in-band instead of hiding them', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'irp-capacity-provision-'));
+    vi.stubEnv('IRP_GATEWAY_TRUSTED_SOURCE_IDS', 'gw-1');
+    try {
+      const entitlementFile = join(directory, 'entitlements.json');
+      writeFileSync(entitlementFile, JSON.stringify({ schemaVersion: 1, gateways: {} }), {
+        mode: 0o600,
+      });
+      const host = createRuntimeDaemonHost();
+      host.lifecycle = 'running';
+      (host as unknown as { authorization: HostAuthorization }).authorization = {
+        ...host.authorization,
+        effectiveMode: 'live',
+        liveActive: true,
+      };
+      (host as unknown as { networking: { gatewaySelection?: unknown } }).networking = {
+        gatewaySelection: { entitlementFile },
+      };
+      vi.spyOn(host.runtime, 'provisionCapacity').mockResolvedValue({
+        outcome: 'failed',
+        reason: 'no plan-issued entitlement exists for this tenant and scope',
+      });
+      const port = host.controlPort();
+
+      const result = (await port.capacityProvision({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+      })) as Record<string, unknown>;
+
+      expect(result).toMatchObject({ outcome: 'failed', entitlementsImported: 0 });
+      expect(String((result.entitlementUnavailable as string[])[0])).toContain('gw-1');
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

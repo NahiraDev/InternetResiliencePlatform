@@ -53,6 +53,7 @@ import {
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
 import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
 import {
+  createFileEntitlementSource,
   createLinuxHttpsDestinationVerifier,
   type LinuxHttpsDestinationProbeOptions,
 } from '@irp/linux-client';
@@ -299,11 +300,7 @@ export class LedgerStoreAdapter {
       // never observed and are not guessed.
       next = closeUsageAllocation(next, current.allocationId);
     }
-    next = beginUsageAllocation(
-      next,
-      { ...allocation, owner: CAPACITY_USAGE_OWNER },
-      baseline,
-    );
+    next = beginUsageAllocation(next, { ...allocation, owner: CAPACITY_USAGE_OWNER }, baseline);
     if (next !== state) this.ledger.write(next);
   }
 
@@ -522,6 +519,13 @@ export interface CapacityDaemonIntegration {
   readonly adapter: ReturnType<typeof createCapacityProvisioningRuntimeAdapter>;
   /** Register the adapter in an existing RuntimeAdapterRegistry. */
   registerIn(registry: RuntimeAdapterRegistry): void;
+  /**
+   * Replicates issuer-written gateway entitlement records from the host-held entitlement
+   * file into the capacity entitlement store. Mints nothing; per-gateway refusals reported.
+   */
+  importGatewayEntitlements(
+    entitlementFile: string,
+  ): Promise<{ imported: number; unavailable: readonly string[] }>;
   /** Create a provisioning session request from a tenant plan. */
   provisioningRequest(input: {
     tenantId: string;
@@ -814,11 +818,7 @@ export function createCapacityDaemonIntegration(
       let actualInterfaceName: string | undefined;
       if (typeof tunnelPlane.inspectInterfaceIdentity === 'function') {
         const identity = await tunnelPlane.inspectInterfaceIdentity(recoveredTunnelId);
-        if (
-          !identity ||
-          identity.tunnelId !== recoveredTunnelId ||
-          !identity.interfaceName
-        ) {
+        if (!identity || identity.tunnelId !== recoveredTunnelId || !identity.interfaceName) {
           throw new Error(
             `tunnel control plane could not establish the actual interface identity for recovered tunnel ${recoveredTunnelId}`,
           );
@@ -920,32 +920,32 @@ export function createCapacityDaemonIntegration(
             `tunnel control plane did not return an actual interface identity for tunnel ${connection.tunnelId}; refusing to bind counters or verification to an unverified interface`,
           );
         }
-      if (typeof tunnelPlane.inspectInterface === 'function') {
-        const interfaceStatus = await tunnelPlane.inspectInterface();
-        if (interfaceStatus !== 'owned') {
-          throw new Error(
-            `tunnel ${connection.tunnelId} interface is not owned by this tunnel (status: ${interfaceStatus}); refusing to bind counters or verification to an unowned interface`,
-          );
+        if (typeof tunnelPlane.inspectInterface === 'function') {
+          const interfaceStatus = await tunnelPlane.inspectInterface();
+          if (interfaceStatus !== 'owned') {
+            throw new Error(
+              `tunnel ${connection.tunnelId} interface is not owned by this tunnel (status: ${interfaceStatus}); refusing to bind counters or verification to an unowned interface`,
+            );
+          }
         }
-      }
 
-      // Store the destinationPrefix from tunnel config parameters only. Do not fall back to
-      // remoteEndpoint.host (the tunnel peer) — routing the peer through its own tunnel
-      // would be recursive. If no destinationPrefix is configured, provisioning fails closed.
-      tunnelRecords.set(connection.tunnelId, {
-        tunnelId: connection.tunnelId,
-        tunnelConfig,
+        // Store the destinationPrefix from tunnel config parameters only. Do not fall back to
+        // remoteEndpoint.host (the tunnel peer) — routing the peer through its own tunnel
+        // would be recursive. If no destinationPrefix is configured, provisioning fails closed.
+        tunnelRecords.set(connection.tunnelId, {
+          tunnelId: connection.tunnelId,
+          tunnelConfig,
           interfaceName: actualInterfaceName,
-        destinationPrefix:
-          typeof tunnelConfig.parameters.destinationPrefix === 'string'
-            ? tunnelConfig.parameters.destinationPrefix
-            : undefined,
-      });
-      return {
-        success: true,
-        tunnelId: connection.tunnelId,
-        interfaceName: actualInterfaceName,
-      };
+          destinationPrefix:
+            typeof tunnelConfig.parameters.destinationPrefix === 'string'
+              ? tunnelConfig.parameters.destinationPrefix
+              : undefined,
+        });
+        return {
+          success: true,
+          tunnelId: connection.tunnelId,
+          interfaceName: actualInterfaceName,
+        };
       } catch (error) {
         // Identity validation failed after connect: tear down this exact just-connected
         // tunnel (still the plane's managed tunnel) so it is not leaked unaccounted for.
@@ -1082,6 +1082,39 @@ export function createCapacityDaemonIntegration(
     adapter,
     registerIn(registryParam: RuntimeAdapterRegistry): void {
       registryParam.register(adapter);
+    },
+    /**
+     * Replicates the plan owner's entitlement records for the authorized gateways from the
+     * host-held gateway-selection entitlement file into the capacity entitlement store.
+     * This mints nothing: records are copied verbatim (validated by the store on `put`)
+     * from the issuer-written file the gateway selection plane already enforces, so the
+     * same issuer record governs both planes. Per-gateway refusals are reported, never
+     * hidden behind a count.
+     */
+    async importGatewayEntitlements(
+      entitlementFile: string,
+    ): Promise<{ imported: number; unavailable: readonly string[] }> {
+      const source = createFileEntitlementSource(entitlementFile);
+      const unavailable: string[] = [];
+      let imported = 0;
+      for (const gatewayId of authorizedGatewayIds) {
+        const evidence = source(gatewayId);
+        if ('unavailable' in evidence) {
+          unavailable.push(evidence.unavailable);
+          continue;
+        }
+        try {
+          await entitlementStore.put(evidence.entitlement);
+          imported += 1;
+        } catch (error) {
+          unavailable.push(
+            `entitlement for gateway ${gatewayId} was rejected: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+      return { imported, unavailable };
     },
     provisioningRequest(input: {
       tenantId: string;

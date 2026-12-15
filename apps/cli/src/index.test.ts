@@ -230,6 +230,95 @@ describe('irp capacity', () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it('activates capacity through the daemon with validated numeric options', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url, method, body) => {
+      seen.push(`${method} ${url} ${body}`);
+      return { outcome: 'provisioned', sessionId: 'prov-1', entitlementsImported: 1 };
+    });
+    await run(
+      'capacity',
+      'provision',
+      'tenant-1',
+      'plan-1',
+      '--throughput',
+      '10',
+      '--days',
+      '7',
+      '--region',
+      'us',
+      '--destination',
+      '198.51.100.0/24',
+      '--correlation',
+      'corr-1',
+      '--socket',
+      socket,
+    );
+    expect(seen).toEqual([
+      'POST /v1/capacity/provision {"tenantId":"tenant-1","planId":"plan-1","targetThroughputMbps":10,"durationDays":7,"region":"us","destinationPrefix":"198.51.100.0/24","correlationId":"corr-1"}',
+    ]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('exits non-zero when activation fails closed', async () => {
+    const socket = await serve(() => ({
+      outcome: 'failed',
+      reason: 'no plan-issued entitlement exists for this tenant and scope',
+    }));
+    expect(
+      await run(
+        'capacity',
+        'provision',
+        'tenant-1',
+        'plan-1',
+        '--throughput',
+        '10',
+        '--days',
+        '7',
+        '--socket',
+        socket,
+      ),
+    ).toContain('no plan-issued entitlement');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('refuses invalid throughput/duration without contacting the daemon', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url) => {
+      seen.push(url);
+      return { outcome: 'provisioned' };
+    });
+    await expect(
+      run(
+        'capacity',
+        'provision',
+        't',
+        'p',
+        '--throughput',
+        '0',
+        '--days',
+        '7',
+        '--socket',
+        socket,
+      ),
+    ).rejects.toThrow(CliError);
+    await expect(
+      run(
+        'capacity',
+        'provision',
+        't',
+        'p',
+        '--throughput',
+        '10',
+        '--days',
+        '1.5',
+        '--socket',
+        socket,
+      ),
+    ).rejects.toThrow(CliError);
+    expect(seen).toEqual([]);
+  });
+
   it('exits non-zero when recovery reports failed sessions', async () => {
     const socket = await serve(() => ({
       total: 1,

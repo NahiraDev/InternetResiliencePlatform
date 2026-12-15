@@ -70,6 +70,12 @@ const port: ControlPort = {
     calls.push('capacity-recover');
     return { total: 0, recovered: 0, released: 0, failed: 0, skipped: 0, reports: [] };
   },
+  capacityProvision: async (request) => {
+    calls.push(
+      `capacity-provision:${request.tenantId}/${request.planId}/${request.targetThroughputMbps}/${request.durationDays}/${request.region ?? '-'}/${request.destinationPrefix ?? '-'}/${request.correlationId ?? '-'}`,
+    );
+    return { outcome: 'provisioned', sessionId: 'prov-1' };
+  },
 };
 const start = async (path: string): Promise<ControlServer> => {
   const s = new ControlServer(path, port);
@@ -282,6 +288,110 @@ describe('ControlServer capacity operations', () => {
       status: 409,
       message: 'capacity session prov-1 already has release in progress',
     });
+  });
+
+  it('serves an operator provision request with validated fields', async () => {
+    const path = fresh();
+    await start(path);
+    expect(
+      await controlRequest(path, 'POST', '/v1/capacity/provision', {
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+        correlationId: 'corr-1',
+      }),
+    ).toEqual({ outcome: 'provisioned', sessionId: 'prov-1' });
+    expect(calls).toEqual(['capacity-provision:tenant-1/plan-1/10/7/us/198.51.100.0/24/corr-1']);
+  });
+
+  it.each([
+    ['no tenantId', { planId: 'p', targetThroughputMbps: 10, durationDays: 7 }],
+    ['an empty planId', { tenantId: 't', planId: '', targetThroughputMbps: 10, durationDays: 7 }],
+    [
+      'a string throughput',
+      { tenantId: 't', planId: 'p', targetThroughputMbps: '10', durationDays: 7 },
+    ],
+    ['a zero throughput', { tenantId: 't', planId: 'p', targetThroughputMbps: 0, durationDays: 7 }],
+    [
+      'a fractional duration',
+      { tenantId: 't', planId: 'p', targetThroughputMbps: 10, durationDays: 1.5 },
+    ],
+    ['a zero duration', { tenantId: 't', planId: 'p', targetThroughputMbps: 10, durationDays: 0 }],
+    [
+      'an unknown field',
+      { tenantId: 't', planId: 'p', targetThroughputMbps: 10, durationDays: 7, force: true },
+    ],
+    [
+      'a region with a slash',
+      { tenantId: 't', planId: 'p', targetThroughputMbps: 10, durationDays: 7, region: 'us/east' },
+    ],
+    [
+      'a destination with a space',
+      {
+        tenantId: 't',
+        planId: 'p',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        destinationPrefix: '198.51.100.0 /24',
+      },
+    ],
+    [
+      'an empty correlation id',
+      { tenantId: 't', planId: 'p', targetThroughputMbps: 10, durationDays: 7, correlationId: '' },
+    ],
+  ])('rejects a provision request with %s before it reaches the daemon', async (_name, body) => {
+    const path = fresh();
+    await start(path);
+    await expect(
+      controlRequest(path, 'POST', '/v1/capacity/provision', body),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(calls).toEqual([]);
+  });
+
+  it('maps a busy refusal to 409 and a failed outcome to a 200 result body', async () => {
+    const path = fresh();
+    const busy: ControlPort = {
+      ...port,
+      capacityProvision: async () => ({
+        outcome: 'refused',
+        code: 'busy',
+        reason: 'a runtime cycle is active; retry when it finishes',
+      }),
+    };
+    const s = new ControlServer(path, busy);
+    await s.start();
+    servers.push(s);
+    await expect(
+      controlRequest(path, 'POST', '/v1/capacity/provision', {
+        tenantId: 't',
+        planId: 'p',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    const path2 = fresh();
+    const failing: ControlPort = {
+      ...port,
+      capacityProvision: async () => ({
+        outcome: 'failed',
+        reason: 'no plan-issued entitlement exists for this tenant and scope',
+      }),
+    };
+    const s2 = new ControlServer(path2, failing);
+    await s2.start();
+    servers.push(s2);
+    expect(
+      await controlRequest(path2, 'POST', '/v1/capacity/provision', {
+        tenantId: 't',
+        planId: 'p',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+      }),
+    ).toMatchObject({ outcome: 'failed' });
   });
 });
 
