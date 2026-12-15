@@ -111,6 +111,7 @@ When autonomous capacity provisioning has created sessions, the daemon exposes t
 sudo irp capacity status            # counts by state, usage gaps, cleanup/rollback attention flags
 sudo irp capacity list              # safe session summaries (no credentials, raw tunnel config or fencing tokens)
 sudo irp capacity show <sessionId>
+sudo irp capacity provision <tenantId> <planId> --throughput <mbps> --days <days> [--region <region>] [--destination <prefix>] [--correlation <id>]
 sudo irp capacity release <sessionId>
 sudo irp capacity rollback <sessionId>
 sudo irp capacity recover
@@ -118,8 +119,9 @@ sudo irp capacity recover
 
 Semantics, stated exactly:
 
-- `status`, `list` and `show` are read-only and work in any mode.
-- `release`, `rollback` and `recover` require the daemon to be running **and** live-authorized: a non-running daemon refuses them with HTTP 409, a running daemon that is not live-authorized with HTTP 403, instead of pretending to act.
+- `status`, `list` and `show` are read-only and work in any mode. `status` also reports whether capacity-evidence and entitlement files are configured and how many gateways are authorized (configuration only, never file contents).
+- `provision`, `release`, `rollback` and `recover` require the daemon to be running **and** live-authorized: a non-running daemon refuses them with HTTP 409, a running daemon that is not live-authorized with HTTP 403, instead of pretending to act.
+- `provision` does not call the capacity service directly: it stamps fresh gateway evidence, replicates the plan owner's entitlement records from `IRP_GATEWAY_ENTITLEMENT_FILE` into the capacity store, then enters the canonical runtime's privileged boundary transaction (`ResilienceRuntime.provisionCapacity`). It succeeds only with a real issued entitlement whose scope matches the request, an authorized gateway with fresh capacity evidence and fleet capacity, a configured tunnel plane, successful route installation and verified egress — otherwise it fails closed and exits non-zero. It never creates entitlement, evidence or capacity.
 - `release` stops metering, requires and records a confirmed provider release, verifies the allocation release and transitions the session to `RELEASED`. It deliberately **does not** remove the tunnel or route; the result says so and names `rollback` for network cleanup.
 - `rollback` removes the route (before the tunnel), tears the tunnel down, releases the provider allocation and verifies the outcome. For a session already `RELEASED` by `release`, it performs only the remaining network cleanup and never releases the provider resource a second time.
 - `recover` reconciles persisted active or interrupted sessions; overlapping operations on the same session are serialized by the capacity service and reported as conflicts (HTTP 409).
