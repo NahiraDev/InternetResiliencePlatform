@@ -94,6 +94,12 @@ const fakeIO = (
     writeTextFile: (path, content) => {
       files.set(path, content);
     },
+    renameFile: (from, to) => {
+      const content = files.get(from);
+      if (content === undefined) throw new Error(`rename source missing: ${from}`);
+      files.set(to, content);
+      files.delete(from);
+    },
     removeFile: (path) => {
       files.delete(path);
     },

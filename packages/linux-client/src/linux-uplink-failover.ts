@@ -330,15 +330,25 @@ export class LinuxUplinkFailover {
         continue;
       }
       const connected = result.outcome === 'connected';
-      // A refused connection proves the path works: something answered from the far end.
+      // A refused connection (RST from the far end) proves the path works: something
+      // answered. It is destination-level evidence, though: it resets the failure
+      // debounce (the path is alive) but does not count as a consecutive success the way
+      // a real connection does. Kernel no-route/no-device errors are inconclusive for
+      // this uplink — the current table may simply not reach the target through it —
+      // and must never count toward a down transition. Only timeouts and other hard
+      // errors count as failures, so a dead probe endpoint alone cannot flap the route
+      // onto refusals forever re-proving the path.
       const pathWorks = connected || result.outcome === 'refused';
-      const failures = pathWorks ? 0 : previous.consecutiveFailures + 1;
-      const successes = pathWorks ? previous.consecutiveSuccesses + 1 : 0;
+      const inconclusive = result.outcome === 'unreachable';
+      const failures = pathWorks || inconclusive ? 0 : previous.consecutiveFailures + 1;
+      const successes = connected ? previous.consecutiveSuccesses + 1 : 0;
       const reachable = pathWorks
         ? true
-        : failures >= this.failureThreshold
-          ? false
-          : previous.reachable;
+        : inconclusive
+          ? previous.reachable
+          : failures >= this.failureThreshold
+            ? false
+            : previous.reachable;
       this.states.set(name, {
         interfaceName: name,
         reachable,

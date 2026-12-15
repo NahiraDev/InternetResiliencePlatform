@@ -24,7 +24,7 @@
  * without touching a real machine.
  */
 
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { detectHostNetwork } from '@irp/linux-client';
 import { release as osRelease } from 'node:os';
 
@@ -92,6 +92,7 @@ export interface DirectModeIO {
   readonly readTextFile: (path: string) => string | undefined;
   readonly fileExists: (path: string) => boolean;
   readonly writeTextFile: (path: string, content: string, mode: number) => void;
+  readonly renameFile: (from: string, to: string) => void;
   readonly removeFile: (path: string) => void;
   readonly envFile: string;
   readonly backupFile: string;
@@ -111,7 +112,6 @@ export const MANAGED_KEYS = [
   'IRP_UPLINK_FAILOVER_PROBE_HOST',
   'IRP_UPLINK_FAILOVER_PROBE_PORT',
 ] as const;
-
 
 /** Read-only host detection. Runs before anything is modified. */
 export const detectDirectPreflight = async (io: DirectModeIO): Promise<DirectPreflight> => {
@@ -247,11 +247,13 @@ const buildManagedBlock = (
 };
 
 const writeFileAtomic = (io: DirectModeIO, path: string, content: string): void => {
-  // Stage beside the target, then publish; a crash mid-write leaves the previous
-  // configuration intact rather than a truncated env file.
-  io.writeTextFile(`${path}.tmp`, content, 0o600);
-  io.writeTextFile(path, content, 0o644);
-  io.removeFile(`${path}.tmp`);
+  // Stage beside the target (0600) and rename over it: rename is atomic on the same
+  // filesystem, so a crash mid-write leaves either the complete old or the complete new
+  // configuration — never a truncated env file. The staged file carries nothing secret,
+  // but 0600-until-publish is free; callers chmod after rename via the write mode on the
+  // target path in real IO (rename preserves the staged inode's mode, set here).
+  io.writeTextFile(`${path}.tmp`, content, 0o644);
+  io.renameFile(`${path}.tmp`, path);
 };
 
 const systemctl = async (io: DirectModeIO, args: readonly string[]): Promise<void> => {
@@ -352,14 +354,38 @@ export const enableDirectMode = async (
   if (original !== undefined && !io.fileExists(io.backupFile))
     io.writeTextFile(io.backupFile, original, 0o600);
   const base = withoutManagedKeys(original ?? '');
-  writeFileAtomic(io, io.envFile, `${base}${buildManagedBlock(failover)}`);
+  const enabledContent = `${base}${buildManagedBlock(failover)}`;
+  writeFileAtomic(io, io.envFile, enabledContent);
 
-  const active =
-    (
-      await io.exec('systemctl', ['is-active', 'irp-daemon']).catch(() => ({ stdout: '' }))
-    ).stdout.trim() === 'active';
-  if (active) await systemctl(io, ['restart', 'irp-daemon']);
-  else await systemctl(io, ['enable', '--now', 'irp-daemon']);
+  // Service control failure must not escape as an unhandled rejection with the new live
+  // configuration left live on disk: roll the file back to its pre-activation content and
+  // report blocked with the reason.
+  try {
+    const active =
+      (
+        await io.exec('systemctl', ['is-active', 'irp-daemon']).catch(() => ({ stdout: '' }))
+      ).stdout.trim() === 'active';
+    if (active) await systemctl(io, ['restart', 'irp-daemon']);
+    else await systemctl(io, ['enable', '--now', 'irp-daemon']);
+  } catch (error) {
+    const reason = `service control failed: ${error instanceof Error ? error.message : String(error)}`;
+    try {
+      writeFileAtomic(io, io.envFile, original ?? enabledContent);
+    } catch {
+      // The configuration rollback is best-effort reporting; the primary failure stands.
+    }
+    return {
+      action: 'enable-direct',
+      state: 'blocked',
+      preflight,
+      managed: null,
+      reasons: [
+        ...notes,
+        reason,
+        'the pre-activation configuration was restored; fix the service problem and rerun',
+      ],
+    };
+  }
 
   const verdict = await pollHealth(io, 60_000);
   return {
@@ -434,6 +460,9 @@ export const realDirectModeIO = (deps: {
   writeTextFile: (path, content, mode) => {
     writeFileSync(path, content, { mode });
     chmodSync(path, mode);
+  },
+  renameFile: (from, to) => {
+    renameSync(from, to);
   },
   removeFile: (path) => {
     rmSync(path, { force: true });

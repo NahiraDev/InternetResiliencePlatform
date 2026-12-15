@@ -102,6 +102,30 @@ describe('LinuxUplinkFailover', () => {
     }
   });
 
+  it('distinguishes destination death from uplink death: refused resets failures, unreachable is inconclusive', async () => {
+    let eth0: TcpProbeResult['outcome'] = 'timeout';
+    const { failover } = build({ results: { eth0: () => eth0 } });
+    await failover.measure();
+    await failover.measure();
+    expect(failover.measurementFor('eth0')?.reachable).toBe(false); // two timeouts: down
+
+    // Probe endpoint now refuses (RST): the far end answered, so the path works. This is
+    // destination-level evidence and must not accumulate consecutive successes.
+    eth0 = 'refused';
+    await failover.measure();
+    expect(failover.measurementFor('eth0')).toMatchObject({
+      reachable: true,
+      consecutiveSuccesses: 0,
+    });
+
+    // Kernel says no route to target through here: inconclusive, never a down transition.
+    eth0 = 'unreachable';
+    await failover.measure();
+    await failover.measure();
+    await failover.measure();
+    expect(failover.measurementFor('eth0')?.reachable).toBe(true);
+  });
+
   it('never concludes anything from a probe that could not run', async () => {
     const { failover } = build({ results: { eth0: () => 'unavailable' } });
     await failover.measure();

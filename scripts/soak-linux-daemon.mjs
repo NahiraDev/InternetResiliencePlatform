@@ -22,6 +22,7 @@
  * IRP_SOAK_REPORT (default ./soak-report.json), IRP_SOAK_DAEMON (path to a daemon entry point).
  */
 import { execFileSync, spawn } from 'node:child_process';
+import { connect } from 'node:net';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -404,6 +405,7 @@ try {
     const t0 = Date.now();
     await lab.failUpstream(from);
     try {
+      // Phase 1: detection → wake → route apply (owned route present on the new uplink).
       await until(
         `the default route to move to ${other}`,
         () => {
@@ -412,8 +414,30 @@ try {
         },
         FAILOVER_BUDGET_MS,
       );
+      entry.routeMovedMs = Date.now() - t0;
+      // Phase 2: the new default route actually carries traffic to the destination
+      // listener in the peer namespace (user-visible recovery, not route presence).
+      const reachable = () =>
+        new Promise((resolve) => {
+          const socket = connect(
+            { host: String(lab.destination), port: Number(lab.destinationPort) },
+            () => {
+              socket.destroy();
+              resolve(true);
+            },
+          );
+          socket.setTimeout(1_500);
+          socket.once('error', () => resolve(false));
+          socket.once('timeout', () => {
+            socket.destroy();
+            resolve(false);
+          });
+        });
+      await until(`real reachability via ${other}`, reachable, FAILOVER_BUDGET_MS);
       entry.failoverMs = Date.now() - t0;
-      log(`round ${round}: failed over in ${entry.failoverMs} ms`);
+      log(
+        `round ${round}: route moved in ${entry.routeMovedMs} ms, reachability restored in ${entry.failoverMs} ms`,
+      );
     } catch (error) {
       violate(`round ${round}: no failover to ${other}: ${error.message.split('\n')[0]}`);
       entry.failoverMs = null;
