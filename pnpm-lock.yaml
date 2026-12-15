@@ -180,6 +180,9 @@ importers:
       '@irp/dns':
         specifier: workspace:*
         version: link:../../packages/dns
+      '@irp/linux-client':
+        specifier: workspace:*
+        version: link:../../packages/linux-client
       '@irp/logger':
         specifier: workspace:*
         version: link:../../packages/logger

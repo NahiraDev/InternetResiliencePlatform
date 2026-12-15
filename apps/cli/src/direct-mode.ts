@@ -25,6 +25,7 @@
  */
 
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { detectHostNetwork } from '@irp/linux-client';
 import { release as osRelease } from 'node:os';
 
 export type DirectExec = (
@@ -111,135 +112,13 @@ export const MANAGED_KEYS = [
   'IRP_UPLINK_FAILOVER_PROBE_PORT',
 ] as const;
 
-const VIRTUAL_NAME_PREFIXES = ['docker', 'veth', 'br-', 'virbr', 'vmnet', 'vboxnet', 'tun', 'wg'];
-const VIRTUAL_KINDS = new Set(['veth', 'bridge', 'wireguard', 'tun', 'tap', 'bonding-master']);
-
-/** `ip -j link` output → physical interfaces (loopback/virtual/tunnel kinds excluded). */
-export const parseIpLinks = (json: string): { name: string; operstate: string }[] => {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(json);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  const out: { name: string; operstate: string }[] = [];
-  for (const entry of parsed as Record<string, unknown>[]) {
-    const name = typeof entry['ifname'] === 'string' ? entry['ifname'] : undefined;
-    if (!name || name === 'lo') continue;
-    const flags = Array.isArray(entry['flags']) ? entry['flags'].map(String) : [];
-    if (flags.includes('LOOPBACK')) continue;
-    const kind = (entry['linkinfo'] as Record<string, unknown> | undefined)?.['info_kind'];
-    if (typeof kind === 'string' && VIRTUAL_KINDS.has(kind)) continue;
-    if (VIRTUAL_NAME_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
-    out.push({
-      name,
-      operstate: typeof entry['operstate'] === 'string' ? entry['operstate'] : 'unknown',
-    });
-  }
-  return out;
-};
-
-/** `ip -j addr` output → IPv4 addresses per interface name. */
-export const parseIpAddrs = (json: string): Map<string, string[]> => {
-  const map = new Map<string, string[]>();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(json);
-  } catch {
-    return map;
-  }
-  if (!Array.isArray(parsed)) return map;
-  for (const entry of parsed as Record<string, unknown>[]) {
-    const name = typeof entry['ifname'] === 'string' ? entry['ifname'] : undefined;
-    if (!name) continue;
-    const list: string[] = [];
-    const addrs = entry['addr_info'];
-    if (Array.isArray(addrs)) {
-      for (const addr of addrs as Record<string, unknown>[]) {
-        if (addr['family'] === 'inet' && typeof addr['local'] === 'string')
-          list.push(addr['local']);
-      }
-    }
-    map.set(name, list);
-  }
-  return map;
-};
-
-/** `ip -j route show default` output → default routes. */
-export const parseDefaultRoutes = (json: string): DirectDefaultRoute[] => {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(json);
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(parsed)) return [];
-  const out: DirectDefaultRoute[] = [];
-  for (const entry of parsed as Record<string, unknown>[]) {
-    if (entry['dst'] !== 'default' || typeof entry['dev'] !== 'string') continue;
-    out.push({
-      dev: entry['dev'],
-      ...(typeof entry['gateway'] === 'string' ? { gateway: entry['gateway'] } : {}),
-      ...(typeof entry['metric'] === 'number' ? { metric: entry['metric'] } : {}),
-    });
-  }
-  return out.sort((a, b) => (a.metric ?? 0) - (b.metric ?? 0));
-};
-
-/** `resolvectl dns <link>` output — mirrors the daemon journal parser. */
-export const parseResolvectlDns = (stdout: string): string[] => {
-  const line = stdout.trim().split('\n').at(-1) ?? '';
-  const idx = line.indexOf(':');
-  const list = idx >= 0 ? line.slice(idx + 1) : line;
-  return list.split(/\s+/).filter((s) => /^[0-9a-fA-F:.]+(%\S+)?(#\S+)?$/.test(s));
-};
-
-/** `resolvectl dns <link>` for a link, or undefined when resolvectl is unavailable/fails. */
-const readLinkDns = async (
-  exec: DirectExec,
-  link: string,
-): Promise<readonly string[] | undefined> => {
-  try {
-    const { stdout } = await exec('resolvectl', ['dns', link]);
-    return parseResolvectlDns(stdout);
-  } catch {
-    return undefined;
-  }
-};
 
 /** Read-only host detection. Runs before anything is modified. */
 export const detectDirectPreflight = async (io: DirectModeIO): Promise<DirectPreflight> => {
-  const tryExec = async (file: string, args: readonly string[]): Promise<string | undefined> => {
-    try {
-      return (await io.exec(file, args)).stdout;
-    } catch {
-      return undefined;
-    }
-  };
+  const detection = await detectHostNetwork(io.exec);
   const osRelease = io.readTextFile('/etc/os-release') ?? '';
   const distroField = (key: string): string | undefined =>
     new RegExp(`^${key}=(.*)$`, 'm').exec(osRelease)?.[1]?.replace(/^"|"$/g, '');
-  const linkJson = await tryExec('ip', ['-j', 'link']);
-  const ipAvailable = linkJson !== undefined;
-  const links = parseIpLinks(linkJson ?? '[]');
-  const addrs = parseIpAddrs((await tryExec('ip', ['-j', 'addr'])) ?? '[]');
-  const interfaces: DirectInterface[] = links.map((link) => ({
-    name: link.name,
-    operstate: link.operstate,
-    ipv4: addrs.get(link.name) ?? [],
-  }));
-  const defaultRoutes = parseDefaultRoutes(
-    (await tryExec('ip', ['-j', 'route', 'show', 'default'])) ?? '[]',
-  );
-  const dnsByLink: Record<string, readonly string[]> = {};
-  for (const iface of interfaces) {
-    if (iface.operstate !== 'UP') continue;
-    const dns = await readLinkDns(io.exec, iface.name);
-    if (dns) dnsByLink[iface.name] = dns;
-  }
-  const isActive = async (unit: string): Promise<boolean> =>
-    (await tryExec('systemctl', ['is-active', unit]))?.trim() === 'active';
   const dnsProbeHost = 'deb.debian.org';
   const started = (io.now ?? Date.now)();
   let dnsOk: boolean;
@@ -257,14 +136,11 @@ export const detectDirectPreflight = async (io: DirectModeIO): Promise<DirectPre
     euid: io.euid,
     isRoot: io.euid === 0,
     systemdUnitPresent: io.unitCandidates.some((candidate) => io.fileExists(candidate)),
-    ipAvailable,
-    interfaces,
-    defaultRoutes,
-    routeManagers: {
-      networkManager: await isActive('NetworkManager.service'),
-      systemdNetworkd: await isActive('systemd-networkd.service'),
-    },
-    dnsByLink,
+    ipAvailable: detection.ipAvailable,
+    interfaces: detection.interfaces,
+    defaultRoutes: detection.defaultRoutes,
+    routeManagers: detection.routeManagers,
+    dnsByLink: detection.dnsByLink,
     dnsProbe: {
       host: dnsProbeHost,
       ok: dnsOk,

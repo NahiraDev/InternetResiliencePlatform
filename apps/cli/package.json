@@ -19,6 +19,7 @@
     "@irp/network": "workspace:*",
     "@irp/telemetry": "workspace:*",
     "@irp/dns": "workspace:*",
+    "@irp/linux-client": "workspace:*",
     "@irp/resilience-runtime": "workspace:*"
   },
   "devDependencies": {

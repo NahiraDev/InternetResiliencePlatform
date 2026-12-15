@@ -3,9 +3,6 @@ import {
   assessDirectHealth,
   disableDirectMode,
   enableDirectMode,
-  parseDefaultRoutes,
-  parseIpLinks,
-  parseResolvectlDns,
   type DirectExec,
   type DirectModeIO,
 } from './direct-mode.js';
@@ -113,44 +110,6 @@ const fakeIO = (
   };
   return { io, files, calls, state };
 };
-
-describe('Direct Mode parsers', () => {
-  it('keeps only physical interfaces from ip -j link', () => {
-    expect(
-      parseIpLinks(
-        linkJson([
-          { ifname: 'lo', flags: ['LOOPBACK'], operstate: 'UNKNOWN' },
-          { ifname: 'enp0s3', flags: ['BROADCAST'], operstate: 'UP' },
-          {
-            ifname: 'veth123',
-            flags: ['BROADCAST'],
-            operstate: 'UP',
-            linkinfo: { info_kind: 'veth' },
-          },
-          {
-            ifname: 'wg0',
-            flags: ['POINTOPOINT'],
-            operstate: 'UP',
-            linkinfo: { info_kind: 'wireguard' },
-          },
-        ]),
-      ),
-    ).toEqual([{ name: 'enp0s3', operstate: 'UP' }]);
-  });
-
-  it('sorts default routes by metric and parses resolvectl dns', () => {
-    expect(
-      parseDefaultRoutes(
-        JSON.stringify([
-          { dst: 'default', dev: 'wlan0', gateway: '192.168.2.1', metric: 600 },
-          { dst: 'default', dev: 'eth0', gateway: '192.168.1.1', metric: 100 },
-          { dst: '10.0.0.0/8', dev: 'eth0' },
-        ]),
-      ).map((r) => r.dev),
-    ).toEqual(['eth0', 'wlan0']);
-    expect(parseResolvectlDns('Link 2 (eth0): 1.1.1.1 8.8.8.8')).toEqual(['1.1.1.1', '8.8.8.8']);
-  });
-});
 
 describe('assessDirectHealth', () => {
   const base = {
