@@ -312,4 +312,143 @@ describe('disableDirectMode', () => {
     expect(files.has('/etc/irp/irp.env.irp-direct-backup')).toBe(false);
     expect(calls).toContainEqual(['systemctl', 'restart', 'irp-daemon']);
   });
+
+  it('confirms a failed service restart instead of claiming safe mode is live', async () => {
+    const harness = fakeIO();
+    await enableDirectMode(harness.io);
+    harness.state.daemonActive = true;
+    const exec = async (file: string, args: readonly string[]) => {
+      if (file === 'systemctl' && args[0] === 'restart')
+        throw new Error('daemon restart timed out');
+      return harness.io.exec(file, args);
+    };
+    const report = await disableDirectMode({ ...harness.io, exec });
+    expect(report.restored).toBe(true);
+    expect(report.reasons.join(' ')).toContain('service restart failed');
+    // The configuration was restored even though the restart failed.
+    expect(harness.files.get('/etc/irp/irp.env')).toContain('IRP_RUNTIME_MODE=safe');
+  });
+
+  it('restores packaged safe defaults when no backup exists and reports it', async () => {
+    const harness = fakeIO();
+    harness.files.set(
+      '/etc/irp/irp.env',
+      'IRP_RUNTIME_MODE=live\nIRP_ENABLE_LIVE_ROUTE_MUTATION=true\nIRP_CUSTOM_OPERATOR_KEY=keep-me\n',
+    );
+    const report = await disableDirectMode(harness.io);
+    expect(report.reasons.join(' ')).toContain('no pre-activation backup found');
+    const env = harness.files.get('/etc/irp/irp.env')!;
+    expect(env).toContain('IRP_RUNTIME_MODE=safe');
+    expect(env).not.toContain('IRP_RUNTIME_MODE=live');
+    expect(env).toContain('IRP_CUSTOM_OPERATOR_KEY=keep-me');
+  });
+
+  it('is idempotent: a second disable leaves the same restored configuration', async () => {
+    const { io, files } = fakeIO();
+    await enableDirectMode(io);
+    await disableDirectMode(io);
+    const once = files.get('/etc/irp/irp.env');
+    await disableDirectMode(io);
+    expect(files.get('/etc/irp/irp.env')).toBe(once);
+    expect(files.has('/etc/irp/irp.env.irp-direct-backup')).toBe(false);
+  });
+});
+
+describe('activation and restoration matrix', () => {
+  it('repeated activation is idempotent and never overwrites the original backup', async () => {
+    const { io, files, calls } = fakeIO();
+    const original = files.get('/etc/irp/irp.env');
+    await enableDirectMode(io);
+    const first = files.get('/etc/irp/irp.env');
+    await enableDirectMode(io);
+    const second = files.get('/etc/irp/irp.env');
+    expect(second).toBe(first);
+    expect(second!.match(/^IRP_RUNTIME_MODE=live$/gm)).toHaveLength(1);
+    expect(second!.match(/^# IRP Direct Mode/gm)).toHaveLength(1);
+    expect(files.get('/etc/irp/irp.env.irp-direct-backup')).toBe(original);
+    expect(files.has('/etc/irp/irp.env.tmp')).toBe(false);
+    expect(files.has('/etc/irp/irp.env.irp-direct-backup.tmp')).toBe(false);
+    expect(calls.filter((c) => c[0] === 'systemctl' && c[1] === 'enable')).toHaveLength(2);
+  });
+
+  it('restarts an already active daemon instead of re-enabling it', async () => {
+    const { io, calls } = fakeIO({ daemonActive: true });
+    await enableDirectMode(io);
+    expect(calls).toContainEqual(['systemctl', 'restart', 'irp-daemon']);
+    expect(calls).not.toContainEqual(['systemctl', 'enable', '--now', 'irp-daemon']);
+  });
+
+  it('a failed publish leaves the pre-activation env untouched and never touches the service', async () => {
+    const harness = fakeIO();
+    const before = harness.files.get('/etc/irp/irp.env');
+    const io: DirectModeIO = {
+      ...harness.io,
+      writeTextFile: (path, content, mode) => {
+        if (path === '/etc/irp/irp.env.tmp') throw new Error('read-only file system');
+        harness.io.writeTextFile(path, content, mode);
+      },
+    };
+    await expect(enableDirectMode(io)).rejects.toThrow('read-only file system');
+    expect(harness.files.get('/etc/irp/irp.env')).toBe(before);
+    expect(harness.calls.filter((c) => c[0] === 'systemctl' && c.includes('irp-daemon'))).toEqual(
+      [],
+    );
+  });
+
+  it('an interrupted activation leaves the live env intact and a rerun completes', async () => {
+    const harness = fakeIO();
+    const before = harness.files.get('/etc/irp/irp.env');
+    let failRename = true;
+    const io: DirectModeIO = {
+      ...harness.io,
+      renameFile: (from, to) => {
+        if (to === '/etc/irp/irp.env' && failRename) {
+          failRename = false;
+          throw new Error('power loss before rename');
+        }
+        harness.io.renameFile(from, to);
+      },
+    };
+    await expect(enableDirectMode(io)).rejects.toThrow('power loss before rename');
+    // The published env is still the complete pre-activation file; only a staged temp remains.
+    expect(harness.files.get('/etc/irp/irp.env')).toBe(before);
+    expect(harness.files.has('/etc/irp/irp.env.tmp')).toBe(true);
+    const report = await enableDirectMode(harness.io);
+    expect(report.state).toBe('healthy');
+    expect(harness.files.get('/etc/irp/irp.env')).toContain('IRP_RUNTIME_MODE=live');
+    expect(harness.files.has('/etc/irp/irp.env.tmp')).toBe(false);
+    expect(harness.files.get('/etc/irp/irp.env.irp-direct-backup')).toBe(before);
+  });
+
+  it('stages the backup atomically before replacing the env file', async () => {
+    const harness = fakeIO();
+    const renames: string[] = [];
+    const io: DirectModeIO = {
+      ...harness.io,
+      renameFile: (from, to) => {
+        renames.push(`${from}->${to}`);
+        harness.io.renameFile(from, to);
+      },
+    };
+    await enableDirectMode(io);
+    expect(renames).toEqual([
+      '/etc/irp/irp.env.irp-direct-backup.tmp->/etc/irp/irp.env.irp-direct-backup',
+      '/etc/irp/irp.env.tmp->/etc/irp/irp.env',
+    ]);
+  });
+
+  it('a failed backup write leaves no partial backup and does not publish live config', async () => {
+    const harness = fakeIO();
+    const before = harness.files.get('/etc/irp/irp.env');
+    const io: DirectModeIO = {
+      ...harness.io,
+      writeTextFile: (path, content, mode) => {
+        if (path === '/etc/irp/irp.env.irp-direct-backup.tmp') throw new Error('disk full');
+        harness.io.writeTextFile(path, content, mode);
+      },
+    };
+    await expect(enableDirectMode(io)).rejects.toThrow('disk full');
+    expect(harness.files.has('/etc/irp/irp.env.irp-direct-backup')).toBe(false);
+    expect(harness.files.get('/etc/irp/irp.env')).toBe(before);
+  });
 });
