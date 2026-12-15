@@ -8,7 +8,7 @@
  * not simulated.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseDestination } from '@irp/routing';
 import { authorizeLinuxHost, CAP_NET_ADMIN } from './linux-host-authorization.js';
 import {
@@ -284,6 +284,28 @@ describe('LinuxProductionRuntime wiring', () => {
     expect((await runtime.status()).scheduler).toMatchObject({ enabled: true, active: 0 });
     await runtime.setAutonomousMode(false);
     expect((await runtime.status()).scheduler).toBeUndefined();
+    await runtime.stop();
+  });
+
+  it('runs the one-shot autonomy cycle in live mode for a real execution mode', async () => {
+    const runtime = new LinuxProductionRuntime(new StubLinuxSystem(), {
+      enableLiveRouteMutation: false,
+      registerHostConnectivity: false,
+      registerStarlink: false,
+      scheduler: { cycleIntervalMs: 60_000, cooldownMs: 0, executionBudgetMs: 10_000 },
+    });
+    await runtime.start();
+    const cycle = vi.spyOn(runtime.runtime, 'cycle');
+    await runtime.setAutonomousMode(true);
+    const autonomyCall = cycle.mock.calls.find(([input]) =>
+      String((input as { correlationId?: unknown }).correlationId ?? '').includes(
+        'linux-production-autonomy',
+      ),
+    );
+    // The one-shot cycle must carry the same mode the scheduler uses; omitting it ran
+    // observe-only even in 'real' execution mode.
+    expect(autonomyCall?.[0]?.mode).toBe('live');
+    await runtime.setAutonomousMode(false);
     await runtime.stop();
   });
 

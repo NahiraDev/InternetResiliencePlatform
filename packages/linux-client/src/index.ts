@@ -366,7 +366,11 @@ export class LinuxProductionRuntime {
   async setAutonomousMode(enabled: boolean): Promise<void> {
     if (enabled && !this.autonomousMode) {
       const controller = new BoundedClosedLoopController(this.runtime);
+      // The one-shot autonomy cycle runs in the same mode the scheduler below uses;
+      // omitting it made the cycle observe-only (context default 'safe') even for a
+      // 'real' execution mode.
       this.lastAutonomyCycle = await controller.run({
+        mode: this.schedulerMode === 'real' ? 'live' : 'simulation',
         maxCycles: 1,
         stopWhenHealthy: true,
         correlationId: 'linux-production-autonomy',

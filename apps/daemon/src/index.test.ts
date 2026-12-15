@@ -115,6 +115,21 @@ describe('RuntimeDaemonHost bounded closed loop', () => {
     expect(options.intervalMs).toBeUndefined();
     expect(options.stopWhenHealthy).toBeUndefined();
     expect(options.signal).toBeInstanceOf(AbortSignal);
+    // The loop mode is always the host's effective mode — never undefined (which the
+    // controller would run as observe-only 'safe' even on a live-authorized host).
+    expect(options.mode).toBe(host.authorization.effectiveMode);
+  });
+
+  it('passes live effective mode to the closed loop on a live-authorized host', () => {
+    const host = createRuntimeDaemonHost();
+    (host as unknown as { authorization: HostAuthorization }).authorization = {
+      ...host.authorization,
+      effectiveMode: 'live',
+      liveActive: true,
+    };
+    expect(host.getClosedLoopOptions().mode).toBe('live');
+    process.env.IRP_LOOP_MAX_CYCLES = '2';
+    expect(host.getClosedLoopOptions().mode).toBe('live');
   });
 
   it('rejects out-of-range IRP_LOOP_MAX_CYCLES with a RangeError', () => {

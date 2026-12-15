@@ -474,7 +474,13 @@ export class RuntimeDaemonHost {
       intervalMsRaw === undefined &&
       stopWhenHealthyRaw === undefined
     )
-      return { signal: this.closedLoopAbortController.signal };
+      // The loop runs in the mode this host is actually authorized for — the same
+      // effective mode the scheduler uses. Omitting it made the loop observe-only
+      // (context default 'safe') even on a live-authorized host.
+      return {
+        mode: this.authorization.effectiveMode,
+        signal: this.closedLoopAbortController.signal,
+      };
     // Validate inputs. Out-of-range or invalid values fail closed by throwing —
     // the controller's own bound checks (`assertIntegerInRange`) already provide
     // the runtime guarantee; we mirror that for early validation.
@@ -496,6 +502,7 @@ export class RuntimeDaemonHost {
       );
     const stopWhenHealthy = stopWhenHealthyRaw === undefined ? true : stopWhenHealthyRaw === '1';
     return {
+      mode: this.authorization.effectiveMode,
       maxCycles,
       intervalMs,
       stopWhenHealthy,
