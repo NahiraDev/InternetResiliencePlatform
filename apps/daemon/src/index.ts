@@ -139,6 +139,7 @@ export class RuntimeDaemonHost {
       engine: this.dns,
       getActiveProviderId: () => this.dns.status().activeProviderId,
       applyProvider: async (provider: { id: string }) => this.applyDnsProvider(provider.id),
+      verifyActiveServers: async (providerId: string) => this.verifyDnsServers(providerId),
     },
     ...(configuredDestination
       ? { destination: parseDestination(configuredDestination.hostname) }
@@ -674,7 +675,31 @@ export class RuntimeDaemonHost {
       timeout: 5_000,
       maxBuffer: 64 * 1024,
     });
+    // The command succeeding is not the change landing: read the link's resolvers back
+    // and refuse to report the switch until they match the provider's endpoints.
+    const readback = await this.dnsJournal.readServers(interfaceName);
+    if (readback.length !== servers.length || !servers.every((server) => readback.includes(server)))
+      throw new Error(
+        `DNS readback for ${interfaceName} (${readback.join(', ') || 'none'}) does not match provider ${providerId} endpoints (${servers.join(', ')})`,
+      );
     this.dns.selectProvider(providerId);
+  }
+
+  /**
+   * DNS postcondition for the canonical adapter: the active link's resolvers, read back
+   * from `resolvectl`, are exactly the named provider's IPv4 endpoints.
+   */
+  private async verifyDnsServers(providerId: string): Promise<boolean> {
+    const provider = this.dnsProviders.find((candidate) => candidate.id === providerId);
+    if (!provider || process.platform !== 'linux') return false;
+    const interfaceName = this.connectivity.getActiveSource()?.interfaceName;
+    if (!interfaceName) return false;
+    const expected = provider.metadata().endpoints.ipv4;
+    if (expected.length === 0) return false;
+    const readback = await this.dnsJournal.readServers(interfaceName);
+    return (
+      readback.length === expected.length && expected.every((server) => readback.includes(server))
+    );
   }
 
   /**
