@@ -26,6 +26,7 @@
     { "file": "packages/resilience-runtime/tests/gateway-registry-plane.test.ts", "minTests": 65 },
     { "file": "packages/resilience-runtime/tests/gateway-restart-and-status.test.ts", "minTests": 4 },
     { "file": "packages/resilience-runtime/tests/gateway-uplink-selection.test.ts", "minTests": 5 },
+    { "file": "packages/resilience-runtime/tests/gateway-usage-metering.test.ts", "minTests": 12 },
     { "file": "packages/resilience-runtime/tests/phase-89-gateway-regression.test.ts", "minTests": 4 }
   ]
 }

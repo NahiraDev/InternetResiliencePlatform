@@ -493,6 +493,25 @@ try {
     if (last.fds > warm.fds + 8)
       violate(`pid ${pid}: file descriptors grew ${warm.fds} -> ${last.fds}`);
   }
+  // Capacity state snapshot before teardown deletes the state dir: durable-store
+  // configuration and session counts as the packaged daemon itself reports them. Zero
+  // sessions is expected — provisioning needs a real authorized provider (#463).
+  try {
+    report.capacity = await controlRequest(
+      env.IRP_CONTROL_SOCKET,
+      'GET',
+      '/v1/capacity',
+      undefined,
+      10_000,
+    );
+  } catch (error) {
+    report.capacity = { unavailable: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    report.stateFiles = readdirSync(join(dir, 'state')).sort();
+  } catch {
+    report.stateFiles = [];
+  }
   report.passed = violations.length === 0;
   writeFileSync(reportPath, JSON.stringify(report, null, 2));
   log(`report: ${reportPath}`);

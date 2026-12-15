@@ -233,6 +233,12 @@ jobs:
           echo "### Gateway E2E WireGuard implementation: \`$impl\`" >> "$GITHUB_STEP_SUMMARY"
           if [ "$impl" != kernel ]; then
             echo "Userspace WireGuard only: this run is **not** kernel WireGuard validation." >> "$GITHUB_STEP_SUMMARY"
+            # A green required job on main must mean kernel validation happened; the
+            # userspace fallback remains available to PR runs as labelled test evidence.
+            if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+              echo "::error::Gateway E2E on main must validate kernel WireGuard; the userspace fallback is not kernel evidence."
+              exit 1
+            fi
           fi
 
       - name: Setup pnpm
