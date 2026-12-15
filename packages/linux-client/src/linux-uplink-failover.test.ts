@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { TcpProbeResult } from './linux-destination-probe.js';
-import { LinuxUplinkFailover } from './linux-uplink-failover.js';
+import {
+  DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
+  DEFAULT_UPLINK_PROBE_INTERVAL_MS,
+  LinuxUplinkFailover,
+} from './linux-uplink-failover.js';
 import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
 
 type Route = { dev: string; gateway: string; metric: number; protocol?: string };
@@ -37,6 +41,11 @@ function build(opts: {
 }
 
 describe('LinuxUplinkFailover', () => {
+  it('scopes its default probe timeout below the probe interval', () => {
+    expect(DEFAULT_FAILOVER_PROBE_TIMEOUT_MS).toBe(900);
+    expect(DEFAULT_FAILOVER_PROBE_TIMEOUT_MS).toBeLessThan(DEFAULT_UPLINK_PROBE_INTERVAL_MS);
+  });
+
   it('needs two distinct, valid uplinks and an IPv4 probe target', () => {
     const base = { probeHost: '203.0.113.10', probePort: 443 };
     expect(() => new LinuxUplinkFailover({ ...base, uplinks: ['eth0'] })).toThrow(RangeError);
