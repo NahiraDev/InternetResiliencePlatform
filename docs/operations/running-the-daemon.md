@@ -175,7 +175,7 @@ sudo irp capacity rollback <id> # POST /v1/capacity/rollback
 sudo irp capacity recover       # POST /v1/capacity/recovery
 ```
 
-Reads work in any mode. `release`, `rollback` and `recover` are refused with HTTP 403 unless the daemon is running and live-authorized, and with HTTP 409 while another release/rollback/recovery is already operating on the same session. `release` stops metering and frees the provider allocation but deliberately leaves the tunnel and route in place; `rollback` removes the route (before the tunnel), tears the tunnel down and verifies the cleanup, and never re-releases a provider resource that a prior release already confirmed released. Session summaries never include credentials, raw tunnel configuration or fencing tokens. With no real authorized capacity source (#463) these commands report zero sessions.
+Reads work in any mode. `release`, `rollback` and `recover` are refused with HTTP 409 while the daemon is not running, with HTTP 403 while it is running but not live-authorized, and with HTTP 409 while another provisioning/release/rollback/recovery operation is already operating on the same session. `release` stops metering and frees the provider allocation but deliberately leaves the tunnel and route in place; `rollback` removes the route (before the tunnel), tears the tunnel down and verifies the cleanup, and never re-releases a provider resource that a prior release already confirmed released. Session summaries never include credentials, raw tunnel configuration or fencing tokens. With no real authorized capacity source (#463) these commands report zero sessions.
 
 ## Safety
 

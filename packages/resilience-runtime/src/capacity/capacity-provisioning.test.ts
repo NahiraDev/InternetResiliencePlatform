@@ -1411,6 +1411,63 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
     expect(counts.establish).toBe(1);
   });
 
+  it('refuses operator rollback, release and recovery while provisioning is in flight, then allows rollback after it settles', async () => {
+    const gate = deferred<{ success: boolean; tunnelId: string }>();
+    const { service, counts } = makeHarness(() => gate.promise);
+
+    const pending = service.provisionAndWait(request('corr-op-race'), 5_000);
+    await flushMicrotasks();
+    expect(counts.establish).toBe(1);
+
+    const inFlight = await service.getSessionByCorrelationId('corr-op-race', 'tenant-1', 'plan-1');
+    expect(inFlight).toBeDefined();
+    const sessionId = inFlight!.sessionId;
+
+    // Provisioning holds the per-session operation slot from before the session is first
+    // persisted, so operator operations conflict instead of racing its transitions.
+    await expect(service.rollbackProvisioning(sessionId)).rejects.toThrow(
+      /already has provisioning in progress/,
+    );
+    await expect(service.release(sessionId)).rejects.toThrow(
+      /already has provisioning in progress/,
+    );
+    await expect(service.recoverActiveSessions()).rejects.toThrow(/another capacity operation/);
+
+    gate.resolve({ success: true, tunnelId: 'tunnel-1' });
+    const done = await pending;
+    expect(done.sessionId).toBe(sessionId);
+    expect(done.state).toBe('ACTIVE');
+
+    // Once provisioning settles, the slot is free and operator rollback proceeds.
+    const rollback = await service.rollbackProvisioning(sessionId);
+    expect(rollback.success).toBe(true);
+    expect((await service.getSession(sessionId))?.state).toBe('FAILED');
+  });
+
+  it('fails provisioning closed while recovery is in progress instead of racing it', async () => {
+    const { service, counts } = makeHarness();
+    const internals = service as unknown as { recoveryInProgress: boolean };
+    internals.recoveryInProgress = true;
+    try {
+      await expect(
+        service.provisionAndWait(request('corr-during-recovery'), 5_000),
+      ).rejects.toThrow(/recovery is in progress/);
+    } finally {
+      internals.recoveryInProgress = false;
+    }
+
+    // Nothing was acquired, established or persisted for the refused attempt.
+    expect(counts.acquire).toBe(0);
+    expect(counts.establish).toBe(0);
+    expect(
+      await service.getSessionByCorrelationId('corr-during-recovery', 'tenant-1', 'plan-1'),
+    ).toBeUndefined();
+
+    // Provisioning works again once recovery finishes.
+    const session = await service.provisionAndWait(request('corr-during-recovery'), 5_000);
+    expect(session.state).toBe('ACTIVE');
+  });
+
   it('cleans up after a late failure without stale entries and lets a retry start fresh', async () => {
     const gate = deferred<{ success: boolean; tunnelId: string }>();
     let establishCalls = 0;

@@ -119,7 +119,7 @@ sudo irp capacity recover
 Semantics, stated exactly:
 
 - `status`, `list` and `show` are read-only and work in any mode.
-- `release`, `rollback` and `recover` require the daemon to be running **and** live-authorized; otherwise they are refused (HTTP 403) instead of pretending to act.
+- `release`, `rollback` and `recover` require the daemon to be running **and** live-authorized: a non-running daemon refuses them with HTTP 409, a running daemon that is not live-authorized with HTTP 403, instead of pretending to act.
 - `release` stops metering, requires and records a confirmed provider release, verifies the allocation release and transitions the session to `RELEASED`. It deliberately **does not** remove the tunnel or route; the result says so and names `rollback` for network cleanup.
 - `rollback` removes the route (before the tunnel), tears the tunnel down, releases the provider allocation and verifies the outcome. For a session already `RELEASED` by `release`, it performs only the remaining network cleanup and never releases the provider resource a second time.
 - `recover` reconciles persisted active or interrupted sessions; overlapping operations on the same session are serialized by the capacity service and reported as conflicts (HTTP 409).

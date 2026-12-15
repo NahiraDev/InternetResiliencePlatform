@@ -379,7 +379,13 @@ export class CapacityProvisioningService {
   private readonly pendingProvisioning = new Map<string, Promise<ProvisioningSession>>();
   /** Completed sessions keyed by the canonical idempotency key (`prov-${correlationId}`). */
   private readonly completedProvisioning = new Map<string, ProvisioningSession>();
-  /** Serializes destructive session operations (release/rollback) and operator recovery. */
+  /**
+   * Serializes every mutating operation on a session — provisioning itself, operator
+   * release/rollback, and operator recovery (via `recoveryInProgress`). Registration is
+   * synchronous (check-then-set with no awaits between), so an operation that registers
+   * first always wins and later operations fail with a conflict instead of racing the
+   * winner's last-write-wins persistence.
+   */
   private readonly sessionOperations = new Map<string, string>();
   private recoveryInProgress = false;
 
@@ -394,13 +400,13 @@ export class CapacityProvisioningService {
   ): Promise<T> {
     if (this.recoveryInProgress) {
       throw new Error(
-        `capacity recovery is in progress; cannot ${operation} session ${sessionId} until it finishes`,
+        `capacity recovery is in progress; ${operation} for session ${sessionId} cannot start until it finishes`,
       );
     }
     const active = this.sessionOperations.get(sessionId);
     if (active) {
       throw new Error(
-        `capacity session ${sessionId} already has ${active} in progress; cannot ${operation} until it finishes`,
+        `capacity session ${sessionId} already has ${active} in progress; cannot start ${operation} until it finishes`,
       );
     }
     this.sessionOperations.set(sessionId, operation);
@@ -540,27 +546,39 @@ export class CapacityProvisioningService {
         : {}),
     };
 
-    await this.deps.sessionStore.put(session);
-    this.activeSessions.set(sessionId, session);
+    // Provisioning itself registers in the per-session serialization BEFORE the session is
+    // first persisted, so an operator release/rollback/recovery can never observe an
+    // unguarded REQUESTED session and transition it underneath the still-running
+    // provisioning (which would resurrect the session or leak its tunnel/allocation via
+    // last-write-wins persistence). While provisioning is registered, operator operations
+    // on this session fail with a conflict; provisioning likewise fails closed while a
+    // recovery is in progress, before anything is persisted.
+    return this.withSessionOperation(sessionId, 'provisioning', async () => {
+      await this.deps.sessionStore.put(session);
+      this.activeSessions.set(sessionId, session);
 
-    try {
-      await this.executeProvisioning(session, request, fencingToken);
-    } catch (error) {
-      await this.handleFailure(session, error instanceof Error ? error : new Error(String(error)));
-      throw error;
-    }
+      try {
+        await this.executeProvisioning(session, request, fencingToken);
+      } catch (error) {
+        await this.handleFailure(
+          session,
+          error instanceof Error ? error : new Error(String(error)),
+        );
+        throw error;
+      }
 
-    const result = await this.deps.sessionStore.get(sessionId);
-    if (!result) throw new Error('session was not persisted after provisioning');
+      const result = await this.deps.sessionStore.get(sessionId);
+      if (!result) throw new Error('session was not persisted after provisioning');
 
-    // Store the completed session under the same canonical idempotency key used for the
-    // completed-result lookup in `provisionAndWait`/`provision`, so a sequential retry
-    // returns this session instead of starting a duplicate allocation and tunnel.
-    if (result.state === 'ACTIVE' || result.state === 'FAILED') {
-      this.completedProvisioning.set(idempotencyKey, result);
-    }
+      // Store the completed session under the same canonical idempotency key used for the
+      // completed-result lookup in `provisionAndWait`/`provision`, so a sequential retry
+      // returns this session instead of starting a duplicate allocation and tunnel.
+      if (result.state === 'ACTIVE' || result.state === 'FAILED') {
+        this.completedProvisioning.set(idempotencyKey, result);
+      }
 
-    return result;
+      return result;
+    });
   }
 
   /**

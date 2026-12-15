@@ -658,4 +658,64 @@ describe('RuntimeDaemonHost capacity control', () => {
       failures: ['route-rollback-failed:tunnel-1'],
     });
   });
+
+  it('does not mask committed mutations when post-mutation reads or the audit sink fail', async () => {
+    const host = createRuntimeDaemonHost();
+    host.lifecycle = 'running';
+    (host as unknown as { authorization: HostAuthorization }).authorization = {
+      ...host.authorization,
+      effectiveMode: 'live',
+      liveActive: true,
+    };
+    const service = host.capacityIntegration.service;
+    const port = host.controlPort();
+    const active = capacitySession();
+
+    // Release commits; the follow-up read and the audit emit both fail. The caller still
+    // receives the committed release outcome (grounded in the pre-release read), in-band.
+    vi.spyOn(service, 'getSession')
+      .mockResolvedValueOnce(active)
+      .mockRejectedValueOnce(new Error('session store unavailable'));
+    vi.spyOn(service, 'release').mockResolvedValue(undefined);
+    vi.spyOn(host.runtime.events, 'emit').mockRejectedValue(new Error('audit sink unavailable'));
+    const releaseResult = (await port.capacityRelease('prov-1')) as Record<string, unknown>;
+    expect(releaseResult).toMatchObject({
+      sessionId: 'prov-1',
+      released: true,
+      state: 'RELEASED',
+      networkCleanupRequired: true,
+      session: null,
+    });
+    expect(String(releaseResult.sessionReadError)).toContain('session store unavailable');
+
+    // Rollback commits; verification throws. Verified stays false (never claimed) with
+    // the reason named, and the session summary is still reported.
+    vi.spyOn(service, 'getSession')
+      .mockResolvedValueOnce(active)
+      .mockResolvedValueOnce({
+        ...active,
+        state: 'FAILED',
+        rollbackResult: { success: true, failures: [] },
+      } as ProvisioningSession);
+    vi.spyOn(service, 'rollbackProvisioning').mockResolvedValue({ success: true, failures: [] });
+    vi.spyOn(service, 'verifyRollback').mockRejectedValue(
+      new Error('allocation store unavailable'),
+    );
+    const rollbackResult = (await port.capacityRollback('prov-1')) as Record<string, unknown>;
+    expect(rollbackResult).toMatchObject({
+      sessionId: 'prov-1',
+      success: true,
+      verified: false,
+      failures: [],
+    });
+    expect(String(rollbackResult.verificationError)).toContain('allocation store unavailable');
+    expect(rollbackResult.session).toMatchObject({ sessionId: 'prov-1', state: 'FAILED' });
+
+    // Recovery commits; only the audit emit fails. The report is returned unchanged.
+    vi.spyOn(service, 'recoverActiveSessions').mockResolvedValue([
+      { sessionId: 'prov-1', outcome: 'recovered', reason: 'reconciled' },
+    ]);
+    const recovery = (await port.capacityRecover()) as Record<string, unknown>;
+    expect(recovery).toMatchObject({ total: 1, recovered: 1, failed: 0 });
+  });
 });

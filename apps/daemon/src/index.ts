@@ -47,6 +47,7 @@ import {
   type RuntimeContext,
   type RuntimeSchedulerConfig,
   type CapacityRecoveryReport,
+  type ProvisioningSession,
 } from '@irp/resilience-runtime';
 import {
   NetworkSecurityProtectionEngine,
@@ -1101,37 +1102,70 @@ export class RuntimeDaemonHost {
     return summarizeCapacitySession(session);
   }
 
+  /**
+   * Emits a capacity audit event without ever masking the mutation it describes: if the
+   * event sink fails after the destructive operation has already committed, the operator
+   * still receives the committed outcome instead of a raw 500.
+   */
+  private async emitCapacityEvent(
+    event: string,
+    payload: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    try {
+      await this.runtime.events.emit(event, payload);
+    } catch {
+      // The mutation result returned to the caller carries the outcome; a lost audit
+      // event must not turn a committed cleanup into a reported failure.
+    }
+  }
+
   private async capacityRelease(sessionId: string) {
     this.assertCapacityMutationAuthorized();
     const service = this.capacityIntegration.service;
-    if (!(await service.getSession(sessionId))) throw this.capacitySessionNotFound(sessionId);
+    const before = await service.getSession(sessionId);
+    if (!before) throw this.capacitySessionNotFound(sessionId);
     try {
       await service.release(sessionId);
     } catch (error) {
       const mapped = this.mapCapacityOperationError(error);
-      await this.runtime.events
-        .emit('daemon.capacity-release-failed', { sessionId, error: mapped.message })
-        .catch(() => undefined);
+      await this.emitCapacityEvent('daemon.capacity-release-failed', {
+        sessionId,
+        error: mapped.message,
+      });
       throw mapped;
     }
-    const updated = await service.getSession(sessionId);
-    if (!updated) throw this.capacitySessionNotFound(sessionId);
+    // The release has committed (`release()` resolves only on RELEASED, or when the
+    // session was already RELEASED). A post-mutation read failure is reported in-band
+    // instead of masking that committed outcome as a 500; the pre-release read still
+    // grounds the network-cleanup answer.
+    let updated: ProvisioningSession | undefined;
+    let sessionReadError: string | undefined;
+    try {
+      updated = await service.getSession(sessionId);
+      if (!updated) sessionReadError = `capacity session ${sessionId} not found after release`;
+    } catch (error) {
+      sessionReadError = error instanceof Error ? error.message : String(error);
+    }
+    const basis = updated ?? before;
     const networkCleanupRequired =
-      updated.tunnelId !== undefined && updated.rollbackResult?.success !== true;
+      basis.tunnelId !== undefined && basis.rollbackResult?.success !== true;
+    const state = updated?.state ?? 'RELEASED';
     const result = {
       sessionId,
-      released: updated.state === 'RELEASED',
-      state: updated.state,
+      released: true,
+      state,
       networkCleanupRequired,
       note: networkCleanupRequired
         ? 'provider allocation released; capacity release does not remove the tunnel or route (use capacity rollback for network cleanup)'
         : 'provider allocation released',
-      session: summarizeCapacitySession(updated),
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
+      session: updated ? summarizeCapacitySession(updated) : null,
     };
-    await this.runtime.events.emit('daemon.capacity-release', {
+    await this.emitCapacityEvent('daemon.capacity-release', {
       sessionId,
-      state: updated.state,
+      state,
       networkCleanupRequired,
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
     });
     return result;
   }
@@ -1146,19 +1180,40 @@ export class RuntimeDaemonHost {
     } catch (error) {
       throw this.mapCapacityOperationError(error);
     }
-    const verified = await service.verifyRollback(sessionId);
-    const updated = await service.getSession(sessionId);
-    await this.runtime.events.emit('daemon.capacity-rollback', {
+    // The rollback attempt has committed its outcome. Verification and the post-mutation
+    // read are reported in-band: a store failure there must not surface as a raw 500 that
+    // makes completed cleanup look failed, and an unconfirmable verification stays
+    // `verified: false` (the CLI therefore still exits non-zero) with the reason named.
+    let verified = false;
+    let verificationError: string | undefined;
+    try {
+      verified = await service.verifyRollback(sessionId);
+    } catch (error) {
+      verificationError = error instanceof Error ? error.message : String(error);
+    }
+    let updated: ProvisioningSession | undefined;
+    let sessionReadError: string | undefined;
+    try {
+      updated = await service.getSession(sessionId);
+      if (!updated) sessionReadError = `capacity session ${sessionId} not found after rollback`;
+    } catch (error) {
+      sessionReadError = error instanceof Error ? error.message : String(error);
+    }
+    await this.emitCapacityEvent('daemon.capacity-rollback', {
       sessionId,
       success: rollback.success,
       verified,
       failures: [...rollback.failures],
+      ...(verificationError !== undefined ? { verificationError } : {}),
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
     });
     return {
       sessionId,
       success: rollback.success,
       verified,
       failures: [...rollback.failures],
+      ...(verificationError !== undefined ? { verificationError } : {}),
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
       session: updated ? summarizeCapacitySession(updated) : null,
     };
   }
@@ -1174,7 +1229,7 @@ export class RuntimeDaemonHost {
     const counts = { recovered: 0, released: 0, failed: 0, skipped: 0 };
     for (const report of reports) counts[report.outcome] += 1;
     const result = { total: reports.length, ...counts, reports };
-    await this.runtime.events.emit('daemon.capacity-recovery', result);
+    await this.emitCapacityEvent('daemon.capacity-recovery', result);
     return result;
   }
 
