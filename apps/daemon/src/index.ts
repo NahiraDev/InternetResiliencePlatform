@@ -168,8 +168,13 @@ export class RuntimeDaemonHost {
                 uplinkFailover: {
                   ...this.networking.uplinkFailover,
                   startProbing: true,
+                  // Synchronous availability answer: the transition stays pending in the
+                  // failover owner until this scheduler exists and accepts the wake.
                   onActiveUplinkDown: () => {
-                    void this.scheduler?.wake();
+                    const scheduler = this.scheduler;
+                    if (!scheduler) return false;
+                    void scheduler.wake();
+                    return true;
                   },
                 },
               }

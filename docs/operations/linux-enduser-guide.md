@@ -63,7 +63,7 @@ sudo irp status
 
 The result is printed as JSON with `state` one of `healthy`, `degraded`, `blocked` or `no-upstream`, plus the exact reasons. Exit code is non-zero unless `healthy`. With one physical connection there is no failover to claim — the daemon monitors it and recovers what it safely can; with two, a dedicated 1-second interface-bound probe loop detects a dead active uplink and wakes the scheduler immediately instead of waiting for the 30-second cycle, and the route change still goes through the canonical verified transaction. Session continuity across a failover is **not** guaranteed: existing TCP/UDP flows through the old default route are interrupted by the route change; new connections use the new uplink.
 
-Undo at any time (restores the pre-activation configuration lines only, restarts in safe mode):
+Undo at any time (restores the pre-activation configuration lines verbatim — whatever they were before activation — and restarts the service in that configuration if it is running):
 
 ```bash
 sudo irp disable --direct

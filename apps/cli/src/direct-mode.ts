@@ -24,7 +24,15 @@
  * without touching a real machine.
  */
 
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { detectHostNetwork } from '@irp/linux-client';
 import { release as osRelease } from 'node:os';
 
@@ -94,6 +102,8 @@ export interface DirectModeIO {
   readonly writeTextFile: (path: string, content: string, mode: number) => void;
   readonly renameFile: (from: string, to: string) => void;
   readonly removeFile: (path: string) => void;
+  /** Permission bits of an existing file, or undefined when it cannot be stat'ed. */
+  readonly fileMode?: (path: string) => number | undefined;
   readonly envFile: string;
   readonly backupFile: string;
   readonly unitCandidates: readonly string[];
@@ -247,12 +257,15 @@ const buildManagedBlock = (
 };
 
 const writeFileAtomic = (io: DirectModeIO, path: string, content: string): void => {
-  // Stage beside the target (0600) and rename over it: rename is atomic on the same
+  // Stage beside the target and rename over it: rename is atomic on the same
   // filesystem, so a crash mid-write leaves either the complete old or the complete new
-  // configuration — never a truncated env file. The staged file carries nothing secret,
-  // but 0600-until-publish is free; callers chmod after rename via the write mode on the
-  // target path in real IO (rename preserves the staged inode's mode, set here).
-  io.writeTextFile(`${path}.tmp`, content, 0o644);
+  // configuration — never a truncated env file. Rename preserves the staged inode's
+  // mode, so the staged file gets the *tighter* of the target's existing bits and 0600:
+  // publishing can never loosen a file the operator kept private (irp.env retains
+  // arbitrary operator lines verbatim and may contain secrets).
+  const existing = io.fileMode?.(path);
+  const mode = existing === undefined ? 0o600 : existing & 0o600;
+  io.writeTextFile(`${path}.tmp`, content, mode);
   io.renameFile(`${path}.tmp`, path);
 };
 
@@ -369,21 +382,26 @@ export const enableDirectMode = async (
     else await systemctl(io, ['enable', '--now', 'irp-daemon']);
   } catch (error) {
     const reason = `service control failed: ${error instanceof Error ? error.message : String(error)}`;
+    // Roll the file back to its exact pre-activation state. With no pre-existing env
+    // file that means removing the file activation created — never rewriting the new
+    // live content back. Only claim restoration when the rollback actually succeeded.
+    let rollbackNote: string;
     try {
-      writeFileAtomic(io, io.envFile, original ?? enabledContent);
-    } catch {
-      // The configuration rollback is best-effort reporting; the primary failure stands.
+      if (original === undefined) io.removeFile(io.envFile);
+      else writeFileAtomic(io, io.envFile, original);
+      rollbackNote =
+        'the pre-activation configuration was restored; fix the service problem and rerun';
+    } catch (rollbackError) {
+      rollbackNote = `configuration rollback FAILED (${
+        rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+      }); the new live configuration remains on disk — run 'irp disable --direct' to restore safe defaults`;
     }
     return {
       action: 'enable-direct',
       state: 'blocked',
       preflight,
       managed: null,
-      reasons: [
-        ...notes,
-        reason,
-        'the pre-activation configuration was restored; fix the service problem and rerun',
-      ],
+      reasons: [...notes, reason, rollbackNote],
     };
   }
 
@@ -463,6 +481,13 @@ export const realDirectModeIO = (deps: {
   },
   renameFile: (from, to) => {
     renameSync(from, to);
+  },
+  fileMode: (path) => {
+    try {
+      return statSync(path).mode & 0o777;
+    } catch {
+      return undefined;
+    }
   },
   removeFile: (path) => {
     rmSync(path, { force: true });

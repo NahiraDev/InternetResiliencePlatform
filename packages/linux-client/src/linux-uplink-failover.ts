@@ -128,8 +128,11 @@ export interface LinuxUplinkFailoverOptions {
    * Called when the active uplink transitions reachable → down while another uplink is
    * currently reachable. Hosts use it to wake the canonical scheduler immediately; the
    * failover itself still happens only through a runtime cycle (no second executor).
+   * May return/resolve a boolean: `false` means the wake was not delivered (e.g. no
+   * scheduler yet) and the transition stays pending so it re-fires on a later tick
+   * instead of being silently consumed. Boolean-less callbacks count as delivered.
    */
-  readonly onActiveUplinkDown?: () => void;
+  readonly onActiveUplinkDown?: () => boolean | void | Promise<boolean | void>;
 }
 
 interface KernelDefaultRoute {
@@ -260,6 +263,7 @@ export class LinuxUplinkFailover {
   }
 
   private async measureAndNotify(): Promise<void> {
+    if (!this.probeTimer) return; // stopped while a measurement was in flight
     await this.measure();
     this.defaults = await this.readDefaults();
     this.updateActiveRoute(this.defaults);
@@ -270,17 +274,24 @@ export class LinuxUplinkFailover {
     }
     const reachableNow = this.states.get(active)?.reachable;
     const wasReachable = this.lastActiveReachable;
-    this.lastActiveReachable = reachableNow;
-    if (wasReachable !== true || reachableNow !== false) return;
+    if (wasReachable !== true || reachableNow !== false) {
+      this.lastActiveReachable = reachableNow;
+      return;
+    }
     const alternative = this.options.uplinks.find(
       (name) => name !== active && this.states.get(name)?.reachable === true,
     );
-    if (!alternative) return;
+    if (!alternative) return; // nothing to fail over to; stay pending if it appears
+    // Consume the transition only once the wake is actually delivered. A dropped wake
+    // (no scheduler yet, callback failure) leaves the transition pending so the next
+    // tick re-fires it instead of silently degrading to the 30 s scheduler cadence.
+    let delivered: boolean;
     try {
-      this.options.onActiveUplinkDown?.();
+      delivered = (await this.options.onActiveUplinkDown?.()) !== false;
     } catch {
-      // A wake callback failure must never take the probe loop down with it.
+      delivered = false;
     }
+    if (delivered) this.lastActiveReachable = false;
   }
 
   /** Probes every uplink on its own path and updates the debounced reachability state. */

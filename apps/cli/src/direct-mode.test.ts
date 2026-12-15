@@ -27,6 +27,7 @@ const fakeIO = (
   );
   files.set('/usr/lib/systemd/system/irp-daemon.service', '[Unit]\n');
   const calls: string[][] = [];
+  const modes = new Map<string, number>();
   const state = { daemonActive: overrides.daemonActive ?? false };
   const links = overrides.links ?? [
     { ifname: 'lo', flags: ['LOOPBACK'], operstate: 'UNKNOWN' },
@@ -91,15 +92,19 @@ const fakeIO = (
     euid: overrides.euid ?? 0,
     readTextFile: (path) => files.get(path),
     fileExists: (path) => files.has(path),
-    writeTextFile: (path, content) => {
+    writeTextFile: (path, content, mode) => {
       files.set(path, content);
+      modes.set(path, mode);
     },
     renameFile: (from, to) => {
       const content = files.get(from);
       if (content === undefined) throw new Error(`rename source missing: ${from}`);
       files.set(to, content);
       files.delete(from);
+      const stagedMode = modes.get(from);
+      if (stagedMode !== undefined) modes.set(to, stagedMode);
     },
+    fileMode: (path) => modes.get(path),
     removeFile: (path) => {
       files.delete(path);
     },
@@ -114,7 +119,7 @@ const fakeIO = (
     sleep: async () => undefined,
     now: () => 1_000,
   };
-  return { io, files, calls, state };
+  return { io, files, calls, state, modes };
 };
 
 describe('assessDirectHealth', () => {
@@ -231,6 +236,65 @@ describe('enableDirectMode', () => {
     expect(withoutProbe.files.get('/etc/irp/irp.env')).not.toContain(
       'IRP_UPLINK_FAILOVER_ENABLED=1',
     );
+  });
+});
+
+describe('env file publishing', () => {
+  it('publishes with at most 0600 even when the existing file was 0644', async () => {
+    const { io, files, modes } = fakeIO();
+    modes.set('/etc/irp/irp.env', 0o644);
+    await enableDirectMode(io);
+    expect(modes.get('/etc/irp/irp.env')).toBe(0o600);
+    expect(files.get('/etc/irp/irp.env')).toContain('IRP_RUNTIME_MODE=live');
+  });
+});
+
+describe('enable failure rollback', () => {
+  const failingSystemctlIO = () => {
+    const harness = fakeIO();
+    const exec = async (file: string, args: readonly string[]) => {
+      if (file === 'systemctl' && args[0] === 'enable')
+        throw new Error('Failed to enable unit: Unit file does not exist');
+      return harness.io.exec(file, args);
+    };
+    return { ...harness, io: { ...harness.io, exec } };
+  };
+
+  it('restores the pre-activation file verbatim when service control fails', async () => {
+    const { io, files } = failingSystemctlIO();
+    const report = await enableDirectMode(io);
+    expect(report.state).toBe('blocked');
+    expect(report.managed).toBeNull();
+    expect(files.get('/etc/irp/irp.env')).toBe(
+      '# operator env\nIRP_RUNTIME_MODE=safe\nIRP_CUSTOM_OPERATOR_KEY=keep-me\n',
+    );
+    expect(report.reasons.join(' ')).toContain('pre-activation configuration was restored');
+  });
+
+  it('removes a newly created env file when service control fails and none existed before', async () => {
+    const { io, files } = failingSystemctlIO();
+    files.delete('/etc/irp/irp.env'); // no pre-existing env file
+    const report = await enableDirectMode(io);
+    expect(report.state).toBe('blocked');
+    expect(files.has('/etc/irp/irp.env')).toBe(false);
+  });
+
+  it('reports honestly when the configuration rollback itself fails', async () => {
+    const harness = failingSystemctlIO();
+    let writes = 0;
+    const io: DirectModeIO = {
+      ...harness.io,
+      writeTextFile: (path, content, mode) => {
+        writes += 1;
+        // Fail only the rollback publish (the atomic write after the failed enable).
+        if (writes > 2) throw new Error('disk full');
+        harness.io.writeTextFile(path, content, mode);
+      },
+    };
+    const report = await enableDirectMode(io);
+    expect(report.state).toBe('blocked');
+    expect(report.reasons.join(' ')).toContain('configuration rollback FAILED');
+    expect(report.reasons.join(' ')).toContain('remains on disk');
   });
 });
 

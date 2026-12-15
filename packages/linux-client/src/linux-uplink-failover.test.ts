@@ -102,6 +102,44 @@ describe('LinuxUplinkFailover', () => {
     }
   });
 
+  it('re-fires a down-transition whose wake was not delivered, once per tick until delivered', async () => {
+    vi.useFakeTimers();
+    let eth0: TcpProbeResult['outcome'] = 'connected';
+    let deliver = false;
+    const onActiveUplinkDown = vi.fn(() => deliver);
+    const failover = new LinuxUplinkFailover({
+      uplinks: ['eth0', 'eth1'],
+      probeHost: '203.0.113.10',
+      probePort: 443,
+      probe: async (name) =>
+        ({
+          outcome: name === 'eth0' ? eth0 : 'connected',
+          latencyMs: 3,
+          host: '203.0.113.10',
+          port: 443,
+        }) as unknown as TcpProbeResult,
+      ipRunner: async () => ({ stdout: JSON.stringify(native), exitCode: 0 }),
+      onActiveUplinkDown,
+    });
+    try {
+      failover.startProbing(1_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      eth0 = 'timeout';
+      await vi.advanceTimersByTimeAsync(2_000); // transition fires, wake refused (no scheduler)
+      expect(onActiveUplinkDown).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000); // still pending: re-fires
+      expect(onActiveUplinkDown).toHaveBeenCalledTimes(2);
+      deliver = true; // scheduler now exists
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(onActiveUplinkDown).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(2_000); // consumed: no more
+      expect(onActiveUplinkDown).toHaveBeenCalledTimes(3);
+    } finally {
+      failover.stopProbing();
+      vi.useRealTimers();
+    }
+  });
+
   it('distinguishes destination death from uplink death: refused resets failures, unreachable is inconclusive', async () => {
     let eth0: TcpProbeResult['outcome'] = 'timeout';
     const { failover } = build({ results: { eth0: () => eth0 } });

@@ -385,8 +385,13 @@ export class LinuxProductionRuntime {
             uplinkFailover: {
               ...options.uplinkFailover,
               startProbing: true,
+              // Synchronous availability answer: the transition stays pending in the
+              // failover owner until autonomy creates the scheduler and accepts the wake.
               onActiveUplinkDown: () => {
-                void this.scheduler?.wake();
+                const scheduler = this.scheduler;
+                if (!scheduler) return false;
+                void scheduler.wake();
+                return true;
               },
             },
           }
@@ -462,7 +467,10 @@ export class LinuxProductionRuntime {
         executionBudgetMs: this.schedulerSettings.executionBudgetMs,
       });
       this.scheduler.start();
+      // Probing was already running; a down-transition that occurred before this
+      // scheduler existed stays pending in the failover owner and re-fires next tick.
     } else if (!enabled && this.autonomousMode) {
+      this.controlPlane.uplinkFailover?.stopProbing();
       this.scheduler?.stop();
       if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
         throw new Error('Linux runtime scheduler did not become idle before autonomy was disabled');

@@ -338,12 +338,16 @@ async function failbackScenario() {
   );
   await lab.restoreUpstream();
   const restoredAt = Date.now();
-  // Dwell has long passed; only the 3-consecutive-success gate remains, so at least two more probe
-  // cycles must elapse before the route may return.
+  // Dwell has long passed; only the consecutive-success gate remains. With the dedicated
+  // 1 s probe loop, 3 successes take ~3 s, so the meaningful bound is that the return
+  // cannot happen instantly (the gate needs real consecutive probes) while the 120 s
+  // dwell — the operator-visible protection — is asserted separately above. Assert the
+  // route holds for a short window past gate maturity, then that it returns promptly.
+  const PROBE_GATE_HOLD_MS = 8_000;
   await holdRoute(
     'no failback before the probe gate is satisfied',
     backup,
-    restoredAt + 2 * CYCLE_MS - 5000,
+    restoredAt + PROBE_GATE_HOLD_MS,
     foreign,
   );
   await until(
@@ -355,7 +359,7 @@ async function failbackScenario() {
   failbackReport.secondReturnMs = secondReturnMs;
   check(
     'the route returned to the preferred uplink only after the probe gate',
-    secondReturnMs >= 2 * CYCLE_MS - 5000 && owned().length === 1,
+    secondReturnMs >= FAILBACK_THRESHOLD * 1_000 - 500 && owned().length === 1,
     { secondReturnMs, route: owned() },
   );
 
