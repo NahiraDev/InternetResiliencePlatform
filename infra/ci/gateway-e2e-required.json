@@ -27,6 +27,8 @@
       "minTests": 6
     },
     { "file": "packages/resilience-runtime/tests/gateway-registry-plane.test.ts", "minTests": 65 },
+    { "file": "packages/resilience-runtime/tests/gateway-enrollment-plane.test.ts", "minTests": 6 },
+    { "file": "packages/linux-client/src/gateway-two-gateways.integration.test.ts", "minTests": 1 },
     {
       "file": "packages/resilience-runtime/tests/gateway-restart-and-status.test.ts",
       "minTests": 4

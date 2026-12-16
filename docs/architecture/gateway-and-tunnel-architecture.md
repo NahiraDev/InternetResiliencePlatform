@@ -139,6 +139,27 @@ Each trusted source reaches the same WireGuard endpoint over its own route.
 - **No automatic failback.** A recovered preferred uplink is used again only when the current one fails.
 - The failure history is kept in memory and starts empty after a restart. A host-name endpoint is not pinned, so only the uplink the kernel already prefers can be used.
 
+### Enrolled gateways (multiple gateway servers)
+
+`IRP_GATEWAY_ENROLLMENT_FILE` names a host-held JSON enrollment of gateway
+servers (see [Linux gateway enrollment](../operations/linux-gateway-enrollment.md)).
+Each entry is a distinct gateway: its own endpoint, WireGuard peer public key,
+credential reference, tunnel interface and address, owner consent (`enabled`)
+and operator trust decision (`trusted`), reached through a declared local
+underlay source (`underlaySourceId`) that several gateways may share. The Linux
+composition builds one `WireGuardProvider` instance per enrolled gateway behind
+a single `TunnelRegistryControlPlane` that authorizes exactly those providers;
+the plane connects the selected gateway through its own provider and keeps the
+physical underlay as the active connectivity source. The enrollment file is
+re-read on every synchronize: removal revokes the gateway, `trusted: false`
+de-trusts it, `enabled: false` (owner stop-sharing) disables it, and an
+unreadable file fails closed with the error surfaced in status. This is the
+transport-provider extension point for Layer C: a future transport implements
+the same `TunnelProvider` contract and registers as another authorized provider
+instance; no second transport binary is integrated yet (AmneziaWG/Hysteria2 are
+the recorded next candidates; Psiphon/sing-box are GPL-licensed and Xray is
+MPL-2.0, and Nethopper carries no license, so none is copied or embedded).
+
 ### Reuse existing transport primitives
 
 IRP should compose proven protocols and open implementations instead of inventing a replacement VPN or multipath transport.
@@ -156,12 +177,12 @@ The remaining MPTCP execution, packet bonding, authenticated relay discovery, tr
 
 ### Restart
 
-| Left behind | Live start | Safe start | Simulation start |
-| --- | --- | --- | --- |
-| Committed record, interface present, still trusted and same destination | Adopted without reconfiguring (`restored`) | Adopted | Adopted in memory; host unchanged |
-| Committed record, trust revoked or destination or interface name changed | Route and interface removed (`reverted`); an interface that was renamed cannot be removed (`failed`) | `pending` | `pending` |
-| Committed record, interface gone | Route and record removed (`discarded-stale`) | `pending` | `pending` |
-| Uncommitted record | Route and interface removed (`reverted`) | `pending` | `pending` |
+| Left behind                                                              | Live start                                                                                           | Safe start | Simulation start                  |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------- | ---------- | --------------------------------- |
+| Committed record, interface present, still trusted and same destination  | Adopted without reconfiguring (`restored`)                                                           | Adopted    | Adopted in memory; host unchanged |
+| Committed record, trust revoked or destination or interface name changed | Route and interface removed (`reverted`); an interface that was renamed cannot be removed (`failed`) | `pending`  | `pending`                         |
+| Committed record, interface gone                                         | Route and record removed (`discarded-stale`)                                                         | `pending`  | `pending`                         |
+| Uncommitted record                                                       | Route and interface removed (`reverted`)                                                             | `pending`  | `pending`                         |
 
 A `failed` or `pending` record is never written over: nothing new is established, health reports it as `unreconciled`, and recovery is retried on later cycles. If gateway selection is no longer configured, the record, route and interface are left unchanged and reported. A Linux client that cannot recover a record refuses to start.
 
@@ -173,19 +194,20 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 
 ### Capability status
 
-| Capability | State |
-| --- | --- |
-| Select a trusted source, establish WireGuard, split route, verify, commit | Operational in network namespaces |
-| Rollback on failed verification; restart recovery; simulation makes no change | Operational in network namespaces |
-| Linux client composition | Unit tested; not run end to end |
-| Tunnel without gateway selection (`IRP_TUNNEL_ENABLED` only) | Configured and observed; not run end to end |
-| `IRP_WIREGUARD_AUTOCONNECT` in gateway mode | Not used: the gateway lifecycle decides |
-| Kill switch, DNS through the tunnel | Not applied by this path (reported as not active) |
-| Failover of one tunnel endpoint between two uplinks (upstream loss, link down) | Operational in network namespaces, IPv4 |
-| IPv6 uplink pinning | Implemented, not tested |
+| Capability                                                                                                  | State                                                                                                                                                                     |
+| ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Select a trusted source, establish WireGuard, split route, verify, commit                                   | Operational in network namespaces                                                                                                                                         |
+| Rollback on failed verification; restart recovery; simulation makes no change                               | Operational in network namespaces                                                                                                                                         |
+| Linux client composition                                                                                    | Unit tested; not run end to end                                                                                                                                           |
+| Tunnel without gateway selection (`IRP_TUNNEL_ENABLED` only)                                                | Configured and observed; not run end to end                                                                                                                               |
+| `IRP_WIREGUARD_AUTOCONNECT` in gateway mode                                                                 | Not used: the gateway lifecycle decides                                                                                                                                   |
+| Kill switch, DNS through the tunnel                                                                         | Not applied by this path (reported as not active)                                                                                                                         |
+| Failover of one tunnel endpoint between two uplinks (upstream loss, link down)                              | Operational in network namespaces, IPv4                                                                                                                                   |
+| IPv6 uplink pinning                                                                                         | Implemented, not tested                                                                                                                                                   |
 | Local failover of the host IPv4 default route between existing uplinks (no tunnel; `IRP_UPLINK_FAILOVER_*`) | Operational in network namespaces; optional controlled failback via `IRP_UPLINK_FAILBACK_*` is also covered by daemon E2E; see `docs/operations/linux-uplink-failover.md` |
-| Operator inspect / revert / resume of a committed gateway (`irp gateway status|revert|resume`, daemon control API) | Operational in network namespaces |
-| Full-tunnel routing, more than one tunnel endpoint | Not implemented |
+| Operator inspect / revert / resume of a committed gateway (`irp gateway status                              | revert                                                                                                                                                                    | resume`, daemon control API) | Operational in network namespaces |
+| Enrolled multiple gateway servers (enrollment file, per-gateway WireGuard providers, revocation on removal) | Operational in network namespaces (required CI: `gateway-two-gateways.integration.test.ts`); not physical hardware                                                        |
+| Full-tunnel routing                                                                                         | Not implemented                                                                                                                                                           |
 
 In gateway mode only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel. Uplink failover is a separate, mutually exclusive mode that does change the default route.
 

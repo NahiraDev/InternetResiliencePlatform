@@ -6,7 +6,11 @@ import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type { ConnectivityManager } from '@irp/connectivity';
-import type { GatewayEndpoint, GatewayHealthProbe, GatewayHealthSample } from '@irp/gateway-registry';
+import type {
+  GatewayEndpoint,
+  GatewayHealthProbe,
+  GatewayHealthSample,
+} from '@irp/gateway-registry';
 import type { GatewayUnderlay } from '@irp/resilience-runtime';
 
 const execFileAsync = promisify(execFile);
@@ -43,7 +47,19 @@ export function createLinuxGatewayUnderlay(
 ): GatewayUnderlay {
   const show = async (family: 'ipv4' | 'ipv6', args: readonly string[]) =>
     JSON.parse(
-      await ip(['-j', '-f', family === 'ipv6' ? 'inet6' : 'inet', 'route', 'show', 'table', 'main', ...args], netns),
+      await ip(
+        [
+          '-j',
+          '-f',
+          family === 'ipv6' ? 'inet6' : 'inet',
+          'route',
+          'show',
+          'table',
+          'main',
+          ...args,
+        ],
+        netns,
+      ),
     ) as IpRoute[];
   const familyOf = (address: string) => (isIP(address) === 6 ? 'ipv6' : 'ipv4');
   return {
@@ -96,12 +112,20 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
   constructor(
     private readonly underlay: GatewayUnderlay,
     private readonly netns?: string,
+    /**
+     * Maps an enrolled gateway id to the underlay source reaching it. Unset means
+     * the gateway id is itself the source id (legacy composition).
+     */
+    private readonly sourceIdFor?: (gatewayId: string) => string | undefined,
   ) {}
 
   async probe(endpoint: GatewayEndpoint) {
     const address = isIP(endpoint.host)
       ? endpoint.host
-      : await lookup(endpoint.host).then((r) => r.address, () => undefined);
+      : await lookup(endpoint.host).then(
+          (r) => r.address,
+          () => undefined,
+        );
     const routes = address
       ? await ip(['-j', 'route', 'get', address], this.netns).catch(() => '[]')
       : '[]';
@@ -122,7 +146,9 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
         gatewayId: id,
         checkedAt: new Date().toISOString(),
         reachable:
-          (await this.underlay.path(id, endpoint.host).catch(() => undefined)) !== undefined,
+          (await this.underlay
+            .path(this.sourceIdFor?.(id) ?? id, endpoint.host)
+            .catch(() => undefined)) !== undefined,
         applicable: true,
         evidence: 'transport' as const,
       })),
@@ -138,7 +164,9 @@ export const createLinuxInterfaceRemovedCheck =
       await ip(['link', 'show', 'dev', interfaceName], netns);
       return false;
     } catch (error) {
-      return /does not exist|cannot find device/i.test(String((error as { stderr?: string }).stderr));
+      return /does not exist|cannot find device/i.test(
+        String((error as { stderr?: string }).stderr),
+      );
     }
   };
 

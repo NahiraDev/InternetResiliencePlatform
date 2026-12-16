@@ -771,6 +771,7 @@ export {
 } from './linux-https-destination-probe.js';
 export * from './linux-uplink-failover.js';
 export * from './linux-gateway-selection.js';
+export * from './linux-gateway-enrollment.js';
 export * from './linux-host-detection.js';
 export * from './linux-entitlement.js';
 
