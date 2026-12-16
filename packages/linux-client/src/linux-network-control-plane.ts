@@ -153,6 +153,8 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly capacityEvidenceFile?: string;
     readonly entitlementFile?: string;
     readonly capacityMaxEvidenceAgeMs?: number;
+    /** Bounded transfer measured through the tunnel during destination verification. */
+    readonly destinationTransferBytes?: number;
     /**
      * Enrolled gateways: either a prebuilt integration, or a host-held enrollment
      * file this composition reads (startup snapshot, re-read on every synchronize).
@@ -401,6 +403,9 @@ export function createLinuxNetworkControlPlane(
           ...(options.gatewaySelection.capacityMaxEvidenceAgeMs === undefined
             ? {}
             : { capacityMaxEvidenceAgeMs: options.gatewaySelection.capacityMaxEvidenceAgeMs }),
+          ...(options.gatewaySelection.destinationTransferBytes === undefined
+            ? {}
+            : { destinationTransferBytes: options.gatewaySelection.destinationTransferBytes }),
           routing,
           ...(netns ? { netns } : {}),
           ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),

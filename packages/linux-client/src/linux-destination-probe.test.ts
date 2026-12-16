@@ -132,6 +132,7 @@ describe('LinuxTcpDestinationProbe command construction', () => {
         '10.98.0.10',
         '8080',
         '1500',
+        '0',
       ],
     });
   });
@@ -155,7 +156,8 @@ describe('LinuxTcpDestinationProbe command construction', () => {
     // failover loop scopes its probes shorter than this.
     const runner = new ScriptedRunner({ stdout: line('connected') });
     await new LinuxTcpDestinationProbe({ port: 8080, runner }).probe('10.98.0.10');
-    expect(runner.calls[0]?.args.at(-1)).toBe('2000');
+    expect(runner.calls[0]?.args.at(-2)).toBe('2000');
+    expect(runner.calls[0]?.args.at(-1)).toBe('0');
     expect(runner.calls[0]?.timeoutMs).toBe(5000);
   });
 
@@ -164,7 +166,7 @@ describe('LinuxTcpDestinationProbe command construction', () => {
     await new LinuxTcpDestinationProbe({ port: 8080, timeoutMs: 10 ** 9, runner }).probe(
       '10.98.0.10',
     );
-    expect(runner.calls[0]?.args.at(-1)).toBe('30000');
+    expect(runner.calls[0]?.args.at(-2)).toBe('30000');
   });
 
   it.each(['-n evil', 'a b', '../x', '', 'a;b', '$(id)'])(
@@ -206,7 +208,12 @@ describe('LinuxTcpDestinationProbe against a real loopback socket', () => {
   });
 
   const listen = async (): Promise<number> => {
-    const server = createServer((socket) => socket.end());
+    const server = createServer((socket) => {
+      // Drain whatever arrives so the accepted socket can fully close after FIN;
+      // an unread paused socket would strand server.close() in afterEach.
+      socket.on('data', () => undefined);
+      socket.end();
+    });
     servers.push(server);
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
@@ -229,6 +236,49 @@ describe('LinuxTcpDestinationProbe against a real loopback socket', () => {
     const probe = new LinuxTcpDestinationProbe({ port });
     const outcome = await probe.verifyDestination(parseDestination('127.0.0.1'), context);
     expect(outcome.status).toBe('degraded');
+  });
+
+  it('measures real throughput against an echo server when a transfer is requested', async () => {
+    const echo = createServer((socket) => socket.on('data', (chunk) => socket.write(chunk)));
+    servers.push(echo);
+    await new Promise<void>((resolve) => echo.listen(0, '127.0.0.1', resolve));
+    const address = echo.address();
+    if (address === null || typeof address === 'string') throw new Error('no listener address');
+    const probe = new LinuxTcpDestinationProbe({ port: address.port, transferBytes: 262144 });
+    const result = await probe.probe('127.0.0.1', address.port);
+    expect(result.outcome).toBe('connected');
+    expect(result.sentBytes).toBe(262144);
+    expect(result.receivedBytes).toBe(262144);
+    expect(result.throughputBps).toBeGreaterThan(0);
+    const outcome = await probe.verifyDestination(parseDestination('127.0.0.1'), context);
+    expect(outcome.status).toBe('reachable');
+    expect(outcome.throughputBps).toBeGreaterThan(0);
+  });
+
+  it('reports no throughput when the peer returns nothing', async () => {
+    const port = await listen();
+    const probe = new LinuxTcpDestinationProbe({ port, transferBytes: 65536 });
+    const result = await probe.probe('127.0.0.1', port);
+    expect(result.outcome).toBe('connected');
+    expect(result.receivedBytes).toBe(0);
+    expect(result.throughputBps).toBeUndefined();
+  });
+
+  it('rejects transfer with an interface-bound probe and invalid transfer sizes', async () => {
+    const bound = new LinuxTcpDestinationProbe({
+      port: 8080,
+      interfaceName: 'eth0',
+      transferBytes: 1024,
+      runner: new ScriptedRunner({ stdout: line('connected') }),
+    });
+    const result = await bound.probe('10.0.0.1', 8080);
+    expect(result).toMatchObject({ outcome: 'unavailable', code: 'UNSUPPORTED_TRANSFER' });
+    expect(() => new LinuxTcpDestinationProbe({ port: 8080, transferBytes: -1 })).toThrow(
+      RangeError,
+    );
+    expect(
+      () => new LinuxTcpDestinationProbe({ port: 8080, transferBytes: 17 * 1024 * 1024 }),
+    ).toThrow(RangeError);
   });
 });
 

@@ -137,6 +137,8 @@ export interface CanonicalGatewayApplyResult {
   /** True only when an external destination was actually reached through the gateway. */
   readonly egressVerified: boolean;
   readonly latencyMs?: number;
+  /** Measured destination throughput (bits/sec) when the verifier ran a transfer. */
+  readonly throughputBps?: number;
   readonly service?: string;
 }
 
@@ -242,6 +244,12 @@ export interface CanonicalDestinationOutcome {
   readonly status: 'reachable' | 'degraded' | 'failed' | 'unknown';
   readonly service?: string;
   readonly latencyMs?: number;
+  /**
+   * Measured round-trip throughput in bits/sec when the destination verifier ran a
+   * bounded transfer and bytes actually returned. Absent when not measured or when
+   * the peer returned nothing — never estimated or fabricated.
+   */
+  readonly throughputBps?: number;
   readonly reason?: string;
 }
 
