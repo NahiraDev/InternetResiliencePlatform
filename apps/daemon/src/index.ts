@@ -191,7 +191,8 @@ export class RuntimeDaemonHost {
     ...this.canonicalExtensions,
   };
   /** The configured tunnel; absent when none is configured. */
-  readonly tunnelPlane = this.linuxPlane?.wireGuard?.controlPlane;
+  readonly tunnelPlane =
+    this.linuxPlane?.wireGuard?.controlPlane ?? this.linuxPlane?.enrolledGateways?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
   /**
    * Canonical gateway registry — no second inventory is maintained.
@@ -212,11 +213,18 @@ export class RuntimeDaemonHost {
    */
   readonly authorizedGatewayIds: readonly string[] = (() => {
     const raw = process.env.IRP_GATEWAY_TRUSTED_SOURCE_IDS;
-    if (!raw || !raw.trim()) return [];
-    return raw
-      .split(',')
-      .map((id) => id.trim())
-      .filter(Boolean);
+    const fromEnv = raw?.trim()
+      ? raw
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean)
+      : [];
+    // Enrolled gateways the operator trusts and whose owner consent is active are
+    // authorized for shared-capacity acquisition by the same explicit decision.
+    const fromEnrollment = (this.networking.gatewaySelection?.gatewayEnrollment?.gateways ?? [])
+      .filter((gateway) => gateway.trusted && gateway.enabled)
+      .map((gateway) => gateway.gatewayId);
+    return [...new Set([...fromEnv, ...fromEnrollment])];
   })();
   /**
    * Capacity-provisioning integration wired to the canonical Linux control planes.
@@ -1334,6 +1342,15 @@ export class RuntimeDaemonHost {
       provisioning: this.provisioning ?? null,
       revertAuthorized: this.authorization.liveActive,
       startupRecovery: this.gatewayRecovery,
+      ...(this.linuxPlane?.enrolledGateways
+        ? {
+            enrollment: {
+              // Last enrollment-file read error, if any. The plane fails closed on
+              // such errors (no resolutions), so this is surfaced, never hidden.
+              error: this.linuxPlane.enrolledGateways.enrollmentError() ?? null,
+            },
+          }
+        : {}),
       ...(this.gatewaySelection ? await this.gatewaySelection.inspect() : {}),
     };
   }

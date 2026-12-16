@@ -100,4 +100,50 @@ describe('@irp/gateway-registry', () => {
     expect(updated.region).toBe('ir-central');
     expect(updated.tags).toEqual(['regional']);
   });
+
+  it('carries an enrolled gateway underlay source and WireGuard peer key', () => {
+    const registry = new InMemoryGatewayRegistry();
+    const peerPublicKey = `${'A'.repeat(43)}=`;
+    registry.register(
+      gateway({
+        underlaySourceId: 'linux-host:eth0',
+        tunnel: {
+          protocol: 'wireguard',
+          credentialRef: 'gw1-key',
+          routingMode: 'splitTunnel',
+          peerPublicKey,
+        },
+      }),
+    );
+
+    const stored = registry.get('gw-1');
+    expect(stored?.underlaySourceId).toBe('linux-host:eth0');
+    expect(stored?.tunnel?.peerPublicKey).toBe(peerPublicKey);
+
+    // Re-pointing the underlay is an ordinary metadata update; omitting it keeps it.
+    expect(registry.update('gw-1', { region: 'eu' }).underlaySourceId).toBe('linux-host:eth0');
+    expect(registry.update('gw-1', { underlaySourceId: 'linux-host:wlan0' }).underlaySourceId).toBe(
+      'linux-host:wlan0',
+    );
+  });
+
+  it('rejects an empty underlay source id and a malformed peer public key', () => {
+    const registry = new InMemoryGatewayRegistry();
+    expect(() => registry.register(gateway({ underlaySourceId: '  ' }))).toThrow(
+      'underlaySourceId must not be empty',
+    );
+    expect(() =>
+      registry.register(
+        gateway({
+          id: 'gw-2',
+          tunnel: {
+            protocol: 'wireguard',
+            credentialRef: 'gw2-key',
+            routingMode: 'splitTunnel',
+            peerPublicKey: 'not-a-wireguard-key',
+          },
+        }),
+      ),
+    ).toThrow('peerPublicKey must be a valid WireGuard public key');
+  });
 });
