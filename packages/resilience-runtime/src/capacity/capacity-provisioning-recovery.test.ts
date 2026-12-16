@@ -63,6 +63,12 @@ const session = (overrides: Partial<ProvisioningSession> = {}): ProvisioningSess
   },
   destinationPrefix: '198.51.100.0/24',
   usageBaseline: baseline,
+  operationalProof: {
+    tunnelId: 'tunnel-old',
+    interfaceName: 'wg-test',
+    destinationPrefix: '198.51.100.0/24',
+    verifiedAt: '2026-12-06T00:00:00.000Z',
+  },
   createdAt: '2026-12-06T00:00:00.000Z',
   updatedAt: '2026-12-06T00:00:00.000Z',
   decisionEpoch: 1,
@@ -74,11 +80,13 @@ async function setup(
   overrides: Partial<ProvisioningSession> = {},
   options: {
     omitBaseline?: boolean;
+    omitProof?: boolean;
     deps?: Partial<CapacityProvisioningDependencies>;
   } = {},
 ) {
   const persisted = session(overrides);
   if (options.omitBaseline) delete persisted.usageBaseline;
+  if (options.omitProof) delete persisted.operationalProof;
   const sessionStore = new InMemoryProvisioningSessionStore();
   const entitlementStore = new InMemoryEntitlementStore();
   const allocationStore = new InMemoryAllocationStore();
@@ -128,9 +136,7 @@ async function setup(
 }
 
 function stopMetering(service: CapacityProvisioningService, sessionId: string): void {
-  (
-    service as unknown as { stopUsageMetering(id: string): void }
-  ).stopUsageMetering(sessionId);
+  (service as unknown as { stopUsageMetering(id: string): void }).stopUsageMetering(sessionId);
 }
 
 describe('CapacityProvisioningService restart recovery', () => {
@@ -165,6 +171,16 @@ describe('CapacityProvisioningService restart recovery', () => {
     stopMetering(service, persisted.sessionId);
     expect(replay[0]).toMatchObject({ outcome: 'recovered' });
     expect(await entitlementStore.get('ent-1')).toMatchObject({ usedBytes: 1_000 });
+  });
+
+  it('fails closed and marks DEGRADED when no operational proof was persisted', async () => {
+    const { service, sessionStore, persisted } = await setup({}, { omitProof: true });
+
+    const reports = await service.recoverActiveSessions();
+
+    expect(reports[0]).toMatchObject({ sessionId: persisted.sessionId, outcome: 'failed' });
+    expect(reports[0]!.reason).toMatch(/operational proof/);
+    expect(await sessionStore.get(persisted.sessionId)).toMatchObject({ state: 'DEGRADED' });
   });
 
   it('fails closed and marks DEGRADED when no real usage baseline was persisted', async () => {
