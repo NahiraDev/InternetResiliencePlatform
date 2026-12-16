@@ -19,9 +19,13 @@ The installed daemon runs as the dedicated non-root `irp` account with only `CAP
 ## Install, upgrade, remove
 
 ```bash
+# Prerequisite: Node.js >= 24 at /usr/bin/node (stock Debian 13 nodejs is older):
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+sudo apt install -y nodejs
 sha256sum -c SHA256SUMS.txt
 sudo apt install ./irp-daemon_*_amd64.deb      # resolves iproute2, wireguard-tools, ... from Debian
 sudo systemctl status irp-daemon
+sudo usermod -aG irp $USER                    # then log out/in: plain `irp status` works (else use sudo irp)
 irp status                                      # control socket; no network port by default
 sudo apt install ./irp-daemon_<newer>_amd64.deb # upgrade: keeps /etc/irp/irp.env and credentials
 sudo apt remove irp-daemon                      # stops the service; configuration kept

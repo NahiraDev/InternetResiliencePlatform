@@ -99,6 +99,15 @@ describe('ControlServer', () => {
     expect(await controlRequest(path, 'POST', '/v1/reload')).toEqual({ reloaded: true });
   });
 
+  it('applies a configured group-access socket mode (packaged system service)', async () => {
+    const path = fresh();
+    const server = new ControlServer(path, port, { socketMode: 0o660 });
+    servers.push(server);
+    await server.start();
+    expect(statSync(path).mode & 0o777).toBe(0o660);
+    expect(await controlRequest(path, 'GET', '/v1/health')).toEqual({ status: 'ok' });
+  });
+
   it('runs safe and simulation cycles but rejects live over the socket', async () => {
     const path = fresh();
     await start(path);
@@ -479,7 +488,9 @@ describe('ControlServer error handling', () => {
     const s = new ControlServer(path, hanging);
     await s.start();
     servers.push(s);
-    const error = await controlRequest(path, 'GET', '/v1/health', undefined, 100).catch((e: unknown) => e);
+    const error = await controlRequest(path, 'GET', '/v1/health', undefined, 100).catch(
+      (e: unknown) => e,
+    );
     expect(error).toBeInstanceOf(ControlClientError);
     expect((error as ControlClientError).code).toBe('unreachable');
   });
