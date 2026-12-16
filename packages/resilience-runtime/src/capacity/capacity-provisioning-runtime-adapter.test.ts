@@ -46,20 +46,20 @@ interface TestAcquisitionAdapter {
   release: () => Promise<{ released: boolean; releasedAt: string }>;
   discoverOffers: () => Promise<
     Array<{
-    offerId: string;
-    providerId: string;
-    region: string;
-    model: CapacityAcquisitionModel;
-    protocols: string[];
-    throughputClassMbps: number;
-    quotaBytes: number;
-    expiresAt: string;
-    termsRef: string;
-    trust: number;
-    failureDomain: string;
-    entitlementScope: string;
-    validatedAt: string;
-    providerMetadata: Record<string, unknown>;
+      offerId: string;
+      providerId: string;
+      region: string;
+      model: CapacityAcquisitionModel;
+      protocols: string[];
+      throughputClassMbps: number;
+      quotaBytes: number;
+      expiresAt: string;
+      termsRef: string;
+      trust: number;
+      failureDomain: string;
+      entitlementScope: string;
+      validatedAt: string;
+      providerMetadata: Record<string, unknown>;
     }>
   >;
   verify: () => Promise<{
@@ -130,19 +130,19 @@ function makeService(stubs: {
     release: async () => ({ released: true, releasedAt: new Date().toISOString() }),
     discoverOffers: async () => [
       {
-      offerId: 'offer-1',
-      providerId: 'provider-1',
-      region: 'us',
-      model: 'shared-infrastructure' as CapacityAcquisitionModel,
-      protocols: ['wireguard'],
-      throughputClassMbps: 10,
-      quotaBytes: 0,
-      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-      termsRef: 'terms-1',
-      trust: 0.9,
-      failureDomain: 'domain-1',
-      entitlementScope: 'bandwidth.mbps.10.region.us',
-      validatedAt: new Date().toISOString(),
+        offerId: 'offer-1',
+        providerId: 'provider-1',
+        region: 'us',
+        model: 'shared-infrastructure' as CapacityAcquisitionModel,
+        protocols: ['wireguard'],
+        throughputClassMbps: 10,
+        quotaBytes: 0,
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        termsRef: 'terms-1',
+        trust: 0.9,
+        failureDomain: 'domain-1',
+        entitlementScope: 'bandwidth.mbps.10.region.us',
+        validatedAt: new Date().toISOString(),
         providerMetadata: {
           gatewayId: 'gateway-1',
           evidenceRef: 'ev-1',
@@ -194,7 +194,7 @@ function makeService(stubs: {
         get: async (id: string) => allocations.get(id) as never,
         put: async (a: { allocationId: string; status: string }) => {
           allocations.set(a.allocationId, { ...a });
-    },
+        },
         release: async (id: string) => {
           const stored = allocations.get(id);
           if (stored) stored.status = 'released';
@@ -208,7 +208,11 @@ function makeService(stubs: {
     },
     sessionStore: stubs.sessionStore,
     adapters,
-    establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1' }),
+    establishTunnel: async () => ({
+      success: true,
+      tunnelId: 'tunnel-1',
+      interfaceName: 'wg-test',
+    }),
     installRoute: async () => true,
     rollbackRoute: async () => true,
     teardownTunnel: async () => true,
@@ -375,19 +379,19 @@ describe('CapacityProvisioningRuntimeAdapter.execute', () => {
       release: async () => ({ released: true, releasedAt: new Date().toISOString() }),
       discoverOffers: async () => [
         {
-        offerId: 'offer-1',
-        providerId: 'provider-1',
-        region: 'us',
-        model: 'shared-infrastructure' as CapacityAcquisitionModel,
-        protocols: ['wireguard'],
-        throughputClassMbps: 10,
-        quotaBytes: 0,
-        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-        termsRef: 'terms-1',
-        trust: 0.9,
-        failureDomain: 'domain-1',
-        entitlementScope: 'bandwidth.mbps.10.region.us',
-        validatedAt: new Date().toISOString(),
+          offerId: 'offer-1',
+          providerId: 'provider-1',
+          region: 'us',
+          model: 'shared-infrastructure' as CapacityAcquisitionModel,
+          protocols: ['wireguard'],
+          throughputClassMbps: 10,
+          quotaBytes: 0,
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          termsRef: 'terms-1',
+          trust: 0.9,
+          failureDomain: 'domain-1',
+          entitlementScope: 'bandwidth.mbps.10.region.us',
+          validatedAt: new Date().toISOString(),
           providerMetadata: {
             gatewayId: 'gateway-1',
             evidenceRef: 'ev-1',
@@ -498,6 +502,44 @@ describe('CapacityProvisioningRuntimeAdapter.verify', () => {
 
     const result = await adapter.verify(plan, execution, makeContext());
     expect(result.status).toBe('success');
+  });
+
+  it('fails verification for a persisted ACTIVE session without operational proof', async () => {
+    const sessionStore = makeSessionStore();
+    const service = makeService({ sessionStore });
+    const adapter = new CapacityProvisioningRuntimeAdapter({ service, runtimeId: 'test' });
+
+    const plan = makePlan({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+    });
+    await adapter.execute(plan, makeContext());
+    const session = await service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+    expect(session?.operationalProof).toMatchObject({
+      tunnelId: session!.tunnelId,
+      destinationPrefix: '198.51.100.0/24',
+    });
+    const { operationalProof: _removed, ...withoutProof } = session!;
+    await sessionStore.put(withoutProof);
+
+    const execution: ActionExecution = {
+      id: 'exec-1',
+      schemaVersion: 1,
+      createdAt: new Date().toISOString(),
+      correlationId: 'corr-1',
+      source: 'test',
+      metadata: {},
+      status: 'success',
+      simulated: false,
+      actionId: 'action-1',
+      afterState: { applied: true, sessionId: session!.sessionId, state: 'ACTIVE' },
+    };
+    const result = await adapter.verify(plan, execution, makeContext());
+    expect(result.status).toBe('failed');
   });
 
   it('returns failed when execution is not successful', async () => {

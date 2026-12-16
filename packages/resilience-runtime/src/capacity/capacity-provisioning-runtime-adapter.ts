@@ -253,10 +253,21 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     }
 
     // The exact session belonging to this execution is the source of truth for verification.
-    // An ACTIVE session means the tunnel is established, the route is installed and egress
-    // was verified. A different session for the same tenant/plan must never satisfy this.
+    // ACTIVE is accepted only with persisted operational proof naming this exact tunnel,
+    // provider-established interface and destination; a state string alone is not proof.
+    // A different session for the same tenant/plan must never satisfy this.
     const session = await this.resolveExactSession(plan, request, context, execution);
-    if (!session || session.state !== 'ACTIVE') {
+    if (
+      !session ||
+      session.state !== 'ACTIVE' ||
+      !session.operationalProof ||
+      !session.tunnelId ||
+      !session.tunnelInterfaceName ||
+      !session.destinationPrefix ||
+      session.operationalProof.tunnelId !== session.tunnelId ||
+      session.operationalProof.interfaceName !== session.tunnelInterfaceName ||
+      session.operationalProof.destinationPrefix !== session.destinationPrefix
+    ) {
       return createAdapterVerification(plan, context, 'failed');
     }
 

@@ -202,6 +202,19 @@ export interface ProvisioningSession {
    */
   usageBaseline?: UsageCounterSnapshot;
   /**
+   * The verified operational facts behind an ACTIVE session. A persisted state string is
+   * not proof; adapter verification and restart recovery require these exact values to
+   * match the session's tunnel, interface and destination. Sessions persisted before
+   * this field existed fail closed (adapter verification and recovery refuse them)
+   * rather than being trusted on state alone.
+   */
+  operationalProof?: {
+    readonly tunnelId: string;
+    readonly interfaceName: string;
+    readonly destinationPrefix: string;
+    readonly verifiedAt: string;
+  };
+  /**
    * The intended external destination prefix for this session. Stored so rollback can
    * reference the correct route destination (never the tunnel peer endpoint).
    */
@@ -697,6 +710,12 @@ export class CapacityProvisioningService {
       if (!verification.verified || !verification.egressVerified) {
         throw new Error(verification.failureReason ?? 'verification failed');
       }
+      session.operationalProof = {
+        tunnelId: tunnelResult.tunnelId,
+        interfaceName: tunnelResult.interfaceName ?? session.tunnelInterfaceName ?? '',
+        destinationPrefix,
+        verifiedAt: new Date().toISOString(),
+      };
 
       // Step 8: Commit - activate allocation
       allocation.status = 'active';
@@ -1500,10 +1519,11 @@ export class CapacityProvisioningService {
       !session.entitlement ||
       !session.tunnelId ||
       !session.tunnelConfig ||
-      !session.destinationPrefix
+      !session.destinationPrefix ||
+      !session.operationalProof
     ) {
       return failed(
-        'session is missing persisted allocation, entitlement, tunnel, config or destination',
+        'session lacks persisted allocation, entitlement, tunnel, config, destination or operational proof',
       );
     }
     const expectedInterfaceName = session.tunnelInterfaceName;
@@ -1591,6 +1611,12 @@ export class CapacityProvisioningService {
         this.usageBaselines.set(session.sessionId, previous);
       }
       delete session.failureReason;
+      session.operationalProof = {
+        tunnelId: recovered.tunnelId,
+        interfaceName: recovered.interfaceName,
+        destinationPrefix: session.destinationPrefix,
+        verifiedAt: new Date().toISOString(),
+      };
       await this.transition(session, 'ACTIVE');
       this.startUsageMetering(session);
     } catch (error) {
