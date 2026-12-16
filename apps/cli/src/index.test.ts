@@ -225,6 +225,23 @@ describe('irp gateway', () => {
     const output = await run('gateway', 'validate', '--socket', socket);
     expect(output).toContain('"valid": false');
     expect(output).toContain('schemaVersion must be 1');
+    expect(output).toContain(
+      'enrollment file problem: gateway enrollment: schemaVersion must be 1',
+    );
+    expect(output).toContain('provisioned client WireGuard key is required');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('lists exact prerequisites when gateway selection was never requested', async () => {
+    const socket = await serve(() => ({
+      configured: false,
+      requested: false,
+      configurationErrors: [],
+      selection: { gateways: [] },
+    }));
+    const output = await run('gateway', 'validate', '--socket', socket);
+    expect(output).toContain('gateway selection is not requested');
+    expect(output).toContain('IRP_GATEWAY_ENROLLMENT_FILE');
     expect(process.exitCode).toBe(1);
   });
 });

@@ -72,6 +72,9 @@ install -m 0644 "$ROOT_DIR/infra/polkit/49-irp-dns.rules" \
 # Example environment (safe defaults)
 install -m 0644 "$ROOT_DIR/infra/systemd/irp.env.example" \
   "$PKG_ROOT/etc/irp/irp.env.example"
+# Gateway enrollment example (operator copies to gateways.json; never auto-installed as live config).
+install -m 0644 "$ROOT_DIR/infra/systemd/gateways.json.example" \
+  "$PKG_ROOT/etc/irp/gateways.json.example"
 
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
 Package: irp-daemon
