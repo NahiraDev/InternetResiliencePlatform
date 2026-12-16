@@ -14,7 +14,7 @@ import {
 
 import { assessDaemon, EXIT, summarizeDecision } from './diagnostics.js';
 import { disableDirectMode, enableDirectMode, realDirectModeIO } from './direct-mode.js';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 
@@ -31,13 +31,26 @@ export class CliError extends Error {
 export const createRuntime = () => new Application(loadConfig(), createLogger('error'));
 export const printJson = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 
+/** CLI version from the shipped package.json (source tree and packaged tree alike). */
+export const cliVersion = (): string => {
+  try {
+    const raw = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      version?: unknown;
+    };
+    return typeof raw.version === 'string' && raw.version ? raw.version : '0.1.0';
+  } catch {
+    return '0.1.0';
+  }
+};
+
 export const createProgram = (): Command => {
   const program = new Command();
-  program.name('irp').description('Internet Resilience Platform CLI').version('0.1.0');
+  const version = cliVersion();
+  program.name('irp').description('Internet Resilience Platform CLI').version(version);
   program
     .command('version')
     .description('Show version information')
-    .action(() => console.log('InternetResiliencePlatform 0.1.0'));
+    .action(() => console.log(`InternetResiliencePlatform ${version}`));
   program
     .command('config')
     .description('Print effective configuration')

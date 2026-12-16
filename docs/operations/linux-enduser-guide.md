@@ -24,6 +24,10 @@
 ### Option A — Debian package (recommended for end users)
 
 ```bash
+# Prerequisite: Node.js >= 24 at /usr/bin/node. Stock Debian 13 ships an older
+# nodejs, so install Node 24 first (the same step CI uses):
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+sudo apt install -y nodejs
 # After obtaining the release artifact and its .sha256
 sha256sum -c irp-daemon_<version>_amd64.deb.sha256
 sudo dpkg -i irp-daemon_<version>_amd64.deb
@@ -31,11 +35,11 @@ sudo systemctl start irp-daemon
 sudo irp status
 ```
 
-The package creates the `irp` user/group, installs `/etc/irp/irp.env` from the example (safe defaults), and enables the unit. Build it yourself with `scripts/build-linux-daemon-deb.sh` (requires Node.js >= 24, pnpm, and a prior `pnpm install --frozen-lockfile`).
+The package creates the `irp` user/group, installs `/etc/irp/irp.env` from the example (safe defaults), and enables the unit. To use the CLI as your normal user instead of `sudo irp …`, join the operator group and re-login: `sudo usermod -aG irp $USER` (the unit grants the group control-socket access; state files stay owner-only). Build it yourself with `scripts/build-linux-daemon-deb.sh` (requires Node.js >= 24, pnpm, and a prior `pnpm install --frozen-lockfile`).
 
 ### Option B — From a source checkout
 
-Requirements: Debian 13, Node.js >= 24, pnpm, `iproute2`, and (optional) `systemd-resolved` if you later want DNS experiments as root.
+Requirements: Debian 13, Node.js >= 24 (stock Debian 13 `nodejs` is older — install Node 24 from NodeSource as in Option A, since the daemon and CLI wrappers call `/usr/bin/node`), pnpm, `iproute2`, and (optional) `systemd-resolved` if you later want DNS experiments as root.
 
 ```bash
 git clone https://github.com/NahiraDev/InternetResiliencePlatform.git

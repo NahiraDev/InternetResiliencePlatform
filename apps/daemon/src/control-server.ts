@@ -6,9 +6,12 @@
  *
  * Security model:
  * - Unix socket only; the daemon never opens a TCP port for control.
- * - The parent directory is 0700 and the socket 0600, so only the daemon's user (root for the
- *   system service) can connect. There is no token because filesystem permissions are the
- *   authentication boundary; a stale socket from a dead process is replaced, a live one is not.
+ * - By default the parent directory is 0700 and the socket 0600, so only the daemon's user
+ *   (root for a user-run daemon, `irp` for the system service) can connect. The packaged
+ *   system service instead sets the socket mode to 0660 with a group-traversable runtime
+ *   directory, granting the `irp` group (operators) CLI access; there is no token because
+ *   filesystem permissions are the authentication boundary. A stale socket from a dead
+ *   process is replaced, a live one is not.
  * - Requests cannot request live mutation. `cycle` accepts only `simulation` or `safe`; the mode
  *   the daemon mutates in is fixed by its own configuration. Every cycle still runs through
  *   `ResilienceRuntime`, which stays the sole mutation authority.
@@ -281,12 +284,18 @@ const isLive = (path: string): Promise<boolean> =>
     probe.once('error', () => resolve(false));
   });
 
+export interface ControlServerOptions {
+  /** Socket permission bits after listen (default owner-only `0600`). */
+  readonly socketMode?: number;
+}
+
 export class ControlServer {
   private server: Server | undefined;
 
   constructor(
     private readonly socketPath: string,
     private readonly port: ControlPort,
+    private readonly options: ControlServerOptions = {},
   ) {}
 
   async start(): Promise<void> {
@@ -310,7 +319,7 @@ export class ControlServer {
       this.server!.once('error', reject);
       this.server!.listen(this.socketPath, () => resolve());
     });
-    chmodSync(this.socketPath, 0o600);
+    chmodSync(this.socketPath, this.options.socketMode ?? 0o600);
   }
 
   async stop(): Promise<void> {

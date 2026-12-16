@@ -75,6 +75,14 @@ describe('CLI command registration', () => {
     printJson({ status: 'created' });
     expect(spy).toHaveBeenCalledWith('{\n  "status": "created"\n}');
   });
+  it('reports the shipped package version, not a stale hardcoded one', async () => {
+    const { readFileSync } = await import('node:fs');
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      version: string;
+    };
+    expect(pkg.version).not.toBe('0.1.0');
+    expect(await run('version')).toContain(`InternetResiliencePlatform ${pkg.version}`);
+  });
 });
 
 describe('CLI talks to the running daemon', () => {

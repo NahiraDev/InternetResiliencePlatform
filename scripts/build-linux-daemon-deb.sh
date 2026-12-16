@@ -134,6 +134,7 @@ if [ -d /run/systemd/system ]; then
     systemctl start irp-daemon.service || true
   fi
 fi
+echo "irp-daemon: to use the irp CLI as your normal user, run: sudo usermod -aG irp \$USER (then log out and back in). Without it, run irp via sudo."
 exit 0
 EOF
 

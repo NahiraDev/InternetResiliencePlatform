@@ -75,6 +75,7 @@ import {
 } from './control-server.js';
 import { summarizeCapacitySession } from './capacity-control.js';
 import {
+  resolveControlSocketMode,
   resolveControlSocketPath,
   resolveRuntimeMode,
   resolveStateDirectory,
@@ -924,12 +925,14 @@ export class RuntimeDaemonHost {
     this.lifecycle = 'running';
     this.scheduler.start();
   }
-  /** Starts the owner-only control socket when a path is configured. */
+  /** Starts the control socket when a path is configured (owner-only unless configured otherwise). */
   async startControl(
     socketPath = resolveControlSocketPath(process.env),
   ): Promise<string | undefined> {
     if (!socketPath) return undefined;
-    this.controlServer = new ControlServer(socketPath, this.controlPort());
+    this.controlServer = new ControlServer(socketPath, this.controlPort(), {
+      socketMode: resolveControlSocketMode(process.env),
+    });
     await this.controlServer.start();
     return socketPath;
   }
