@@ -152,6 +152,66 @@ export const createProgram = (): Command => {
   ).action(async (opts: { socket?: string }) => printJson(await ask(opts, 'GET', '/v1/gateway')));
   remote(
     gateway
+      .command('list')
+      .description(
+        'List configured gateways with trust, lifecycle and selected/connected/operational state',
+      ),
+  ).action(async (opts: { socket?: string }) => {
+    const status = (await ask(opts, 'GET', '/v1/gateway')) as {
+      configured?: boolean;
+      selection?: Record<string, unknown> & { configured?: boolean };
+    };
+    const selection = status.selection ?? {};
+    printJson({
+      configured: status.configured ?? selection.configured ?? false,
+      selectedGatewayId: selection.selectedGatewayId,
+      connectedGatewayId: selection.connectedGatewayId,
+      operationalGatewayId: selection.operationalGatewayId,
+      committedGatewayId: selection.committedGatewayId,
+      gateways: selection.gateways ?? [],
+    });
+  });
+  remote(
+    gateway
+      .command('validate')
+      .description(
+        'Validate gateway configuration as the daemon sees it now (read-only; exits non-zero when invalid)',
+      ),
+  ).action(async (opts: { socket?: string }) => {
+    const status = (await ask(opts, 'GET', '/v1/gateway')) as {
+      configured?: boolean;
+      requested?: boolean;
+      configurationErrors?: string[];
+      enrollment?: { error?: string | null };
+      selection?: {
+        gateways?: Array<Record<string, unknown>>;
+        unaddressableSources?: Record<string, string>;
+      };
+    };
+    const configurationErrors = status.configurationErrors ?? [];
+    const enrollmentError = status.enrollment?.error ?? null;
+    const valid =
+      status.configured === true && configurationErrors.length === 0 && enrollmentError === null;
+    printJson({
+      valid,
+      requested: status.requested ?? false,
+      configured: status.configured ?? false,
+      configurationErrors,
+      enrollmentError,
+      unaddressableSources: status.selection?.unaddressableSources ?? {},
+      gateways: (status.selection?.gateways ?? []).map((gateway) => ({
+        gatewayId: gateway['gatewayId'],
+        endpoint: gateway['endpoint'],
+        protocol: gateway['protocol'],
+        underlaySourceId: gateway['underlaySourceId'],
+        trust: gateway['trust'],
+        lifecycle: gateway['lifecycle'],
+      })),
+    });
+    if (!valid) process.exitCode = EXIT.error;
+  });
+  remote(
+    gateway
       .command('revert <gatewayId>')
       .description(
         'Remove the committed gateway, verify it is gone, and hold selection until resume',

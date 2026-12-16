@@ -177,6 +177,48 @@ describe('irp gateway', () => {
     expect(await run('gateway', 'revert', 'gw', '--socket', socket)).toContain('incomplete');
     expect(process.exitCode).toBe(1);
   });
+
+  it('lists enrolled gateways with their selection state', async () => {
+    const socket = await serve(() => ({
+      configured: true,
+      selection: {
+        selectedGatewayId: 'gw-fast',
+        operationalGatewayId: 'gw-fast',
+        gateways: [
+          {
+            gatewayId: 'gw-fast',
+            underlaySourceId: 'linux-host:eth0',
+            endpoint: '198.51.100.10:51820',
+            protocol: 'wireguard',
+            trust: 'trusted',
+            lifecycle: 'active',
+            selected: true,
+            connected: true,
+            operational: true,
+            committed: true,
+          },
+        ],
+      },
+    }));
+    const output = await run('gateway', 'list', '--socket', socket);
+    expect(output).toContain('"gatewayId": "gw-fast"');
+    expect(output).toContain('"operationalGatewayId": "gw-fast"');
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it('validates gateway configuration and exits non-zero when invalid', async () => {
+    const socket = await serve(() => ({
+      configured: false,
+      requested: true,
+      configurationErrors: ['gateway enrollment: schemaVersion must be 1'],
+      enrollment: { error: 'gateway enrollment: schemaVersion must be 1' },
+      selection: { gateways: [] },
+    }));
+    const output = await run('gateway', 'validate', '--socket', socket);
+    expect(output).toContain('"valid": false');
+    expect(output).toContain('schemaVersion must be 1');
+    expect(process.exitCode).toBe(1);
+  });
 });
 
 describe('irp enable/disable --direct', () => {

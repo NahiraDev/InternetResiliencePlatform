@@ -41,9 +41,7 @@ import type {
   RuntimeContext,
 } from '@irp/resilience-runtime';
 import type { RoutingDestination, RoutingEngine } from '@irp/routing';
-import {
-  GatewayRegistrySelectionPlane as CanonicalGatewaySelectionPlane,
-} from '@irp/resilience-runtime';
+import { GatewayRegistrySelectionPlane as CanonicalGatewaySelectionPlane } from '@irp/resilience-runtime';
 import {
   createLinuxWireGuardIntegrationFromEnvironment,
   type LinuxWireGuardConfiguration,
@@ -55,10 +53,21 @@ import { createFileCapacityEvidenceSource } from './linux-capacity-evidence.js';
 import { createFileEntitlementSource } from './linux-entitlement.js';
 import { createLinuxInterfaceCounterReader } from './linux-interface-counters.js';
 import { FileGatewayUsageLedger } from './gateway-usage-ledger.js';
+import {
+  readLinuxGatewayEnrollmentFile,
+  type LinuxEnrolledGatewayIntegration,
+  type LinuxGatewayEnrollment,
+} from './linux-gateway-enrollment.js';
 
 export interface LinuxGatewaySelectionOptions {
   /** The WireGuard integration that carries gateway traffic. */
   readonly tunnel?: LinuxWireGuardIntegration;
+  /**
+   * Enrolled gateways (one WireGuard provider per gateway server). Mutually exclusive
+   * with `tunnel`: a composition uses either the single legacy WireGuard integration
+   * reached through trusted sources, or the enrollment file's gateway servers.
+   */
+  readonly enrolled?: LinuxEnrolledGatewayIntegration;
   /**
    * Connectivity source ids an operator explicitly trusts to act as a gateway.
    *
@@ -96,6 +105,7 @@ export interface LinuxGatewaySelectionEnvironment {
   readonly IRP_GATEWAY_DESTINATION_PORT?: string;
   readonly IRP_GATEWAY_CAPACITY_EVIDENCE_FILE?: string;
   readonly IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS?: string;
+  readonly IRP_GATEWAY_ENROLLMENT_FILE?: string;
 }
 
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
@@ -120,8 +130,7 @@ export function parseGatewayDestination(
 ): RoutingDestination | undefined {
   if (!host?.trim() || !port?.trim()) return undefined;
   const trimmed = host.trim();
-  if (isIP(trimmed) === 0)
-    throw new Error('IRP_GATEWAY_DESTINATION_HOST must be an IP literal');
+  if (isIP(trimmed) === 0) throw new Error('IRP_GATEWAY_DESTINATION_HOST must be an IP literal');
   const destinationPort = parsePort(port.trim(), 'IRP_GATEWAY_DESTINATION_PORT');
   return {
     kind: 'ip',
@@ -149,8 +158,7 @@ export function createLinuxGatewayEndpointResolver(
     tunnel: {
       protocol: 'wireguard',
       credentialRef: configuration.credentialRef,
-      routingMode:
-        configuration.tunnel.routingMode === 'fullTunnel' ? 'fullTunnel' : 'splitTunnel',
+      routingMode: configuration.tunnel.routingMode === 'fullTunnel' ? 'fullTunnel' : 'splitTunnel',
       addressCidr: configuration.addressCidr,
       allowedDestinations: [...configuration.allowedIPs],
       interfaceName: configuration.interfaceName,
@@ -179,15 +187,21 @@ export function createLinuxGatewaySelectionPlane(
   options: LinuxGatewaySelectionOptions,
 ): GatewayRegistrySelectionPlane | undefined {
   const tunnel = options.tunnel;
+  const enrolled = options.enrolled;
   const destination = options.destination;
   const trustedSourceIds = options.trustedSourceIds ?? [];
-  if (!tunnel || !destination || trustedSourceIds.length === 0) return undefined;
+  if (tunnel && enrolled)
+    throw new Error(
+      'gateway selection cannot combine the legacy WireGuard integration with enrolled gateways',
+    );
+  if (!enrolled && (!tunnel || trustedSourceIds.length === 0)) return undefined;
+  if (!destination) return undefined;
   if (options.entitlementFile && !options.capacityEvidenceFile)
     throw new Error('an entitlement file requires a capacity evidence file');
   if (options.entitlementFile && !options.stateDirectory)
     throw new Error('an entitlement file requires a state directory for the durable usage ledger');
 
-  const configuration = tunnel.configuration;
+  const configuration = tunnel?.configuration;
   const verifyDestination = createLinuxDestinationVerifier({
     port: destination.port ?? 443,
     ...(options.destinationTimeoutMs === undefined
@@ -196,7 +210,7 @@ export function createLinuxGatewaySelectionPlane(
     ...(options.netns ? { netns: options.netns } : {}),
   });
 
-  // One registry, shared with the fleet manager that accounts for the single tunnel's capacity.
+  // One registry, shared with the fleet manager that accounts for the tunnel capacity.
   const registry = new InMemoryGatewayRegistry();
   const underlay = createLinuxGatewayUnderlay(connectivity, options.netns);
   return new CanonicalGatewaySelectionPlane(connectivity, {
@@ -204,7 +218,14 @@ export function createLinuxGatewaySelectionPlane(
     enabled: true,
     registry,
     fleetManager: new InMemoryGatewayFleetManager(registry),
-    probe: new LinuxUnderlayGatewayProbe(underlay, options.netns),
+    probe: new LinuxUnderlayGatewayProbe(
+      underlay,
+      options.netns,
+      enrolled
+        ? (gatewayId) =>
+            enrolled.resolutions().find((r) => r.gatewayId === gatewayId)?.underlaySourceId
+        : undefined,
+    ),
     tunnelRemoved: createLinuxInterfaceRemovedCheck(options.netns),
     routeUsesInterface: createLinuxRouteUsesInterfaceCheck(options.netns),
     ...(options.stateDirectory
@@ -214,7 +235,12 @@ export function createLinuxGatewaySelectionPlane(
           ),
         }
       : {}),
-    endpointResolver: createLinuxGatewayEndpointResolver(configuration),
+    ...(enrolled
+      ? {
+          enrolledGateways: enrolled.resolutions,
+          tunnelProviderFor: enrolled.tunnelProviderFor,
+        }
+      : { endpointResolver: createLinuxGatewayEndpointResolver(configuration!) }),
     ...(options.capacityEvidenceFile
       ? {
           capacityAdmission: {
@@ -234,8 +260,10 @@ export function createLinuxGatewaySelectionPlane(
           },
         }
       : {}),
-    trustedGatewayIds: [...trustedSourceIds],
-    tunnelControlPlane: tunnel.controlPlane,
+    trustedGatewayIds: enrolled
+      ? () => [...new Set([...trustedSourceIds, ...enrolled.trustedGatewayIds()])]
+      : [...trustedSourceIds],
+    tunnelControlPlane: enrolled ? enrolled.controlPlane : tunnel!.controlPlane,
     ...(options.routing ? { routing: options.routing } : {}),
     verifyDestination: verifyDestination as (
       destination: RoutingDestination,
@@ -260,6 +288,7 @@ export function readLinuxGatewaySelectionEnvironment(
   readonly capacityEvidenceFile: string | undefined;
   readonly capacityMaxEvidenceAgeMs: number | undefined;
   readonly entitlementFile: string | undefined;
+  readonly gatewayEnrollmentFile: string | undefined;
 } {
   const enabled = TRUE_VALUES.has((env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase());
   const trustedSourceIds = (env.IRP_GATEWAY_TRUSTED_SOURCE_IDS ?? '')
@@ -289,11 +318,15 @@ export function readLinuxGatewaySelectionEnvironment(
     throw new Error('IRP_GATEWAY_ENTITLEMENT_FILE must be an absolute path');
   if (entitlementFile !== undefined && capacityEvidenceFile === undefined)
     throw new Error('IRP_GATEWAY_ENTITLEMENT_FILE requires IRP_GATEWAY_CAPACITY_EVIDENCE_FILE');
+  const gatewayEnrollmentFile = env.IRP_GATEWAY_ENROLLMENT_FILE?.trim() || undefined;
+  if (gatewayEnrollmentFile !== undefined && !isAbsolute(gatewayEnrollmentFile))
+    throw new Error('IRP_GATEWAY_ENROLLMENT_FILE must be an absolute path');
   return {
     enabled,
     trustedSourceIds,
     destination,
     entitlementFile,
+    gatewayEnrollmentFile,
     capacityEvidenceFile,
     capacityMaxEvidenceAgeMs: maxAgeSeconds === undefined ? undefined : maxAgeSeconds * 1000,
   };
@@ -313,7 +346,11 @@ export interface LinuxUplinkFailoverEnvironment {
   };
 }
 
-const positiveInteger = (name: string, raw: string | undefined, max: number): number | undefined => {
+const positiveInteger = (
+  name: string,
+  raw: string | undefined,
+  max: number,
+): number | undefined => {
   if (raw === undefined || raw.trim() === '') return undefined;
   const value = Number(raw.trim());
   if (!Number.isInteger(value) || value < 1 || value > max) {
@@ -322,7 +359,11 @@ const positiveInteger = (name: string, raw: string | undefined, max: number): nu
   return value;
 };
 
-const nonNegativeInteger = (name: string, raw: string | undefined, max: number): number | undefined => {
+const nonNegativeInteger = (
+  name: string,
+  raw: string | undefined,
+  max: number,
+): number | undefined => {
   if (raw === undefined || raw.trim() === '') return undefined;
   const value = Number(raw.trim());
   if (!Number.isInteger(value) || value < 0 || value > max) {
@@ -339,23 +380,42 @@ const nonNegativeInteger = (name: string, raw: string | undefined, max: number):
 export function readLinuxUplinkFailoverEnvironment(
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): LinuxUplinkFailoverEnvironment | undefined {
-  if (!TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase())) return undefined;
+  if (!TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase()))
+    return undefined;
   const uplinks = (env.IRP_UPLINK_FAILOVER_INTERFACES ?? '')
     .split(',')
     .map((value) => value.trim())
     .filter(Boolean);
   const probeHost = (env.IRP_UPLINK_FAILOVER_PROBE_HOST ?? '').trim();
-  const probePort = positiveInteger('IRP_UPLINK_FAILOVER_PROBE_PORT', env.IRP_UPLINK_FAILOVER_PROBE_PORT, 65_535);
+  const probePort = positiveInteger(
+    'IRP_UPLINK_FAILOVER_PROBE_PORT',
+    env.IRP_UPLINK_FAILOVER_PROBE_PORT,
+    65_535,
+  );
   const missing = [
     ...(uplinks.length >= 2 ? [] : ['IRP_UPLINK_FAILOVER_INTERFACES (at least two interfaces)']),
     ...(probeHost ? [] : ['IRP_UPLINK_FAILOVER_PROBE_HOST']),
     ...(probePort ? [] : ['IRP_UPLINK_FAILOVER_PROBE_PORT']),
   ];
   if (missing.length) throw new Error(`uplink failover: requires ${missing.join(', ')}`);
-  const timeout = positiveInteger('IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS', env.IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS, 30_000);
-  const metric = positiveInteger('IRP_UPLINK_FAILOVER_RESERVED_METRIC', env.IRP_UPLINK_FAILOVER_RESERVED_METRIC, 1_000_000);
-  const threshold = positiveInteger('IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD', env.IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD, 10);
-  const failbackEnabled = TRUE_VALUES.has((env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase());
+  const timeout = positiveInteger(
+    'IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS',
+    env.IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS,
+    30_000,
+  );
+  const metric = positiveInteger(
+    'IRP_UPLINK_FAILOVER_RESERVED_METRIC',
+    env.IRP_UPLINK_FAILOVER_RESERVED_METRIC,
+    1_000_000,
+  );
+  const threshold = positiveInteger(
+    'IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD',
+    env.IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD,
+    10,
+  );
+  const failbackEnabled = TRUE_VALUES.has(
+    (env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase(),
+  );
   const failback = failbackEnabled
     ? {
         successThreshold:
@@ -397,9 +457,13 @@ export interface LinuxNetworkingEnvironment {
     readonly trustedSourceIds: readonly string[];
     readonly destination: RoutingDestination;
     readonly capacityEvidenceFile?: string;
-  /** Tenant entitlement file; enables quota enforcement and real byte metering. */
-  readonly entitlementFile?: string;
+    /** Tenant entitlement file; enables quota enforcement and real byte metering. */
+    readonly entitlementFile?: string;
     readonly capacityMaxEvidenceAgeMs?: number;
+    /** Host-held gateway enrollment file; when set, gateways come from enrollment, not trusted sources. */
+    readonly gatewayEnrollmentFile?: string;
+    /** Startup snapshot of the enrollment file, when configured and read successfully. */
+    readonly gatewayEnrollment?: LinuxGatewayEnrollment;
   };
   /** The operator asked for gateway selection, whether or not it could be configured. */
   readonly gatewaySelectionRequested?: boolean;
@@ -435,10 +499,30 @@ export function readLinuxNetworkingEnvironment(
       errors.push(
         'gateway capacity evidence: IRP_GATEWAY_CAPACITY_EVIDENCE_FILE requires IRP_GATEWAY_SELECTION_ENABLED=1',
       );
+    if (!selection.enabled && selection.gatewayEnrollmentFile)
+      errors.push(
+        'gateway enrollment: IRP_GATEWAY_ENROLLMENT_FILE requires IRP_GATEWAY_SELECTION_ENABLED=1',
+      );
+    let gatewayEnrollment: LinuxGatewayEnrollment | undefined;
+    if (selection.enabled && selection.gatewayEnrollmentFile) {
+      try {
+        gatewayEnrollment = readLinuxGatewayEnrollmentFile(selection.gatewayEnrollmentFile);
+      } catch (error) {
+        errors.push(`gateway enrollment: ${message(error)}`);
+      }
+    }
     if (selection.enabled) {
+      const usingEnrollment = selection.gatewayEnrollmentFile !== undefined;
       const missing = [
-        ...(wireGuard ? [] : ['a valid WireGuard configuration (IRP_TUNNEL_ENABLED=1)']),
-        ...(selection.trustedSourceIds.length ? [] : ['IRP_GATEWAY_TRUSTED_SOURCE_IDS']),
+        ...(usingEnrollment || wireGuard
+          ? []
+          : ['a valid WireGuard configuration (IRP_TUNNEL_ENABLED=1)']),
+        ...(usingEnrollment || selection.trustedSourceIds.length
+          ? []
+          : ['IRP_GATEWAY_TRUSTED_SOURCE_IDS']),
+        ...(gatewayEnrollment || !usingEnrollment
+          ? []
+          : ['a readable IRP_GATEWAY_ENROLLMENT_FILE']),
         ...(selection.destination
           ? []
           : ['IRP_GATEWAY_DESTINATION_HOST and IRP_GATEWAY_DESTINATION_PORT']),
@@ -455,6 +539,10 @@ export function readLinuxNetworkingEnvironment(
           ...(selection.capacityMaxEvidenceAgeMs === undefined
             ? {}
             : { capacityMaxEvidenceAgeMs: selection.capacityMaxEvidenceAgeMs }),
+          ...(selection.gatewayEnrollmentFile
+            ? { gatewayEnrollmentFile: selection.gatewayEnrollmentFile }
+            : {}),
+          ...(gatewayEnrollment ? { gatewayEnrollment } : {}),
         };
     }
   } catch (error) {
@@ -465,13 +553,19 @@ export function readLinuxNetworkingEnvironment(
     uplinkFailover = readLinuxUplinkFailoverEnvironment(env);
     if (uplinkFailover && gatewaySelectionRequested) {
       uplinkFailover = undefined;
-      errors.push('uplink failover: cannot be enabled together with gateway selection; both manage routes');
+      errors.push(
+        'uplink failover: cannot be enabled together with gateway selection; both manage routes',
+      );
     }
   } catch (error) {
     errors.push(message(error));
   }
-  const failbackRequested = TRUE_VALUES.has((env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase());
-  const uplinkFailoverRequested = TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase());
+  const failbackRequested = TRUE_VALUES.has(
+    (env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase(),
+  );
+  const uplinkFailoverRequested = TRUE_VALUES.has(
+    (env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase(),
+  );
   if (failbackRequested && !uplinkFailoverRequested) {
     errors.push('uplink failback: requires IRP_UPLINK_FAILOVER_ENABLED=1');
   }
