@@ -49,6 +49,28 @@ sudo irp status
 
 Without systemd: `IRP_STATE_DIR=$HOME/.irp IRP_CONTROL_SOCKET=$HOME/.irp/irp.sock node apps/daemon/dist/index.js`.
 
+## Direct Mode: one-action activation (recommended)
+
+Direct Mode manages your **existing** physical connection(s) — no VPN, proxy, tunnel, remote gateway or external provider is installed, started or required. One explicit action performs a read-only preflight (distro/kernel, root, systemd unit, physical interfaces, default routes, route manager, per-link DNS, a real resolver lookup), takes a verbatim backup of `/etc/irp/irp.env`, writes only the Direct Mode keys (`IRP_RUNTIME_MODE=live`, `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, `IRP_RUNTIME_ENABLED=1`), enables/starts the service, and verifies through the daemon's own health that it is genuinely live-authorized and managing:
+
+```bash
+sudo irp enable --direct
+# Two genuinely independent uplinks? Also configure the failover probe (IPv4 literal
+# reachable via both uplinks) in the same action:
+sudo irp enable --direct --probe-host <ipv4> --probe-port <port>
+sudo irp status
+```
+
+The result is printed as JSON with `state` one of `healthy`, `degraded`, `blocked` or `no-upstream`, plus the exact reasons. Exit code is non-zero unless `healthy`. With one physical connection there is no failover to claim — the daemon monitors it and recovers what it safely can; with two, a dedicated 1-second interface-bound probe loop detects a dead active uplink and wakes the scheduler immediately instead of waiting for the 30-second cycle, and the route change still goes through the canonical verified transaction. Session continuity across a failover is **not** guaranteed: existing TCP/UDP flows through the old default route are interrupted by the route change; new connections use the new uplink.
+
+Undo at any time (restores the pre-activation configuration lines verbatim — whatever they were before activation — and restarts the service in that configuration if it is running):
+
+```bash
+sudo irp disable --direct
+```
+
+Installation alone never enables live mutation; activation is explicit, reversible, and preserves every non-IRP line of your env file. IRP cannot create bandwidth your ISP doesn't provide, bypass ISP restrictions, or keep sessions alive across a physical link loss.
+
 ## Start / stop / status
 
 ```bash

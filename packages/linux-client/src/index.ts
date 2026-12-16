@@ -339,7 +339,7 @@ export class LinuxProductionRuntime {
       ),
       cooldownMs: schedulerInteger(
         options.scheduler?.cooldownMs,
-        5_000,
+        1_000,
         'cooldownMs',
         0,
         3_600_000,
@@ -380,7 +380,22 @@ export class LinuxProductionRuntime {
         options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
       ...(options.wireGuard ? { wireGuard: options.wireGuard } : {}),
       ...(options.gatewaySelection ? { gatewaySelection: options.gatewaySelection } : {}),
-      ...(options.uplinkFailover ? { uplinkFailover: options.uplinkFailover } : {}),
+      ...(options.uplinkFailover
+        ? {
+            uplinkFailover: {
+              ...options.uplinkFailover,
+              startProbing: true,
+              // Synchronous availability answer: the transition stays pending in the
+              // failover owner until autonomy creates the scheduler and accepts the wake.
+              onActiveUplinkDown: () => {
+                const scheduler = this.scheduler;
+                if (!scheduler) return false;
+                void scheduler.wake();
+                return true;
+              },
+            },
+          }
+        : {}),
     });
     this.observer = new LinuxObservationProvider(this.controlPlane.connectivity);
     this.composition =
@@ -452,7 +467,10 @@ export class LinuxProductionRuntime {
         executionBudgetMs: this.schedulerSettings.executionBudgetMs,
       });
       this.scheduler.start();
+      // Probing was already running; a down-transition that occurred before this
+      // scheduler existed stays pending in the failover owner and re-fires next tick.
     } else if (!enabled && this.autonomousMode) {
+      this.controlPlane.uplinkFailover?.stopProbing();
       this.scheduler?.stop();
       if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
         throw new Error('Linux runtime scheduler did not become idle before autonomy was disabled');
@@ -463,6 +481,7 @@ export class LinuxProductionRuntime {
   }
 
   async stop(): Promise<void> {
+    this.controlPlane.uplinkFailover?.stopProbing();
     this.scheduler?.stop();
     if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
       throw new Error('Linux runtime scheduler did not become idle before shutdown');
@@ -752,6 +771,7 @@ export {
 } from './linux-https-destination-probe.js';
 export * from './linux-uplink-failover.js';
 export * from './linux-gateway-selection.js';
+export * from './linux-host-detection.js';
 export * from './linux-entitlement.js';
 
 export * from './linux-observation-provider.js';

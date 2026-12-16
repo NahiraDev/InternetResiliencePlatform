@@ -38,7 +38,16 @@ Without systemd: `IRP_STATE_DIR=$HOME/.irp IRP_CONTROL_SOCKET=$HOME/.irp/irp.soc
 | `live`             | May apply route/DNS changes. Refused at startup unless `IRP_ENABLE_LIVE_ROUTE_MUTATION=true` is also set. Needs `CAP_NET_ADMIN`. |
 
 `IRP_RUNTIME_ENABLED=1` starts the periodic 30 s cycle; otherwise cycles run when requested.
-Live mode can never be requested over the control socket or from the CLI.
+Live mode can never be requested over the control socket or from a cycle request. The one
+operator activation that persists live configuration is the explicit host-local action
+`sudo irp enable --direct` (Direct Mode): read-only preflight, verbatim `irp.env` backup,
+managed-keys-only write, service enable/restart, daemon-health verification
+(`healthy`/`degraded`/`blocked`/`no-upstream`). `sudo irp disable --direct` restores the
+pre-activation values. Direct Mode manages only the host's existing physical uplinks — no
+VPN/proxy/tunnel/gateway/provider is involved or required. With two independent uplinks and
+a failover probe configured, a dedicated 1 s interface-bound probe loop wakes the scheduler
+on active-uplink loss instead of waiting for the 30 s cycle; with one uplink there is no
+failover capacity to claim. Existing TCP/UDP sessions do not survive a default-route change.
 
 ## What the daemon is authorized to do
 

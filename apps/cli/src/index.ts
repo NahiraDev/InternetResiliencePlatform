@@ -13,7 +13,10 @@ import {
 } from '@irp/resilience-runtime';
 
 import { assessDaemon, EXIT, summarizeDecision } from './diagnostics.js';
+import { disableDirectMode, enableDirectMode, realDirectModeIO } from './direct-mode.js';
 import { existsSync } from 'node:fs';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 
 export class CliError extends Error {
   constructor(
@@ -384,6 +387,74 @@ export const createProgram = (): Command => {
     }
     if (opts.full) report.localNetwork = await new ConnectivityMonitor().status();
     printJson(report);
+  });
+
+  const directIO = (opts: { socket?: string }) =>
+    realDirectModeIO({
+      askHealth: () => ask(opts, 'GET', '/v1/health'),
+      dnsLookup: (host) => dnsLookup(host),
+    });
+  const directExitCode = (state: string): number =>
+    state === 'healthy' ? EXIT.ok : state === 'blocked' ? EXIT.blocked : EXIT.degraded;
+
+  remote(
+    program
+      .command('enable')
+      .description(
+        'Activate Direct Mode: one explicit action that preflights the host, persists live direct-connect daemon configuration, enables the service and verifies it (no VPN/proxy/tunnel/gateway involved)',
+      )
+      .option(
+        '--direct',
+        "explicit acknowledgement: let IRP manage this host's existing uplinks (routes/DNS only as the daemon's journaled, reversible policy already decides)",
+      )
+      .option(
+        '--probe-host <ipv4>',
+        'failover probe IPv4 literal reachable via both uplinks (two-upstream hosts only)',
+      )
+      .option('--probe-port <port>', 'failover probe TCP port'),
+  ).action(
+    async (opts: { socket?: string; direct?: boolean; probeHost?: string; probePort?: string }) => {
+      if (!opts.direct)
+        throw new CliError(
+          'Direct Mode activation is explicit: rerun as `sudo irp enable --direct` so the acknowledgement is unambiguous',
+        );
+      let probePort: number | undefined;
+      if (opts.probePort !== undefined) {
+        probePort = Number(opts.probePort);
+        if (!Number.isSafeInteger(probePort) || probePort < 1 || probePort > 65535)
+          throw new CliError('--probe-port must be a whole TCP port between 1 and 65535');
+      }
+      if (opts.probeHost !== undefined && isIP(opts.probeHost) !== 4)
+        throw new CliError(
+          '--probe-host must be an IPv4 literal (the failover probe binds per interface)',
+        );
+      const report = await enableDirectMode(directIO(opts), {
+        ...(opts.probeHost !== undefined ? { probeHost: opts.probeHost } : {}),
+        ...(probePort !== undefined ? { probePort } : {}),
+      });
+      printJson(report);
+      process.exitCode = directExitCode(report.state);
+    },
+  );
+
+  remote(
+    program
+      .command('disable')
+      .description(
+        'Deactivate Direct Mode: restore the pre-activation daemon configuration and restart the service in safe mode (only IRP-owned keys are touched)',
+      )
+      .option(
+        '--direct',
+        'explicit acknowledgement: stop Direct Mode and restore the prior configuration',
+      ),
+  ).action(async (opts: { socket?: string; direct?: boolean }) => {
+    if (!opts.direct)
+      throw new CliError(
+        'Direct Mode deactivation is explicit: rerun as `sudo irp disable --direct` so the acknowledgement is unambiguous',
+      );
+    const report = await disableDirectMode(directIO(opts));
+    printJson(report);
+    process.exitCode = report.restored ? EXIT.ok : EXIT.error;
   });
   return program;
 };

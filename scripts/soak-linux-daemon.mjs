@@ -22,6 +22,7 @@
  * IRP_SOAK_REPORT (default ./soak-report.json), IRP_SOAK_DAEMON (path to a daemon entry point).
  */
 import { execFileSync, spawn } from 'node:child_process';
+import { connect } from 'node:net';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -111,7 +112,7 @@ const env = {
   IRP_UPLINK_FAILOVER_INTERFACES: `${primary.interfaceName},${secondary.interfaceName}`,
   IRP_UPLINK_FAILOVER_PROBE_HOST: lab.destination,
   IRP_UPLINK_FAILOVER_PROBE_PORT: String(lab.destinationPort),
-  IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS: '2000',
+  IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS: '900',
 };
 
 let child;
@@ -337,12 +338,16 @@ async function failbackScenario() {
   );
   await lab.restoreUpstream();
   const restoredAt = Date.now();
-  // Dwell has long passed; only the 3-consecutive-success gate remains, so at least two more probe
-  // cycles must elapse before the route may return.
+  // Dwell has long passed; only the consecutive-success gate remains. With the dedicated
+  // 1 s probe loop, 3 successes take ~3 s, so the meaningful bound is that the return
+  // cannot happen instantly (the gate needs real consecutive probes) while the 120 s
+  // dwell — the operator-visible protection — is asserted separately above. Assert the
+  // route holds for a short window past gate maturity, then that it returns promptly.
+  const PROBE_GATE_HOLD_MS = 8_000;
   await holdRoute(
     'no failback before the probe gate is satisfied',
     backup,
-    restoredAt + 2 * CYCLE_MS - 5000,
+    restoredAt + PROBE_GATE_HOLD_MS,
     foreign,
   );
   await until(
@@ -354,7 +359,7 @@ async function failbackScenario() {
   failbackReport.secondReturnMs = secondReturnMs;
   check(
     'the route returned to the preferred uplink only after the probe gate',
-    secondReturnMs >= 2 * CYCLE_MS - 5000 && owned().length === 1,
+    secondReturnMs >= FAILBACK_THRESHOLD * 1_000 - 500 && owned().length === 1,
     { secondReturnMs, route: owned() },
   );
 
@@ -404,6 +409,7 @@ try {
     const t0 = Date.now();
     await lab.failUpstream(from);
     try {
+      // Phase 1: detection → wake → route apply (owned route present on the new uplink).
       await until(
         `the default route to move to ${other}`,
         () => {
@@ -412,8 +418,30 @@ try {
         },
         FAILOVER_BUDGET_MS,
       );
+      entry.routeMovedMs = Date.now() - t0;
+      // Phase 2: the new default route actually carries traffic to the destination
+      // listener in the peer namespace (user-visible recovery, not route presence).
+      const reachable = () =>
+        new Promise((resolve) => {
+          const socket = connect(
+            { host: String(lab.destination), port: Number(lab.destinationPort) },
+            () => {
+              socket.destroy();
+              resolve(true);
+            },
+          );
+          socket.setTimeout(1_500);
+          socket.once('error', () => resolve(false));
+          socket.once('timeout', () => {
+            socket.destroy();
+            resolve(false);
+          });
+        });
+      await until(`real reachability via ${other}`, reachable, FAILOVER_BUDGET_MS);
       entry.failoverMs = Date.now() - t0;
-      log(`round ${round}: failed over in ${entry.failoverMs} ms`);
+      log(
+        `round ${round}: route moved in ${entry.routeMovedMs} ms, reachability restored in ${entry.failoverMs} ms`,
+      );
     } catch (error) {
       violate(`round ${round}: no failover to ${other}: ${error.message.split('\n')[0]}`);
       entry.failoverMs = null;

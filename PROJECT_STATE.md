@@ -51,6 +51,7 @@ The following statements describe source and automated test/CI evidence present 
 - Linux network-namespace tests exercise gateway daemon behavior, route/tunnel lifecycle, destination verification and failover paths.
 - Debian 13 package build and clean-install/systemd acceptance checks are included in CI.
 - Live mode remains opt-in and authorization-gated. Status must distinguish requested/configured/selected/connected/committed/operational state and report blockers.
+- **Direct Mode (local branch `feat/linux-activation-path`, not merged at reconciliation):** `irp enable --direct` / `irp disable --direct` provide the one-action activation path over the existing physical uplinks (no VPN/proxy/tunnel/gateway/provider dependency): read-only preflight, verbatim env backup, managed-keys-only live configuration, service enable/restart, daemon-health verdict (`healthy`/`degraded`/`blocked`/`no-upstream`). Failover keys are written only with two independent default-route uplinks plus an explicit probe; a dedicated 1 s interface-bound probe loop wakes the canonical scheduler on active-uplink loss (the 30 s cycle alone measured ~53 s worst-case in the namespace soak by construction: 2 failed cycles × 30 s). Live DNS switches verify by resolver readback. Namespace/test evidence only; physical two-uplink timing remains unverified (#323).
 - Gateway/tunnel behavior is not a claim that full-tunnel routing, arbitrary remote relay discovery, or every host mutation is available.
 
 ### Destination-aware route intent (PR #586 — merged)
