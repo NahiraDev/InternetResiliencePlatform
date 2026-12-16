@@ -205,12 +205,14 @@ export const assessDirectHealth = (health: unknown): { state: DirectState; reaso
   const warnings = arr(obj(h['startup'])['warnings']).map(String).filter(Boolean);
   if (reasons.length === 0 && warnings.length === 0) return { state: 'healthy', reasons: [] };
   if (sources.length === 0 && authorization['liveActive'] === true)
-    return { state: 'no-upstream', reasons };
+    return { state: 'no-upstream', reasons: [...reasons, ...warnings] };
   if (authorization['liveActive'] !== true) return { state: 'blocked', reasons };
   return { state: 'degraded', reasons: [...reasons, ...warnings] };
 };
 
 const MANAGED = new Set<string>(MANAGED_KEYS);
+const MANAGED_HEADER =
+  '# IRP Direct Mode — written by `irp enable --direct`; restore with `irp disable --direct`.';
 
 const managedLines = (content: string): string[] => {
   const lines: string[] = [];
@@ -225,6 +227,7 @@ const withoutManagedKeys = (content: string): string => {
   const kept = content
     .split('\n')
     .filter((line) => {
+      if (line.trim() === MANAGED_HEADER) return false;
       const match = /^#?\s*([A-Z_]+)=/.exec(line.trim());
       return !(match && MANAGED.has(match[1]!));
     })
@@ -240,7 +243,7 @@ const buildManagedBlock = (
   } | null,
 ): string => {
   const lines = [
-    '# IRP Direct Mode — written by `irp enable --direct`; restore with `irp disable --direct`.',
+    MANAGED_HEADER,
     'IRP_RUNTIME_MODE=live',
     'IRP_ENABLE_LIVE_ROUTE_MUTATION=true',
     'IRP_RUNTIME_ENABLED=1',
@@ -363,9 +366,11 @@ export const enableDirectMode = async (
     );
 
   // Persist: verbatim backup of the pre-activation file (once), then managed block only.
+  // The backup is staged and renamed like the env file: a crash mid-write must never leave
+  // a truncated backup that the next activation would then treat as the original.
   const original = io.readTextFile(io.envFile);
   if (original !== undefined && !io.fileExists(io.backupFile))
-    io.writeTextFile(io.backupFile, original, 0o600);
+    writeFileAtomic(io, io.backupFile, original);
   const base = withoutManagedKeys(original ?? '');
   const enabledContent = `${base}${buildManagedBlock(failover)}`;
   writeFileAtomic(io, io.envFile, enabledContent);
@@ -431,12 +436,30 @@ export const disableDirectMode = async (io: DirectModeIO): Promise<DirectDisable
   const reasons: string[] = [];
   const current = io.readTextFile(io.envFile) ?? '';
   const backup = io.readTextFile(io.backupFile);
-  const restoredBlock = backup
-    ? managedLines(backup)
-    : ['IRP_RUNTIME_MODE=safe', '#IRP_ENABLE_LIVE_ROUTE_MUTATION=true', 'IRP_RUNTIME_ENABLED=1'];
+  const PACKAGED_SAFE_DEFAULTS = [
+    'IRP_RUNTIME_MODE=safe',
+    '#IRP_ENABLE_LIVE_ROUTE_MUTATION=true',
+    'IRP_RUNTIME_ENABLED=1',
+  ];
+  let restoredBlock: string[];
+  if (backup !== undefined) {
+    restoredBlock = managedLines(backup);
+  } else {
+    const currentManaged = managedLines(current);
+    const alreadySafe = currentManaged.some((line) => line.trim() === 'IRP_RUNTIME_MODE=safe');
+    const grantsLive = currentManaged.some((line) => {
+      const trimmed = line.trim();
+      return (
+        trimmed === 'IRP_RUNTIME_MODE=live' || trimmed === 'IRP_ENABLE_LIVE_ROUTE_MUTATION=true'
+      );
+    });
+    // Without a backup, never leave live authorization behind; an already-safe managed block
+    // is kept as-is so repeated deactivation is idempotent.
+    restoredBlock = alreadySafe && !grantsLive ? currentManaged : PACKAGED_SAFE_DEFAULTS;
+  }
   writeFileAtomic(io, io.envFile, `${withoutManagedKeys(current)}${restoredBlock.join('\n')}\n`);
   if (backup !== undefined) io.removeFile(io.backupFile);
-  else reasons.push('no pre-activation backup found; packaged safe defaults were restored');
+  else reasons.push('no pre-activation backup found; packaged safe defaults were restored or kept');
   try {
     const active =
       (

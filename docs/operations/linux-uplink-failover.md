@@ -18,18 +18,18 @@ plans, and `LinuxRouteExecutor` mutates with its journal, rollback and restart r
 Off by default. Every input is explicit; a wrong value is reported as a configuration error and the
 feature stays off.
 
-| Variable | Meaning |
-| --- | --- |
-| `IRP_UPLINK_FAILOVER_ENABLED` | `1` to enable |
-| `IRP_UPLINK_FAILOVER_INTERFACES` | At least two interface names, comma separated, preferred first. The order only breaks ties between working uplinks |
-| `IRP_UPLINK_FAILOVER_PROBE_HOST` | IPv4 literal reached through each uplink in turn (no host names: no DNS) |
-| `IRP_UPLINK_FAILOVER_PROBE_PORT` | TCP port on that host |
-| `IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS` | Optional, default 2000 |
-| `IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD` | Optional, consecutive failed probes before an uplink counts as down, default 2 |
-| `IRP_UPLINK_FAILOVER_RESERVED_METRIC` | Optional, default 10 |
-| `IRP_UPLINK_FAILBACK_ENABLED` | Optional; must be `1` to enable controlled failback (off by default) |
-| `IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD` | Optional; consecutive successful probes on the preferred uplink, default 3 (range 2–10) |
-| `IRP_UPLINK_FAILBACK_MIN_DWELL_MS` | Optional; minimum time on the current IRP-owned route before failback, default 120000 ms (range 0–86400000) |
+| Variable                                | Meaning                                                                                                            |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `IRP_UPLINK_FAILOVER_ENABLED`           | `1` to enable                                                                                                      |
+| `IRP_UPLINK_FAILOVER_INTERFACES`        | At least two interface names, comma separated, preferred first. The order only breaks ties between working uplinks |
+| `IRP_UPLINK_FAILOVER_PROBE_HOST`        | IPv4 literal reached through each uplink in turn (no host names: no DNS)                                           |
+| `IRP_UPLINK_FAILOVER_PROBE_PORT`        | TCP port on that host                                                                                              |
+| `IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS`  | Optional, default 900 (short enough to finish inside the 1 s detection loop)                                       |
+| `IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD` | Optional, consecutive failed probes before an uplink counts as down, default 2                                     |
+| `IRP_UPLINK_FAILOVER_RESERVED_METRIC`   | Optional, default 10                                                                                               |
+| `IRP_UPLINK_FAILBACK_ENABLED`           | Optional; must be `1` to enable controlled failback (off by default)                                               |
+| `IRP_UPLINK_FAILBACK_SUCCESS_THRESHOLD` | Optional; consecutive successful probes on the preferred uplink, default 3 (range 2–10)                            |
+| `IRP_UPLINK_FAILBACK_MIN_DWELL_MS`      | Optional; minimum time on the current IRP-owned route before failback, default 120000 ms (range 0–86400000)        |
 
 Mutations also need the usual live-mutation settings (`IRP_RUNTIME_MODE=live`,
 `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, `CAP_NET_ADMIN`). Without them the cycle is simulated and the

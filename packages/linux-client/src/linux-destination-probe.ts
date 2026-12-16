@@ -33,7 +33,7 @@ import type { RoutingDestination } from '@irp/routing';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_PROBE_TIMEOUT_MS = 900;
+export const DEFAULT_PROBE_TIMEOUT_MS = 2_000;
 const MIN_PROBE_TIMEOUT_MS = 100;
 const MAX_PROBE_TIMEOUT_MS = 30_000;
 /** Extra wall-clock allowance for the probe child to start, connect and report. */

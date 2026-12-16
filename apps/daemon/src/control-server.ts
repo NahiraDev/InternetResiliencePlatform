@@ -243,6 +243,7 @@ const capacityProvisionRequest = (body: unknown): CapacityProvisionRequest => {
 const MAX_BODY_BYTES = 4 * 1024;
 
 const send = (response: ServerResponse, status: number, body: unknown): void => {
+  if (response.writableEnded) return;
   const text = JSON.stringify(body);
   response.writeHead(status, {
     'content-type': 'application/json',
@@ -295,7 +296,16 @@ export class ControlServer {
         throw new Error(`another daemon is already listening on ${this.socketPath}`);
       unlinkSync(this.socketPath); // stale socket from a crashed process
     }
-    this.server = createServer((req, res) => void this.handle(req, res));
+    this.server = createServer((req, res) => {
+      // Never fire-and-forget: a handler rejection must never leave the socket hanging or crash
+      // the process. Always answer with a JSON error, and never write after the response is done.
+      this.handle(req, res).catch((error) => {
+        if (res.writableEnded) return;
+        send(res, (error as { status?: number }).status ?? 500, {
+          error: error instanceof Error ? error.message : 'internal error',
+        });
+      });
+    });
     await new Promise<void>((resolve, reject) => {
       this.server!.once('error', reject);
       this.server!.listen(this.socketPath, () => resolve());

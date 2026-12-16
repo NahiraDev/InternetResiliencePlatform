@@ -50,6 +50,11 @@ const MAX_UPLINK_FAILBACK_DWELL_MS = 86_400_000;
 const MEASUREMENT_TTL_MS = 5_000;
 /** Default cadence of the dedicated bound-probe loop (see `startProbing`). */
 export const DEFAULT_UPLINK_PROBE_INTERVAL_MS = 1_000;
+/**
+ * Failover probes must finish inside one probe interval so a 1 s loop never stacks probes. This is
+ * scoped to the failover probe; general destination verification keeps its own longer default.
+ */
+export const DEFAULT_FAILOVER_PROBE_TIMEOUT_MS = 900;
 
 export interface UplinkMeasurement {
   readonly interfaceName: string;
@@ -312,9 +317,7 @@ export class LinuxUplinkFailover {
       return this.options.probe(name, this.options.probeHost, this.options.probePort);
     return new LinuxTcpDestinationProbe({
       port: this.options.probePort,
-      ...(this.options.probeTimeoutMs !== undefined
-        ? { timeoutMs: this.options.probeTimeoutMs }
-        : {}),
+      timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
       interfaceName: name,
       ...(this.options.netns ? { netns: this.options.netns } : {}),
     }).probe(this.options.probeHost);
@@ -737,9 +740,7 @@ export class LinuxUplinkFailover {
     if (!this.isDefaultDestination(destination)) return undefined;
     const result = await new LinuxTcpDestinationProbe({
       port: this.options.probePort,
-      ...(this.options.probeTimeoutMs !== undefined
-        ? { timeoutMs: this.options.probeTimeoutMs }
-        : {}),
+      timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
       ...(this.options.netns ? { netns: this.options.netns } : {}),
     }).probe(this.options.probeHost);
     // A refused connection proves the path works; the target answered from the far end.

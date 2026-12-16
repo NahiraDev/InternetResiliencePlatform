@@ -112,16 +112,26 @@ const stop = async (r: Running, signal: NodeJS.Signals): Promise<{ code: number 
   return r.exited;
 };
 
-const cli = async (socket: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> => {
+const cli = async (
+  socket: string,
+  args: string[],
+) => {
   try {
     const { stdout, stderr } = await execFileAsync(process.execPath, [CLI, ...args], {
       env: baseEnv({ IRP_CONTROL_SOCKET: socket }),
       timeout: 60_000,
     });
-    return { code: 0, stdout, stderr };
+    return { code: 0, stdout, stderr, error: undefined as string | undefined, signal: null as NodeJS.Signals | null, killed: false };
   } catch (error) {
-    const e = error as { code?: number; stdout?: string; stderr?: string };
-    return { code: typeof e.code === 'number' ? e.code : 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
+    const e = error as { code?: number; stdout?: string; stderr?: string; message?: string; signal?: NodeJS.Signals | null; killed?: boolean };
+    return {
+      code: typeof e.code === 'number' ? e.code : 1,
+      stdout: e.stdout ?? '',
+      stderr: e.stderr ?? '',
+      error: e.message,
+      signal: e.signal ?? null,
+      killed: e.killed ?? false,
+    };
   }
 };
 
@@ -179,7 +189,10 @@ describe('real daemon process: lifecycle, socket and CLI', () => {
       const result = await cli(daemon.socket, ['runtime', 'cycle']);
       expect(result.code, result.stderr).toBe(0);
     }
-    const decisions = JSON.parse((await cli(daemon.socket, ['runtime', 'decisions'])).stdout) as Array<{ outcome: string; blockedBecause: string[]; execution: string; mode: string }>;
+    const decisionsResult = await cli(daemon.socket, ['runtime', 'decisions']);
+    expect(decisionsResult.code, decisionsResult.stderr).toBe(0);
+    expect(decisionsResult.stdout.trim()).not.toBe('');
+    const decisions = JSON.parse(decisionsResult.stdout) as Array<{ outcome: string; blockedBecause: string[]; execution: string; mode: string }>;
     expect(decisions.length).toBeGreaterThanOrEqual(3);
     for (const d of decisions) {
       expect(d.outcome, JSON.stringify(d)).not.toBe('blocked');
@@ -189,6 +202,53 @@ describe('real daemon process: lifecycle, socket and CLI', () => {
       expect(['none', 'simulated', 'skipped']).toContain(d.execution);
     }
     expect(await hostNetworkFingerprint()).toBe(before);
+    await stop(daemon, 'SIGTERM');
+  }, 120_000);
+
+  it('returns valid JSON from `irp runtime decisions` CLI and matches persisted decisions', async () => {
+    const dir = tmp();
+    const daemon = await startDaemon({ dir });
+    // Run three safe cycles so there is at least one persisted decision.
+    for (let i = 0; i < 3; i += 1) {
+      const result = await cli(daemon.socket, ['runtime', 'cycle']);
+      expect(result.code, result.stderr).toBe(0);
+    }
+
+    // CLI output must be valid JSON, non-empty, and have exit code 0.
+    const decisionsResult = await cli(daemon.socket, ['runtime', 'decisions']);
+    expect(decisionsResult.code, decisionsResult.stderr).toBe(0);
+    expect(decisionsResult.stdout.trim()).not.toBe('');
+    const fromCli = JSON.parse(decisionsResult.stdout) as Array<unknown>;
+    expect(Array.isArray(fromCli)).toBe(true);
+    expect(fromCli.length).toBeGreaterThanOrEqual(3);
+
+    // The same endpoint queried directly over the control channel must return the same records.
+    const fromSocket = (await controlRequest(daemon.socket, 'GET', '/v1/decisions')) as unknown[];
+    expect(fromSocket.length).toBe(fromCli.length);
+
+    // Every CLI-summarizable record must have the expected decision shape.
+    for (const record of fromCli) {
+      expect(record, JSON.stringify(record)).toMatchObject({
+        outcome: expect.any(String),
+        mode: expect.any(String),
+      });
+    }
+
+    // Persisted on-disk decision log must contain the same decision IDs.
+    const { readFileSync: _rfs, existsSync: _es } = await import('node:fs');
+    const decisionLog = join(dir, 'state', 'decisions.jsonl');
+    if (_es(decisionLog)) {
+      const persisted = _rfs(decisionLog, 'utf8')
+        .split('\n')
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line));
+      const persistedIds = new Set(persisted.map((p) => p.decisionId));
+      for (const record of fromCli) {
+        const recordId = (record as { decisionId?: string }).decisionId;
+        if (recordId) expect(persistedIds.has(recordId)).toBe(true);
+      }
+    }
+
     await stop(daemon, 'SIGTERM');
   }, 120_000);
 
