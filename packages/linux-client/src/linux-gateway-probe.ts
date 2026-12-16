@@ -98,13 +98,86 @@ export function createLinuxGatewayUnderlay(
   };
 }
 
+/** One bound ICMP measurement of a gateway endpoint. */
+export interface LinuxPingProbeResult {
+  readonly transmitted: number;
+  readonly received: number;
+  readonly lossPercent: number;
+  readonly avgLatencyMs?: number;
+}
+
+export interface LinuxPingRequest {
+  readonly host: string;
+  readonly interfaceName?: string;
+  readonly netns?: string;
+  readonly count: number;
+  readonly timeoutSeconds: number;
+}
+
+/** Runs one ping and returns its stdout. Rejects with `code: 'ENOENT'` when ping is absent. */
+export type LinuxPingRunner = (request: LinuxPingRequest) => Promise<string>;
+
+const PING_COUNT = 3;
+const PING_TIMEOUT_SECONDS = 1;
+
+const defaultPingRunner: LinuxPingRunner = async (request) => {
+  const pingArgs = ['-c', String(request.count), '-W', String(request.timeoutSeconds)];
+  if (request.interfaceName) pingArgs.push('-I', request.interfaceName);
+  pingArgs.push(request.host);
+  const [file, args] = request.netns
+    ? (['ip', ['-n', request.netns, 'exec', 'ping', ...pingArgs]] as const)
+    : (['ping', pingArgs] as const);
+  try {
+    const { stdout } = await execFileAsync(file, [...args], {
+      timeout: (request.count * request.timeoutSeconds + 2) * 1000,
+      maxBuffer: 256 * 1024,
+    });
+    return stdout;
+  } catch (error) {
+    // ping exits non-zero when all packets are lost but still prints statistics;
+    // anything else (missing binary, exec failure) propagates to the caller.
+    const stdout = (error as { stdout?: unknown })?.stdout;
+    const code = (error as { code?: unknown })?.code;
+    if (code !== 'ENOENT' && typeof stdout === 'string' && stdout) return stdout;
+    throw error;
+  }
+};
+
+/** Parses iputils ping statistics. Returns undefined when nothing measurable was printed. */
+export function parsePingOutput(stdout: string): LinuxPingProbeResult | undefined {
+  const transmitted = /(\d+) packets transmitted/.exec(stdout)?.[1];
+  const received =
+    /(\d+) (?:packets )?received/.exec(stdout)?.[1] ?? /(\d+) received/.exec(stdout)?.[1];
+  const loss = /(\d+(?:\.\d+)?)% packet loss/.exec(stdout)?.[1];
+  if (transmitted === undefined || received === undefined) return undefined;
+  const sent = Number(transmitted);
+  const got = Number(received);
+  const avgSummary = /=\s*[\d.]+\/([\d.]+)\/[\d.]+\/[\d.]+ ms/.exec(stdout)?.[1];
+  const replies = [...stdout.matchAll(/time=([\d.]+) ms/g)].map((m) => Number(m[1]));
+  const avg =
+    avgSummary !== undefined
+      ? Number(avgSummary)
+      : replies.length > 0
+        ? replies.reduce((a, b) => a + b, 0) / replies.length
+        : undefined;
+  return {
+    transmitted: sent,
+    received: got,
+    lossPercent: loss !== undefined ? Number(loss) : sent > 0 ? ((sent - got) / sent) * 100 : 100,
+    ...(avg !== undefined && Number.isFinite(avg) ? { avgLatencyMs: avg } : {}),
+  };
+}
+
 /**
  * Underlay probe for a UDP tunnel peer.
  *
  * A WireGuard peer answers nothing but a handshake, and a handshake needs an interface, which is a
- * mutation. So the only thing that can be observed beforehand is whether the candidate source has a
- * route to the endpoint. That is transport evidence and nothing more: the handshake and the
- * destination are proven during establishment.
+ * mutation. So beforehand we can observe: (1) whether the candidate source has a route to the
+ * endpoint, and (2) a bound ICMP ping to the endpoint measuring latency and loss. Both are
+ * transport evidence and nothing more: the handshake and the destination are proven during
+ * establishment. ICMP loss alone never excludes a gateway (its host may filter ping while the
+ * UDP tunnel works) — it is recorded as scored evidence so selection can prefer measurably
+ * better endpoints; when ping is unavailable the route-only result is kept.
  */
 export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
   readonly transport = 'udp' as const;
@@ -117,7 +190,26 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
      * the gateway id is itself the source id (legacy composition).
      */
     private readonly sourceIdFor?: (gatewayId: string) => string | undefined,
+    private readonly pingRunner: LinuxPingRunner = defaultPingRunner,
   ) {}
+
+  private async ping(
+    host: string,
+    interfaceName: string,
+  ): Promise<LinuxPingProbeResult | undefined> {
+    try {
+      const stdout = await this.pingRunner({
+        host,
+        interfaceName,
+        ...(this.netns ? { netns: this.netns } : {}),
+        count: PING_COUNT,
+        timeoutSeconds: PING_TIMEOUT_SECONDS,
+      });
+      return parsePingOutput(stdout);
+    } catch {
+      return undefined;
+    }
+  }
 
   async probe(endpoint: GatewayEndpoint) {
     const address = isIP(endpoint.host)
@@ -130,11 +222,22 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
       ? await ip(['-j', 'route', 'get', address], this.netns).catch(() => '[]')
       : '[]';
     const device = (JSON.parse(routes) as IpRoute[])[0]?.dev;
+    if (device === undefined || address === undefined) {
+      return {
+        reachable: false,
+        applicable: true,
+        evidence: 'transport' as const,
+        packetLossPercent: 100,
+      };
+    }
+    const ping = await this.ping(address, device);
     return {
-      reachable: device !== undefined,
+      reachable: true,
       applicable: true,
       evidence: 'transport' as const,
-      ...(device ? { detail: `kernel routes the endpoint through ${device}` } : {}),
+      detail: `kernel routes the endpoint through ${device}`,
+      ...(ping?.avgLatencyMs !== undefined ? { latencyMs: ping.avgLatencyMs } : {}),
+      ...(ping ? { packetLossPercent: ping.lossPercent } : {}),
     };
   }
 
@@ -142,16 +245,39 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
     gateways: { id: string; endpoint: GatewayEndpoint }[],
   ): Promise<GatewayHealthSample[]> {
     return Promise.all(
-      gateways.map(async ({ id, endpoint }) => ({
-        gatewayId: id,
-        checkedAt: new Date().toISOString(),
-        reachable:
-          (await this.underlay
-            .path(this.sourceIdFor?.(id) ?? id, endpoint.host)
-            .catch(() => undefined)) !== undefined,
-        applicable: true,
-        evidence: 'transport' as const,
-      })),
+      gateways.map(async ({ id, endpoint }) => {
+        const path = await this.underlay
+          .path(this.sourceIdFor?.(id) ?? id, endpoint.host)
+          .catch(() => undefined);
+        if (path === undefined) {
+          return {
+            gatewayId: id,
+            checkedAt: new Date().toISOString(),
+            reachable: false,
+            applicable: true,
+            evidence: 'transport' as const,
+            packetLossPercent: 100,
+          };
+        }
+        const address = isIP(endpoint.host)
+          ? endpoint.host
+          : await lookup(endpoint.host).then(
+              (r) => r.address,
+              () => path.address,
+            );
+        const ping = await this.ping(address, path.interfaceName);
+        return {
+          gatewayId: id,
+          checkedAt: new Date().toISOString(),
+          // A route exists, so the endpoint is a candidate; measured ICMP loss is
+          // scored evidence, not exclusion (the UDP tunnel is proven at apply time).
+          reachable: true,
+          applicable: true,
+          evidence: 'transport' as const,
+          ...(ping?.avgLatencyMs !== undefined ? { latencyMs: ping.avgLatencyMs } : {}),
+          ...(ping ? { packetLossPercent: ping.lossPercent } : {}),
+        };
+      }),
     );
   }
 }

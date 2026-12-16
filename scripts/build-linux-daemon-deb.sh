@@ -79,7 +79,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: nodejs (>= 24.0.0), iproute2, wireguard-tools, systemd (>= 254), polkitd
+Depends: nodejs (>= 24.0.0), iproute2, iputils-ping, wireguard-tools, systemd (>= 254), polkitd
 Recommends: systemd-resolved
 Maintainer: Internet Resilience Platform contributors
 Description: Internet Resilience Platform daemon (Linux prerelease)
