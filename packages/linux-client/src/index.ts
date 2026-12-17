@@ -33,13 +33,22 @@ import {
   readBoundedBody,
   type GuardVerdict,
 } from './http-guard.js';
-import { createLinuxNetworkControlPlane, type LinuxNetworkControlPlane, type LinuxCanonicalNetworkExtensions, type LinuxRecoveryReport } from './linux-network-control-plane.js';
+import {
+  createLinuxNetworkControlPlane,
+  type LinuxNetworkControlPlane,
+  type LinuxCanonicalNetworkExtensions,
+  type LinuxRecoveryReport,
+} from './linux-network-control-plane.js';
 import { LinuxObservationProvider } from './linux-observation-provider.js';
 import { renderLinuxDashboard } from './local-dashboard.js';
 import type { RouteRecoveryReport } from './linux-route-executor.js';
 import { parseDestination } from '@irp/routing';
 import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
-import { authorizeLinuxHost, probeLinuxHostFacts, type LinuxHostAuthorization } from './linux-host-authorization.js';
+import {
+  authorizeLinuxHost,
+  probeLinuxHostFacts,
+  type LinuxHostAuthorization,
+} from './linux-host-authorization.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -158,7 +167,10 @@ export type LinuxRuntimeStatus = {
   tunnelActive: boolean;
   activeTunnel?: string;
   managedTunnel?: string;
-  authorization?: Pick<LinuxHostAuthorization, 'requestedLive' | 'effectiveMode' | 'liveActive' | 'tunnelActive' | 'blockers' | 'evidence'>;
+  authorization?: Pick<
+    LinuxHostAuthorization,
+    'requestedLive' | 'effectiveMode' | 'liveActive' | 'tunnelActive' | 'blockers' | 'evidence'
+  >;
 };
 
 /** The Linux client runtime for the canonical, safe-by-default composition. */
@@ -268,14 +280,26 @@ export interface LinuxProductionRuntimeOptions {
   readonly uplinkFailover?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['uplinkFailover'];
   readonly observationProviders?: readonly ObservationProvider[];
   readonly enableGatewaySelection?: boolean;
-  readonly scheduler?: Partial<Pick<RuntimeSchedulerConfig, 'cycleIntervalMs' | 'cooldownMs' | 'executionBudgetMs'>>;
+  readonly scheduler?: Partial<
+    Pick<RuntimeSchedulerConfig, 'cycleIntervalMs' | 'cooldownMs' | 'executionBudgetMs'>
+  >;
   /** Host facts and the operator request, resolved by the Linux process—not supplied over HTTP. */
   readonly hostAuthorization?: LinuxHostAuthorization;
 }
 
-type LinuxSchedulerSettings = { cycleIntervalMs: number; cooldownMs: number; executionBudgetMs: number };
+type LinuxSchedulerSettings = {
+  cycleIntervalMs: number;
+  cooldownMs: number;
+  executionBudgetMs: number;
+};
 
-const schedulerInteger = (value: number | undefined, fallback: number, name: string, minimum: number, maximum: number): number => {
+const schedulerInteger = (
+  value: number | undefined,
+  fallback: number,
+  name: string,
+  minimum: number,
+  maximum: number,
+): number => {
   const candidate = value ?? fallback;
   if (!Number.isInteger(candidate) || candidate < minimum || candidate > maximum) {
     throw new RangeError(`${name} must be an integer between ${minimum} and ${maximum}`);
@@ -299,44 +323,95 @@ export class LinuxProductionRuntime {
   readonly observer: LinuxObservationProvider;
   private readonly hostAuthorization: LinuxHostAuthorization | undefined;
 
-  constructor(system: Pick<LinuxSystemAdapter, 'snapshot'>, options: LinuxProductionRuntimeOptions = {}) {
+  constructor(
+    system: Pick<LinuxSystemAdapter, 'snapshot'>,
+    options: LinuxProductionRuntimeOptions = {},
+  ) {
     this.schedulerMode = options.executionMode ?? 'real';
     this.hostAuthorization = options.hostAuthorization;
     this.schedulerSettings = {
-      cycleIntervalMs: schedulerInteger(options.scheduler?.cycleIntervalMs, 30_000, 'cycleIntervalMs', 1_000, 3_600_000),
-      cooldownMs: schedulerInteger(options.scheduler?.cooldownMs, 5_000, 'cooldownMs', 0, 3_600_000),
-      executionBudgetMs: schedulerInteger(options.scheduler?.executionBudgetMs, 10_000, 'executionBudgetMs', 100, 120_000),
+      cycleIntervalMs: schedulerInteger(
+        options.scheduler?.cycleIntervalMs,
+        30_000,
+        'cycleIntervalMs',
+        1_000,
+        3_600_000,
+      ),
+      cooldownMs: schedulerInteger(
+        options.scheduler?.cooldownMs,
+        1_000,
+        'cooldownMs',
+        0,
+        3_600_000,
+      ),
+      executionBudgetMs: schedulerInteger(
+        options.scheduler?.executionBudgetMs,
+        10_000,
+        'executionBudgetMs',
+        100,
+        120_000,
+      ),
     };
     this.controlPlane = createLinuxNetworkControlPlane({
-      ...(options.enableLiveRouteMutation !== undefined ? { enableLiveRouteMutation: options.enableLiveRouteMutation } : {}),
+      ...(options.enableLiveRouteMutation !== undefined
+        ? { enableLiveRouteMutation: options.enableLiveRouteMutation }
+        : {}),
       ...(options.netns ? { netns: options.netns } : {}),
-      ...(options.connectivityProviders ? { connectivityProviders: options.connectivityProviders } : {}),
-      ...(options.routeDiscoveryProviders ? { routeDiscoveryProviders: options.routeDiscoveryProviders } : {}),
-      ...(options.routeInterfaceMonitors ? { routeInterfaceMonitors: options.routeInterfaceMonitors } : {}),
-      ...(options.registerStarlink !== undefined ? { registerStarlink: options.registerStarlink } : {}),
-      ...(options.registerHostConnectivity !== undefined ? { registerHostConnectivity: options.registerHostConnectivity } : {}),
+      ...(options.connectivityProviders
+        ? { connectivityProviders: options.connectivityProviders }
+        : {}),
+      ...(options.routeDiscoveryProviders
+        ? { routeDiscoveryProviders: options.routeDiscoveryProviders }
+        : {}),
+      ...(options.routeInterfaceMonitors
+        ? { routeInterfaceMonitors: options.routeInterfaceMonitors }
+        : {}),
+      ...(options.registerStarlink !== undefined
+        ? { registerStarlink: options.registerStarlink }
+        : {}),
+      ...(options.registerHostConnectivity !== undefined
+        ? { registerHostConnectivity: options.registerHostConnectivity }
+        : {}),
       ...(options.starlinkOptions ? { starlinkOptions: options.starlinkOptions } : {}),
       ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),
       ...(options.destinationProbe ? { destinationProbe: options.destinationProbe } : {}),
       ...(options.canonicalExtensions ? { canonicalExtensions: options.canonicalExtensions } : {}),
-      enableGatewaySelection: options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
+      enableGatewaySelection:
+        options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
       ...(options.wireGuard ? { wireGuard: options.wireGuard } : {}),
       ...(options.gatewaySelection ? { gatewaySelection: options.gatewaySelection } : {}),
-      ...(options.uplinkFailover ? { uplinkFailover: options.uplinkFailover } : {}),
+      ...(options.uplinkFailover
+        ? {
+            uplinkFailover: {
+              ...options.uplinkFailover,
+              startProbing: true,
+              // Synchronous availability answer: the transition stays pending in the
+              // failover owner until autonomy creates the scheduler and accepts the wake.
+              onActiveUplinkDown: () => {
+                const scheduler = this.scheduler;
+                if (!scheduler) return false;
+                void scheduler.wake();
+                return true;
+              },
+            },
+          }
+        : {}),
     });
     this.observer = new LinuxObservationProvider(this.controlPlane.connectivity);
-    this.composition = options.composition ?? createCanonicalRuntime({
-      executionMode: this.schedulerMode,
-      observationProviders: [
-        new LinuxSnapshotObservationProvider(system),
-        this.observer,
-        ...this.controlPlane.observationProviders,
-        ...(options.observationProviders ?? []),
-      ],
-      runtimeId: 'linux-production-runtime',
-      networkControlPlane: this.controlPlane.controlPlane,
-      ...(options.hostAuthorization ? { hostTrust: options.hostAuthorization.trust } : {}),
-    });
+    this.composition =
+      options.composition ??
+      createCanonicalRuntime({
+        executionMode: this.schedulerMode,
+        observationProviders: [
+          new LinuxSnapshotObservationProvider(system),
+          this.observer,
+          ...this.controlPlane.observationProviders,
+          ...(options.observationProviders ?? []),
+        ],
+        runtimeId: 'linux-production-runtime',
+        networkControlPlane: this.controlPlane.controlPlane,
+        ...(options.hostAuthorization ? { hostTrust: options.hostAuthorization.trust } : {}),
+      });
     this.runtime = this.composition.runtime;
   }
 
@@ -350,11 +425,18 @@ export class LinuxProductionRuntime {
     });
     this.routeRecovery = recovery.routes;
     this.gatewayRecovery = recovery.gateway;
-    if (this.routeRecovery && (this.routeRecovery.failed.length > 0 || this.routeRecovery.corrupt.length > 0)) {
-      throw new Error(`Linux route recovery incomplete (failed=${this.routeRecovery.failed.length}, corrupt=${this.routeRecovery.corrupt.length})`);
+    if (
+      this.routeRecovery &&
+      (this.routeRecovery.failed.length > 0 || this.routeRecovery.corrupt.length > 0)
+    ) {
+      throw new Error(
+        `Linux route recovery incomplete (failed=${this.routeRecovery.failed.length}, corrupt=${this.routeRecovery.corrupt.length})`,
+      );
     }
     if (this.gatewayRecovery?.outcome === 'failed') {
-      throw new Error(`Linux gateway recovery incomplete: ${this.gatewayRecovery.reason ?? 'unknown'}`);
+      throw new Error(
+        `Linux gateway recovery incomplete: ${this.gatewayRecovery.reason ?? 'unknown'}`,
+      );
     }
     await this.composition.runCycle({
       correlationId: 'linux-production-startup',
@@ -366,7 +448,11 @@ export class LinuxProductionRuntime {
   async setAutonomousMode(enabled: boolean): Promise<void> {
     if (enabled && !this.autonomousMode) {
       const controller = new BoundedClosedLoopController(this.runtime);
+      // The one-shot autonomy cycle runs in the same mode the scheduler below uses;
+      // omitting it made the cycle observe-only (context default 'safe') even for a
+      // 'real' execution mode.
       this.lastAutonomyCycle = await controller.run({
+        mode: this.schedulerMode === 'real' ? 'live' : 'simulation',
         maxCycles: 1,
         stopWhenHealthy: true,
         correlationId: 'linux-production-autonomy',
@@ -381,7 +467,10 @@ export class LinuxProductionRuntime {
         executionBudgetMs: this.schedulerSettings.executionBudgetMs,
       });
       this.scheduler.start();
+      // Probing was already running; a down-transition that occurred before this
+      // scheduler existed stays pending in the failover owner and re-fires next tick.
     } else if (!enabled && this.autonomousMode) {
+      this.controlPlane.uplinkFailover?.stopProbing();
       this.scheduler?.stop();
       if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
         throw new Error('Linux runtime scheduler did not become idle before autonomy was disabled');
@@ -392,6 +481,7 @@ export class LinuxProductionRuntime {
   }
 
   async stop(): Promise<void> {
+    this.controlPlane.uplinkFailover?.stopProbing();
     this.scheduler?.stop();
     if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
       throw new Error('Linux runtime scheduler did not become idle before shutdown');
@@ -400,8 +490,7 @@ export class LinuxProductionRuntime {
     this.autonomousMode = false;
     // A stopping client reverts what this process established, never an adopted gateway.
     const gateway = this.controlPlane.gatewayPlane;
-    const established =
-      this.schedulerMode === 'real' ? gateway?.establishedGatewayId() : undefined;
+    const established = this.schedulerMode === 'real' ? gateway?.establishedGatewayId() : undefined;
     if (gateway && established && !(await gateway.rollback(established))) {
       throw new Error('Linux runtime shutdown failed to revert the established gateway');
     }
@@ -430,16 +519,18 @@ export class LinuxProductionRuntime {
       tunnelActive: activeTunnel !== undefined,
       ...(activeTunnel ? { activeTunnel } : {}),
       ...(managedTunnel ? { managedTunnel } : {}),
-      ...(this.hostAuthorization ? {
-        authorization: {
-          requestedLive: this.hostAuthorization.requestedLive,
-          effectiveMode: this.hostAuthorization.effectiveMode,
-          liveActive: this.hostAuthorization.liveActive,
-          tunnelActive: this.hostAuthorization.tunnelActive,
-          blockers: this.hostAuthorization.blockers,
-          evidence: this.hostAuthorization.evidence,
-        },
-      } : {}),
+      ...(this.hostAuthorization
+        ? {
+            authorization: {
+              requestedLive: this.hostAuthorization.requestedLive,
+              effectiveMode: this.hostAuthorization.effectiveMode,
+              liveActive: this.hostAuthorization.liveActive,
+              tunnelActive: this.hostAuthorization.tunnelActive,
+              blockers: this.hostAuthorization.blockers,
+              evidence: this.hostAuthorization.evidence,
+            },
+          }
+        : {}),
       capabilities,
       capabilityStatus: capabilities.map((descriptor) => ({
         adapterId: descriptor.adapterId,
@@ -461,11 +552,15 @@ export class LinuxProductionRuntime {
   } {
     const capabilities = this.runtime.capabilities();
     const routingAdapter = capabilities.find((c) => c.subsystem === 'routing' && c.supportsLive);
-    const connectivityAdapter = capabilities.find((c) => c.subsystem === 'connectivity' && c.supportsLive);
+    const connectivityAdapter = capabilities.find(
+      (c) => c.subsystem === 'connectivity' && c.supportsLive,
+    );
     return {
       kernelId: this.controlPlane.kernel.id,
       routingContractRegistered: true,
-      liveRouteMutationEnabled: Boolean(routingAdapter?.supportsLive || connectivityAdapter?.supportsLive),
+      liveRouteMutationEnabled: Boolean(
+        routingAdapter?.supportsLive || connectivityAdapter?.supportsLive,
+      ),
       capabilityStatus: capabilities.map((descriptor) => ({
         adapterId: descriptor.adapterId,
         subsystem: descriptor.subsystem,
@@ -549,12 +644,19 @@ export class LinuxClientServer {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
-    response.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+    response.setHeader(
+      'Content-Security-Policy',
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    );
     const verdict = guardRequest(request, this.port);
     if (!verdict.ok) return this.refuse(response, verdict);
     if (request.method === 'GET' && request.url === '/') {
       response.end(
-        renderLinuxDashboard(await this.system.snapshot(), this.system.getPolicy(), await this.runtime.status()),
+        renderLinuxDashboard(
+          await this.system.snapshot(),
+          this.system.getPolicy(),
+          await this.runtime.status(),
+        ),
       );
       return;
     }
@@ -584,10 +686,15 @@ export class LinuxClientServer {
 
 function destinationConfigurationFromEnvironment(
   env: Readonly<Record<string, string | undefined>>,
-): { destination: ReturnType<typeof parseDestination>; probe: { port: number; timeoutMs: number } } | undefined {
+):
+  | { destination: ReturnType<typeof parseDestination>; probe: { port: number; timeoutMs: number } }
+  | undefined {
   const host = env.IRP_DESTINATION_IP?.trim();
   if (!host) return undefined;
-  if (isIP(host) === 0) throw new Error('IRP_DESTINATION_IP must be an IPv4 or IPv6 literal; hostname resolution is not performed by the Linux TCP verifier');
+  if (isIP(host) === 0)
+    throw new Error(
+      'IRP_DESTINATION_IP must be an IPv4 or IPv6 literal; hostname resolution is not performed by the Linux TCP verifier',
+    );
   const port = env.IRP_DESTINATION_PORT === undefined ? 443 : Number(env.IRP_DESTINATION_PORT);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     throw new RangeError('IRP_DESTINATION_PORT must be an integer between 1 and 65535');
@@ -596,7 +703,10 @@ function destinationConfigurationFromEnvironment(
 }
 
 export async function runLinuxClient(
-  options: Omit<LinuxProductionRuntimeOptions, 'executionMode' | 'enableLiveRouteMutation' | 'hostAuthorization'> = {},
+  options: Omit<
+    LinuxProductionRuntimeOptions,
+    'executionMode' | 'enableLiveRouteMutation' | 'hostAuthorization'
+  > = {},
 ): Promise<LinuxClientServer> {
   // Environment controls express operator intent; host facts independently decide authority.
   const liveMutationRequested =
@@ -606,12 +716,20 @@ export async function runLinuxClient(
   const stateDirectory = options.stateDirectory ?? resolveStateDirectory(process.env);
   const destination = destinationConfigurationFromEnvironment(process.env);
   const networking = options.canonicalExtensions?.tunnel
-    ? { errors: [] as string[], wireGuard: undefined, gatewaySelection: undefined, uplinkFailover: undefined }
+    ? {
+        errors: [] as string[],
+        wireGuard: undefined,
+        gatewaySelection: undefined,
+        uplinkFailover: undefined,
+      }
     : readLinuxNetworkingEnvironment(process.env);
   // This client fails closed on a requested capability it cannot configure.
   if (networking.errors.length > 0) throw new Error(networking.errors.join('; '));
   const hostAuthorization = authorizeLinuxHost(
-    { requestedLive: liveMutationRequested, wireGuardConfigured: networking.wireGuard !== undefined },
+    {
+      requestedLive: liveMutationRequested,
+      wireGuardConfigured: networking.wireGuard !== undefined,
+    },
     probeLinuxHostFacts(process.env),
   );
   const executionMode = hostAuthorization.effectiveMode;
@@ -645,9 +763,18 @@ export * from './route-journal.js';
 export * from './linux-network-control-plane.js';
 export * from './linux-route-executor.js';
 export * from './linux-destination-probe.js';
-export { createLinuxHttpsDestinationVerifier, type LinuxHttpsDestinationProbeOptions, type HttpsProbeOutcome, type HttpsProbeResult } from './linux-https-destination-probe.js';
+export {
+  createLinuxHttpsDestinationVerifier,
+  type LinuxHttpsDestinationProbeOptions,
+  type HttpsProbeOutcome,
+  type HttpsProbeResult,
+} from './linux-https-destination-probe.js';
 export * from './linux-uplink-failover.js';
 export * from './linux-gateway-selection.js';
+export * from './linux-gateway-enrollment.js';
+export * from './linux-gateway-feed.js';
+export * from './linux-host-detection.js';
+export * from './linux-entitlement.js';
 
 export * from './linux-observation-provider.js';
 export * from './linux-wireguard.js';

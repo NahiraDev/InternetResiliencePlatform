@@ -27,16 +27,16 @@ import { DeterministicPlanner } from './planning/planner.js';
 import { RuntimeActionValidator } from './validation/validation.js';
 import { CoordinatedActionExecutor } from './execution/execution.js';
 import { ActionTransactionEngine } from './transactions/action-transaction.js';
-import { PrivilegedMutationBoundary, createPrivilegedMutationBoundary } from './transactions/privileged-boundary.js';
+import {
+  PrivilegedMutationBoundary,
+  createPrivilegedMutationBoundary,
+} from './transactions/privileged-boundary.js';
 import { RuntimeActionVerifier } from './verification/verification.js';
 import { FailoverRecoveryProvider } from './recovery/recovery.js';
 import { createDecisionRecord } from './decisions/records.js';
 import { InMemoryDecisionStore, InMemoryIncidentStore } from './stores/memory.js';
 import type { DecisionStore, IncidentStore } from './ports/ports.js';
-import {
-  EvidencePreservingEventSink,
-  type EvidenceExporter,
-} from './events/evidence-sink.js';
+import { EvidencePreservingEventSink, type EvidenceExporter } from './events/evidence-sink.js';
 import { KnowledgeStore } from './knowledge/knowledge-store.js';
 import { knowledgeEvidenceFunction } from './knowledge/knowledge-influence.js';
 import { defaultEvidenceFor } from './planning/objectives.js';
@@ -66,6 +66,11 @@ import {
   createGatewayRevertPlan,
   type GatewayRevertResult,
 } from './gateway/gateway-revert-plan.js';
+import {
+  createCapacityProvisioningPlan,
+  type CapacityProvisionResult,
+} from './capacity/capacity-provisioning-plan.js';
+import type { ProvisioningRequest } from './capacity/capacity-provisioning.js';
 import type {
   GatewayResumeReport,
   GatewayRevertRefusal,
@@ -279,7 +284,13 @@ export class ResilienceRuntime {
       timer = setTimeout(() => resolve('timeout'), timeoutMs);
     });
     try {
-      const result = await Promise.race([pending.then(() => 'done' as const, () => 'done' as const), timeout]);
+      const result = await Promise.race([
+        pending.then(
+          () => 'done' as const,
+          () => 'done' as const,
+        ),
+        timeout,
+      ]);
       return result === 'done';
     } finally {
       if (timer) clearTimeout(timer);
@@ -299,7 +310,9 @@ export class ResilienceRuntime {
       : trust.allowedActions.filter((action) => observeOnly.has(action));
     const capabilities = mutating
       ? trust.capabilities
-      : trust.capabilities.filter((capability) => capability === 'network.observe' || capability.endsWith('.read'));
+      : trust.capabilities.filter(
+          (capability) => capability === 'network.observe' || capability.endsWith('.read'),
+        );
     return {
       ...input,
       securityContext: { trusted: true, principal: trust.principal },
@@ -346,7 +359,10 @@ export class ResilienceRuntime {
           return { gatewayId, outcome: 'already-reverted', remaining: [], warnings: [] };
 
         const context = createRuntimeContext(
-          this.applyHostTrust({ mode: 'live', deadline: new Date(Date.now() + 30_000).toISOString() }),
+          this.applyHostTrust({
+            mode: 'live',
+            deadline: new Date(Date.now() + 30_000).toISOString(),
+          }),
         );
         const plan = createGatewayRevertPlan({ gatewayId, revision }, context);
         const result = await this.mutationBoundary.mutate({
@@ -386,6 +402,99 @@ export class ResilienceRuntime {
       options.waitMs ?? 15_000,
     );
   }
+  /**
+   * Provisions authorized capacity on an operator's request. Same discipline as
+   * `revertGateway`: the request grants no authority (host trust comes from this runtime's
+   * own authorization), the mutation runs exclusively through the privileged boundary, and
+   * `provisioned` is reported only when the boundary committed an execution the capacity
+   * adapter verified against its exact ACTIVE session. The capability triple in the plan
+   * uniquely selects the capacity-provisioning adapter — the tunnel and network adapters
+   * each lack at least one required capability — so activation cannot be shadowed by
+   * first-match adapter selection. Provisioning still fails closed inside the service
+   * without a plan-issued entitlement, an authorized gateway with fresh evidence, a real
+   * tunnel/route and verified egress; this method fabricates none of them.
+   */
+  async provisionCapacity(
+    request: ProvisioningRequest,
+    options: { readonly waitMs?: number } = {},
+  ): Promise<CapacityProvisionResult> {
+    const refused = (code: string, reason: string): CapacityProvisionResult => ({
+      outcome: 'refused',
+      code,
+      reason,
+    });
+    return this.exclusively<CapacityProvisionResult>(
+      async () => {
+        // Provisioning (acquire → tunnel → route → egress verify) routinely outlives a
+        // 30 s cycle deadline; the bound is the service's own provisioning timeout plus
+        // verification/rollback room, never unbounded.
+        const context = createRuntimeContext(
+          this.applyHostTrust({
+            mode: 'live',
+            deadline: new Date(Date.now() + 240_000).toISOString(),
+          }),
+        );
+        const plan = createCapacityProvisioningPlan(request, context);
+        const result = await this.mutationBoundary.mutate({
+          plan,
+          context,
+          actor: {
+            actorId: this.runtimeId,
+            boundary: 'canonical-runtime',
+            grantedCapabilities: this.actorCapabilities,
+            verified: true,
+          },
+          mutationId: plan.selectedAction.id,
+          idempotencyKey: plan.selectedAction.id,
+          resourceId: 'capacity',
+          transactionId: nextId('transaction'),
+        });
+        const transaction = {
+          id: result.transactionId,
+          status: result.status,
+          phases: result.phases.map((phase) => `${phase.phase}:${phase.status}`),
+        };
+        if (result.status === 'blocked')
+          return {
+            ...refused(
+              'not-authorized',
+              result.reasons.join('; ') || 'capacity provisioning was blocked by policy',
+            ),
+            transaction,
+          };
+        const recordId = (record: unknown, key: string): string | undefined => {
+          if (typeof record !== 'object' || record === null) return undefined;
+          const value = (record as Record<string, unknown>)[key];
+          return typeof value === 'string' && value.length > 0 ? value : undefined;
+        };
+        const sessionId =
+          recordId(result.execution?.metadata, 'sessionId') ??
+          recordId(result.execution?.afterState, 'sessionId');
+        const allocationId =
+          recordId(result.execution?.metadata, 'allocationId') ??
+          recordId(result.execution?.afterState, 'allocationId');
+        if (result.status === 'committed' && result.execution?.status === 'success') {
+          return {
+            outcome: 'provisioned',
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            ...(allocationId !== undefined ? { allocationId } : {}),
+            transaction,
+          };
+        }
+        return {
+          outcome: 'failed',
+          reason:
+            result.execution?.error ??
+            (result.reasons.join('; ') || 'provisioning was not verified active'),
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(allocationId !== undefined ? { allocationId } : {}),
+          transaction,
+        };
+      },
+      () => refused('busy', 'a runtime cycle is active; retry when it finishes'),
+      options.waitMs ?? 15_000,
+    );
+  }
   /** Releases the hold of an operator revert. Only the durable record changes. */
   async resumeGateway(gatewayId: string): Promise<GatewayResumeReport> {
     return this.exclusively<GatewayResumeReport>(
@@ -394,7 +503,11 @@ export class ResilienceRuntime {
           resumed: false,
           code: 'not-configured',
         },
-      () => ({ resumed: false, code: 'busy', reason: 'a runtime cycle is active; retry when it finishes' }),
+      () => ({
+        resumed: false,
+        code: 'busy',
+        reason: 'a runtime cycle is active; retry when it finishes',
+      }),
       15_000,
     );
   }
@@ -507,10 +620,10 @@ export class ResilienceRuntime {
       const candidatePath = knowledgeString(candidate.metadata.pathId);
       const candidateRegion = knowledgeString(candidate.metadata.region);
       return {
-        ...(candidateDestination ?? destination !== undefined
+        ...((candidateDestination ?? destination !== undefined)
           ? { destination: (candidateDestination ?? destination) as string }
           : {}),
-        ...(candidateProvider ?? providerId !== undefined
+        ...((candidateProvider ?? providerId !== undefined)
           ? { providerId: (candidateProvider ?? providerId) as string }
           : {}),
         ...(candidatePath !== undefined ? { pathId: candidatePath } : {}),
@@ -651,17 +764,24 @@ export class ResilienceRuntime {
           const mutationRequest = {
             plan,
             context,
-            actor: { actorId: this.runtimeId, boundary: 'canonical-runtime' as const, grantedCapabilities: this.actorCapabilities, verified: true },
+            actor: {
+              actorId: this.runtimeId,
+              boundary: 'canonical-runtime' as const,
+              grantedCapabilities: this.actorCapabilities,
+              verified: true,
+            },
             mutationId: `mut-${Date.now()}`,
             idempotencyKey: input.idempotencyKey ?? plan.selectedAction.id,
             resourceId: plan.dependencies.join('|') || plan.selectedAction.intent,
             transactionId: runtimeTransactionId,
             epoch: decisionEpoch,
-            ...(plan.metadata?.aiAdvisoryOnly ? { ai: { rationale: String(plan.metadata.rationale) } } : {}),
+            ...(plan.metadata?.aiAdvisoryOnly
+              ? { ai: { rationale: String(plan.metadata.rationale) } }
+              : {}),
           };
           const boundaryResult = await this.mutationBoundary.mutate(mutationRequest);
           runtimeTransactionId = boundaryResult.transactionId;
-          execution = boundaryResult.execution ?? { status: 'failed' } as ActionExecution;
+          execution = boundaryResult.execution ?? ({ status: 'failed' } as ActionExecution);
           if (boundaryResult.status === 'blocked') {
             return this.recordBlocked(
               context,
@@ -674,7 +794,11 @@ export class ResilienceRuntime {
               { ...validation, valid: false, reasons: boundaryResult.reasons },
             );
           }
-          if (boundaryResult.status === 'failed' || boundaryResult.status === 'timed-out' || boundaryResult.status === 'cancelled') {
+          if (
+            boundaryResult.status === 'failed' ||
+            boundaryResult.status === 'timed-out' ||
+            boundaryResult.status === 'cancelled'
+          ) {
             throw new Error(`Mutation failed: ${boundaryResult.reasons.join(', ')}`);
           }
           if (boundaryResult.status === 'recovered') {

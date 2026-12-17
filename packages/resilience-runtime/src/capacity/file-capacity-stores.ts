@@ -52,27 +52,42 @@ const isProvisioningSession = (value: unknown): value is ProvisioningSession =>
   typeof (value as { planId?: unknown }).planId === 'string' &&
   typeof (value as { state?: unknown }).state === 'string';
 
+/**
+ * Entitlement plus the highest measured ledger total already applied per allocation. The
+ * sidecar is persisted with the entitlement so replaying a cumulative total is a no-op and a
+ * crash between the ledger write and this write is repaired, not double-charged. It is never
+ * part of the public Entitlement returned by the store.
+ */
+type StoredEntitlement = Entitlement & {
+  appliedUsageByAllocation?: Record<string, number>;
+};
+
+const publicEntitlement = (stored: StoredEntitlement): Entitlement => {
+  const { appliedUsageByAllocation: _applied, ...entitlement } = stored;
+  return entitlement;
+};
+
 export class FileEntitlementStore implements EntitlementStore {
-  private readonly log: KeyedJsonlLog<Entitlement>;
+  private readonly log: KeyedJsonlLog<StoredEntitlement>;
 
   constructor(path: string, options: DurableLogOptions = {}) {
     this.log = new KeyedJsonlLog(
       path,
       (entitlement) => entitlement.entitlementId,
       isEntitlement,
-      options,
+      { ...options, strict: options.strict ?? true },
     );
   }
 
   async get(entitlementId: string): Promise<Entitlement | undefined> {
     const entitlement = this.log.get(entitlementId);
-    return entitlement === undefined ? undefined : clone(entitlement);
+    return entitlement === undefined ? undefined : publicEntitlement(clone(entitlement));
   }
 
   async getByTenantAndScope(tenantId: string, scope: string): Promise<Entitlement | undefined> {
     for (const entitlement of this.log.list()) {
       if (entitlement.tenantId === tenantId && entitlement.scope === scope) {
-        return clone(entitlement);
+        return publicEntitlement(clone(entitlement));
       }
     }
     return undefined;
@@ -80,7 +95,17 @@ export class FileEntitlementStore implements EntitlementStore {
 
   async put(entitlement: Entitlement): Promise<void> {
     assertEntitlement(entitlement);
-    this.log.put(clone(entitlement));
+    const existing = this.log.get(entitlement.entitlementId);
+    const next: StoredEntitlement = clone(entitlement);
+    // A renewal/reset that lowers usedBytes starts a new accounting period; keeping the old
+    // per-allocation applied totals would make the next reconciliation refuse or skip usage.
+    if (
+      existing?.appliedUsageByAllocation &&
+      entitlement.usedBytes >= existing.usedBytes
+    ) {
+      next.appliedUsageByAllocation = clone(existing.appliedUsageByAllocation);
+    }
+    this.log.put(next);
   }
 
   /**
@@ -96,7 +121,7 @@ export class FileEntitlementStore implements EntitlementStore {
     if (!entitlement) {
       throw new Error(`no entitlement ${entitlementId}; cannot record measured usage`);
     }
-    const next: Entitlement = {
+    const next: StoredEntitlement = {
       ...entitlement,
       usedBytes: entitlement.usedBytes + bytesUsed,
       status:
@@ -105,6 +130,53 @@ export class FileEntitlementStore implements EntitlementStore {
         entitlement.status === 'active'
           ? 'exhausted'
           : entitlement.status,
+    };
+    assertEntitlement(next);
+    this.log.put(next);
+  }
+
+  /**
+   * Reconciles to the ledger's cumulative total for one allocation. The applied total is
+   * persisted beside the entitlement, so the same total replayed after a crash is a no-op.
+   */
+  async reconcileUsage(
+    entitlementId: string,
+    allocationId: string,
+    totalBytes: number,
+  ): Promise<void> {
+    if (!Number.isSafeInteger(totalBytes) || totalBytes < 0) {
+      throw new RangeError('reconciled usage total must be a non-negative safe integer');
+    }
+    const entitlement = this.log.get(entitlementId);
+    if (!entitlement) {
+      throw new Error(`no entitlement ${entitlementId}; cannot reconcile measured usage`);
+    }
+    const applied = entitlement.appliedUsageByAllocation?.[allocationId] ?? 0;
+    if (!Number.isSafeInteger(applied) || applied < 0) {
+      throw new Error(`invalid applied usage for allocation ${allocationId}`);
+    }
+    if (totalBytes < applied) {
+      throw new Error(
+        `ledger total ${totalBytes} is below the already applied total ${applied} for allocation ${allocationId}`,
+      );
+    }
+    if (totalBytes === applied) return;
+    const delta = totalBytes - applied;
+    const usedBytes = entitlement.usedBytes + delta;
+    if (!Number.isSafeInteger(usedBytes)) {
+      throw new Error('entitlement usage exceeds the safe integer range');
+    }
+    const next: StoredEntitlement = {
+      ...entitlement,
+      usedBytes,
+      status:
+        entitlement.quotaBytes > 0 && usedBytes >= entitlement.quotaBytes && entitlement.status === 'active'
+          ? 'exhausted'
+          : entitlement.status,
+      appliedUsageByAllocation: {
+        ...(entitlement.appliedUsageByAllocation ?? {}),
+        [allocationId]: totalBytes,
+      },
     };
     assertEntitlement(next);
     this.log.put(next);
@@ -127,7 +199,7 @@ export class FileAllocationStore implements AllocationStore {
       path,
       (allocation) => allocation.allocationId,
       isAllocation,
-      options,
+      { ...options, strict: options.strict ?? true },
     );
   }
 
@@ -166,7 +238,7 @@ export class FileProvisioningSessionStore implements ProvisioningSessionStore {
       path,
       (session) => session.sessionId,
       isProvisioningSession,
-      options,
+      { ...options, strict: options.strict ?? true },
     );
   }
 
@@ -203,6 +275,17 @@ export class FileProvisioningSessionStore implements ProvisioningSessionStore {
       .map((session) => clone(session));
   }
 
+  /** Every persisted session for this tenant/plan, oldest first. */
+  async findAllByTenantAndPlan(
+    tenantId: string,
+    planId: string,
+  ): Promise<ProvisioningSession[]> {
+    return this.log
+      .list()
+      .filter((session) => session.tenantId === tenantId && session.planId === planId)
+      .map((session) => clone(session));
+  }
+
   /**
    * Finds the exact execution that a correlation id identifies. Unlike tenant/plan lookup this
    * never returns an arbitrary session, so recovery after a restart can resolve the right one.
@@ -214,6 +297,10 @@ export class FileProvisioningSessionStore implements ProvisioningSessionStore {
       if (session.correlationId === correlationId) return clone(session);
     }
     return undefined;
+  }
+
+  async list(): Promise<ProvisioningSession[]> {
+    return this.log.list().map((session) => clone(session));
   }
 
   status(): DurableLogStatus {

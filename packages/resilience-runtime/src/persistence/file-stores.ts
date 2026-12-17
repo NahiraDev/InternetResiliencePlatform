@@ -41,6 +41,12 @@ export interface DurableLogStatus {
 export interface DurableLogOptions {
   /** Newest records retained after compaction. Default 10 000. */
   readonly maxRecords?: number;
+  /**
+   * Reject a corrupt record in the middle of the log instead of silently dropping it. A torn
+   * final line is still treated as the expected crash artifact. Capacity session/allocation/
+   * entitlement stores use this so unreadable durable state fails startup closed.
+   */
+  readonly strict?: boolean;
 }
 
 /** Keyed, append-only JSON-lines log: the last line for a key wins. */
@@ -52,6 +58,7 @@ export class KeyedJsonlLog<T> {
   private compactions = 0;
   private fd: number;
   private readonly maxRecords: number;
+  private readonly strict: boolean;
 
   constructor(
     private readonly path: string,
@@ -60,6 +67,7 @@ export class KeyedJsonlLog<T> {
     options: DurableLogOptions,
   ) {
     this.maxRecords = options.maxRecords ?? 10_000;
+    this.strict = options.strict ?? false;
     if (!Number.isInteger(this.maxRecords) || this.maxRecords < 1)
       throw new RangeError('maxRecords must be a positive integer');
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -82,8 +90,12 @@ export class KeyedJsonlLog<T> {
         this.rows.delete(this.keyOf(parsed));
         this.rows.set(this.keyOf(parsed), parsed);
         this.lines += 1;
-      } catch {
+      } catch (error) {
         if (index === lines.length - 1 && !endsClean) this.tornTail = true;
+        else if (this.strict)
+          throw new Error(
+            `durable log ${this.path} has an unreadable record on line ${index + 1}: ${error instanceof Error ? error.message : String(error)}`,
+          );
         else this.skipped += 1;
       }
     });

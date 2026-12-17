@@ -50,6 +50,7 @@ export * from './fabric-authority.js';
 export * from './capacity/capacity-provisioning.js';
 export * from './capacity/file-capacity-stores.js';
 export * from './capacity/capacity-provisioning-runtime-adapter.js';
+export * from './capacity/capacity-provisioning-plan.js';
 export * from './capacity/capacity-runtime-integration.js';
 export * from './closed-loop.js';
 export { detectIntentDrift, type IntentDriftResult, type DriftSeverity } from './intent/drift.js';

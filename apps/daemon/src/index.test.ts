@@ -1,8 +1,14 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, afterEach, vi } from 'vitest';
-import { BoundedClosedLoopController, createCapabilitySnapshot, type DecisionRecord } from '@irp/resilience-runtime';
+import {
+  BoundedClosedLoopController,
+  createCapabilitySnapshot,
+  type DecisionRecord,
+  type ProvisioningSession,
+} from '@irp/resilience-runtime';
+import type { HostAuthorization } from './host-authorization.js';
 import { createDaemon, createRuntimeDaemonHost } from './index.js';
 
 afterEach(() => {
@@ -109,6 +115,21 @@ describe('RuntimeDaemonHost bounded closed loop', () => {
     expect(options.intervalMs).toBeUndefined();
     expect(options.stopWhenHealthy).toBeUndefined();
     expect(options.signal).toBeInstanceOf(AbortSignal);
+    // The loop mode is always the host's effective mode — never undefined (which the
+    // controller would run as observe-only 'safe' even on a live-authorized host).
+    expect(options.mode).toBe(host.authorization.effectiveMode);
+  });
+
+  it('passes live effective mode to the closed loop on a live-authorized host', () => {
+    const host = createRuntimeDaemonHost();
+    (host as unknown as { authorization: HostAuthorization }).authorization = {
+      ...host.authorization,
+      effectiveMode: 'live',
+      liveActive: true,
+    };
+    expect(host.getClosedLoopOptions().mode).toBe('live');
+    process.env.IRP_LOOP_MAX_CYCLES = '2';
+    expect(host.getClosedLoopOptions().mode).toBe('live');
   });
 
   it('rejects out-of-range IRP_LOOP_MAX_CYCLES with a RangeError', () => {
@@ -149,51 +170,64 @@ describe('RuntimeDaemonHost bounded closed loop', () => {
     expect(options.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it('runs exactly one canonical runtime cycle with IRP_LOOP_MAX_CYCLES=1', { timeout: 10000 }, async () => {
-    process.env.IRP_LOOP_MAX_CYCLES = '1';
-    delete process.env.DATABASE_URL;
-    delete process.env.IRP_TEST_DATABASE_URL;
-    const host = createRuntimeDaemonHost();
-    const result = await host.runClosedLoop();
-    // Deterministic: exactly one cycle executes and it terminates the loop.
-    expect(result.cyclesCompleted).toBe(1);
-    expect(result.records).toHaveLength(1);
-    // The single cycle's outcome determines the final status precisely.
-    const firstRecord = result.records[0];
-    expect(firstRecord).toBeDefined();
-    const outcome = firstRecord?.outcome;
-    if (outcome === 'success' || outcome === 'recovered' || outcome === 'noop' || outcome === 'simulated') {
-      expect(result.status).toBe('healthy');
-      expect(result.stopReason).toBe('healthy');
-    } else if (outcome === 'blocked') {
-      expect(result.status).toBe('blocked');
-      expect(result.stopReason).toBe('blocked');
-    } else if (outcome === 'failed') {
-      expect(result.status).toBe('failed');
-      expect(result.stopReason).toBe('failed');
-    } else {
-      expect(result.status).toBe('bounded');
-      expect(result.stopReason).toBe('max_cycles');
-    }
-    // Every record is a canonical DecisionRecord (not a mock).
-    expect(result.records.every((record) => typeof record.outcome === 'string')).toBe(true);
-  });
+  it(
+    'runs exactly one canonical runtime cycle with IRP_LOOP_MAX_CYCLES=1',
+    { timeout: 10000 },
+    async () => {
+      process.env.IRP_LOOP_MAX_CYCLES = '1';
+      delete process.env.DATABASE_URL;
+      delete process.env.IRP_TEST_DATABASE_URL;
+      const host = createRuntimeDaemonHost();
+      const result = await host.runClosedLoop();
+      // Deterministic: exactly one cycle executes and it terminates the loop.
+      expect(result.cyclesCompleted).toBe(1);
+      expect(result.records).toHaveLength(1);
+      // The single cycle's outcome determines the final status precisely.
+      const firstRecord = result.records[0];
+      expect(firstRecord).toBeDefined();
+      const outcome = firstRecord?.outcome;
+      if (
+        outcome === 'success' ||
+        outcome === 'recovered' ||
+        outcome === 'noop' ||
+        outcome === 'simulated'
+      ) {
+        expect(result.status).toBe('healthy');
+        expect(result.stopReason).toBe('healthy');
+      } else if (outcome === 'blocked') {
+        expect(result.status).toBe('blocked');
+        expect(result.stopReason).toBe('blocked');
+      } else if (outcome === 'failed') {
+        expect(result.status).toBe('failed');
+        expect(result.stopReason).toBe('failed');
+      } else {
+        expect(result.status).toBe('bounded');
+        expect(result.stopReason).toBe('max_cycles');
+      }
+      // Every record is a canonical DecisionRecord (not a mock).
+      expect(result.records.every((record) => typeof record.outcome === 'string')).toBe(true);
+    },
+  );
 
-  it('aborts before the first cycle when the SIGTERM signal is already set', { timeout: 10000 }, async () => {
-    process.env.IRP_LOOP_MAX_CYCLES = '3';
-    process.env.IRP_LOOP_INTERVAL_MS = '1000';
-    delete process.env.DATABASE_URL;
-    delete process.env.IRP_TEST_DATABASE_URL;
-    const host = createRuntimeDaemonHost();
-    // The controller checks signal.aborted at the top of the loop before cycle 1,
-    // so aborting before calling run() is deterministic.
-    host.abortClosedLoop();
-    const result = await host.runClosedLoop();
-    expect(result.status).toBe('aborted');
-    expect(result.stopReason).toBe('aborted');
-    expect(result.cyclesCompleted).toBe(0);
-    expect(result.records).toHaveLength(0);
-  });
+  it(
+    'aborts before the first cycle when the SIGTERM signal is already set',
+    { timeout: 10000 },
+    async () => {
+      process.env.IRP_LOOP_MAX_CYCLES = '3';
+      process.env.IRP_LOOP_INTERVAL_MS = '1000';
+      delete process.env.DATABASE_URL;
+      delete process.env.IRP_TEST_DATABASE_URL;
+      const host = createRuntimeDaemonHost();
+      // The controller checks signal.aborted at the top of the loop before cycle 1,
+      // so aborting before calling run() is deterministic.
+      host.abortClosedLoop();
+      const result = await host.runClosedLoop();
+      expect(result.status).toBe('aborted');
+      expect(result.stopReason).toBe('aborted');
+      expect(result.cyclesCompleted).toBe(0);
+      expect(result.records).toHaveLength(0);
+    },
+  );
 
   it('aborts deterministically between cycles (not during a cycle)', async () => {
     // Synchronization: resolves as soon as the first runtime cycle has actually
@@ -307,10 +341,16 @@ describe('control port before startup completes', () => {
   it('reaches running with explicit degraded evidence when startup network probes hang', async () => {
     const host = createRuntimeDaemonHost();
     vi.spyOn(host.connectivity, 'discoverResources').mockImplementation(
-      () => new Promise<never>(() => { /* intentionally pending */ }),
+      () =>
+        new Promise<never>(() => {
+          /* intentionally pending */
+        }),
     );
     vi.spyOn(host.dns, 'evaluate').mockImplementation(
-      () => new Promise<never>(() => { /* intentionally pending */ }),
+      () =>
+        new Promise<never>(() => {
+          /* intentionally pending */
+        }),
     );
 
     await host.start();
@@ -363,6 +403,463 @@ describe('daemon network composition', () => {
       expect(host.gatewaySelection).toBe(host.linuxPlane?.gatewayPlane);
       expect(host.tunnelPlane).toBe(host.linuxPlane?.wireGuard?.controlPlane);
       expect(host.tunnelPlane).toBeDefined();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('RuntimeDaemonHost capacity control', () => {
+  const capacitySession = (overrides: Partial<ProvisioningSession> = {}): ProvisioningSession =>
+    ({
+      sessionId: 'prov-1',
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      state: 'ACTIVE',
+      correlationId: 'corr-1',
+      decisionEpoch: 3,
+      createdAt: '2026-12-15T00:00:00.000Z',
+      updatedAt: '2026-12-15T00:05:00.000Z',
+      offer: {
+        offerId: 'offer-1',
+        providerId: 'provider-1',
+        region: 'us',
+        model: 'shared-infrastructure',
+        protocols: ['wireguard'],
+        throughputClassMbps: 10,
+        quotaBytes: 1000,
+        expiresAt: '2026-12-16T00:00:00.000Z',
+        termsRef: 'terms-1',
+        trust: 0.9,
+        failureDomain: 'domain-1',
+        entitlementScope: 'bandwidth.mbps.10.region.us',
+        providerMetadata: { evidenceRef: 'internal-proof' },
+      },
+      entitlement: {
+        entitlementId: 'ent-1',
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        scope: 'bandwidth.mbps.10.region.us',
+        quotaBytes: 1000,
+        usedBytes: 25,
+        expiresAt: '2026-12-16T00:00:00.000Z',
+        renewal: { autoRenew: false },
+        status: 'active',
+      },
+      allocation: {
+        allocationId: 'alloc-1',
+        offerId: 'offer-1',
+        entitlementId: 'ent-1',
+        tenantId: 'tenant-1',
+        reservedThroughputMbps: 10,
+        reservedBytes: 100,
+        startAt: '2026-12-15T00:00:00.000Z',
+        expiresAt: '2026-12-16T00:00:00.000Z',
+        fencingToken: 'secret-fencing-token',
+        decisionEpoch: 3,
+        status: 'active',
+      },
+      acquisitionResult: {
+        acquisitionId: 'acq-1',
+        providerResourceId: 'gateway-1',
+        credentialsRef: 'secret-credentials-ref',
+        tunnelConfig: {
+          protocol: 'wireguard',
+          localEndpoint: { host: '0.0.0.0', port: 0, family: 'ipv4' },
+          remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
+          parameters: { credentialRef: 'secret-credential-ref' },
+        },
+        acquiredAt: '2026-12-15T00:00:00.000Z',
+        providerMetadata: {},
+      },
+      adapterId: 'shared-infrastructure',
+      tunnelId: 'tunnel-1',
+      tunnelInterfaceName: 'wg0',
+      destinationPrefix: '198.51.100.0/24',
+      tunnelConfig: {
+        protocol: 'wireguard',
+        localEndpoint: { host: '0.0.0.0', port: 0, family: 'ipv4' },
+        remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
+        parameters: { credentialRef: 'secret-credential-ref' },
+      },
+      usageGap: true,
+      providerReleaseConfirmed: true,
+      ...overrides,
+    }) as ProvisioningSession;
+
+  it('projects safe capacity session summaries without credentials or raw tunnel config', async () => {
+    const host = createRuntimeDaemonHost();
+    const service = host.capacityIntegration.service;
+    const active = capacitySession();
+    const releasedWithoutCleanup = capacitySession({
+      sessionId: 'prov-released',
+      state: 'RELEASED',
+      updatedAt: '2026-12-15T00:01:00.000Z',
+      usageGap: false,
+    });
+    const failed = capacitySession({
+      sessionId: 'prov-failed',
+      state: 'FAILED',
+      updatedAt: '2026-12-15T00:02:00.000Z',
+      usageGap: false,
+      rollbackResult: { success: false, failures: ['route-rollback-failed:tunnel-2'] },
+    });
+    delete failed.tunnelId;
+    const sessions = [active, releasedWithoutCleanup, failed];
+    vi.spyOn(service, 'listSessions').mockResolvedValue(sessions);
+    vi.spyOn(service, 'getSession').mockImplementation(async (sessionId) =>
+      sessions.find((session) => session.sessionId === sessionId),
+    );
+
+    const port = host.controlPort();
+    const status = (await port.capacityStatus()) as Record<string, unknown>;
+    expect(status).toMatchObject({
+      liveAuthorized: false,
+      total: 3,
+      active: 1,
+      released: 1,
+      failed: 1,
+      usageGaps: 1,
+      networkCleanupRequired: 1,
+      failedRollbacks: 1,
+      operatorActionRequired: 3,
+    });
+
+    const listed = (await port.capacitySessions()) as {
+      sessions: Array<Record<string, unknown>>;
+      count: number;
+    };
+    expect(listed.count).toBe(3);
+    expect(listed.sessions.map((session) => session.sessionId)).toEqual([
+      'prov-1',
+      'prov-failed',
+      'prov-released',
+    ]);
+    const serialized = JSON.stringify(listed);
+    expect(serialized).not.toContain('secret-credential-ref');
+    expect(serialized).not.toContain('secret-credentials-ref');
+    expect(serialized).not.toContain('secret-fencing-token');
+    expect(serialized).not.toContain('tunnelConfig');
+    expect(serialized).not.toContain('credentialRef');
+    expect(serialized).not.toContain('fencingToken');
+    expect(listed.sessions[0]).toMatchObject({
+      sessionId: 'prov-1',
+      state: 'ACTIVE',
+      usageGap: true,
+      providerReleaseConfirmed: true,
+      destinationPrefix: '198.51.100.0/24',
+      adapterId: 'shared-infrastructure',
+      tunnel: { tunnelId: 'tunnel-1', interfaceName: 'wg0' },
+      acquisition: { acquisitionId: 'acq-1', providerResourceId: 'gateway-1' },
+      allocation: { allocationId: 'alloc-1', decisionEpoch: 3 },
+      rollbackResult: null,
+    });
+    expect(listed.sessions[1]).toMatchObject({
+      sessionId: 'prov-failed',
+      rollbackResult: { success: false, failures: ['route-rollback-failed:tunnel-2'] },
+    });
+
+    const detail = (await port.capacitySession('prov-1')) as Record<string, unknown>;
+    expect(detail).toMatchObject({ sessionId: 'prov-1', state: 'ACTIVE' });
+    await expect(port.capacitySession('missing')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('refuses capacity mutations until running and requires live authorization', async () => {
+    const host = createRuntimeDaemonHost();
+    const port = host.controlPort();
+    const release = vi.spyOn(host.capacityIntegration.service, 'release');
+    expect(host.lifecycle).toBe('created');
+    await expect(port.capacityRelease('prov-1')).rejects.toMatchObject({ status: 409 });
+
+    host.lifecycle = 'running';
+    await expect(port.capacityRollback('prov-1')).rejects.toMatchObject({ status: 403 });
+    await expect(port.capacityRecover()).rejects.toMatchObject({ status: 403 });
+    expect(release).not.toHaveBeenCalled();
+  });
+
+  it('runs release, rollback and recovery through the canonical service when live-authorized', async () => {
+    const host = createRuntimeDaemonHost();
+    host.lifecycle = 'running';
+    (host as unknown as { authorization: HostAuthorization }).authorization = {
+      ...host.authorization,
+      effectiveMode: 'live',
+      liveActive: true,
+    };
+    const service = host.capacityIntegration.service;
+    const active = capacitySession();
+    const released = capacitySession({ state: 'RELEASED' });
+    const getSession = vi
+      .spyOn(service, 'getSession')
+      .mockResolvedValueOnce(active)
+      .mockResolvedValueOnce(released);
+    const release = vi.spyOn(service, 'release').mockResolvedValue(undefined);
+    const port = host.controlPort();
+
+    const releaseResult = (await port.capacityRelease('prov-1')) as Record<string, unknown>;
+    expect(release).toHaveBeenCalledWith('prov-1');
+    expect(releaseResult).toMatchObject({
+      sessionId: 'prov-1',
+      released: true,
+      state: 'RELEASED',
+      networkCleanupRequired: true,
+    });
+    expect(String(releaseResult.note)).toMatch(/does not remove the tunnel or route/);
+    expect(getSession).toHaveBeenCalledTimes(2);
+
+    getSession.mockResolvedValueOnce(released).mockResolvedValueOnce({
+      ...released,
+      rollbackResult: { success: true, failures: [] },
+    });
+    const rollbackProvisioning = vi
+      .spyOn(service, 'rollbackProvisioning')
+      .mockResolvedValue({ success: true, failures: [] });
+    const verifyRollback = vi.spyOn(service, 'verifyRollback').mockResolvedValue(true);
+    const rollbackResult = (await port.capacityRollback('prov-1')) as Record<string, unknown>;
+    expect(rollbackProvisioning).toHaveBeenCalledWith('prov-1');
+    expect(verifyRollback).toHaveBeenCalledWith('prov-1');
+    expect(rollbackResult).toMatchObject({ sessionId: 'prov-1', success: true, verified: true });
+
+    const recover = vi.spyOn(service, 'recoverActiveSessions').mockResolvedValue([
+      { sessionId: 'prov-1', outcome: 'recovered', reason: 'reconciled' },
+      { sessionId: 'prov-2', outcome: 'failed', reason: 'rollback incomplete' },
+      { sessionId: 'prov-3', outcome: 'released', reason: 'draining confirmed' },
+      { sessionId: 'prov-4', outcome: 'skipped', reason: 'terminal' },
+    ]);
+    const recovery = (await port.capacityRecover()) as Record<string, unknown>;
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(recovery).toMatchObject({
+      total: 4,
+      recovered: 1,
+      failed: 1,
+      released: 1,
+      skipped: 1,
+    });
+  });
+
+  it('maps missing sessions to 404, overlapping cleanup to 409, and rollback failure truthfully', async () => {
+    const host = createRuntimeDaemonHost();
+    host.lifecycle = 'running';
+    (host as unknown as { authorization: HostAuthorization }).authorization = {
+      ...host.authorization,
+      effectiveMode: 'live',
+      liveActive: true,
+    };
+    const service = host.capacityIntegration.service;
+    const port = host.controlPort();
+    vi.spyOn(service, 'getSession').mockResolvedValue(undefined);
+    await expect(port.capacityRelease('missing')).rejects.toMatchObject({ status: 404 });
+
+    const active = capacitySession();
+    vi.spyOn(service, 'getSession').mockResolvedValue(active);
+    vi.spyOn(service, 'release').mockRejectedValue(
+      new Error(
+        'capacity session prov-1 already has release in progress; cannot rollback until it finishes',
+      ),
+    );
+    await expect(port.capacityRelease('prov-1')).rejects.toMatchObject({ status: 409 });
+
+    vi.spyOn(service, 'getSession').mockResolvedValueOnce(active).mockResolvedValueOnce(active);
+    vi.spyOn(service, 'rollbackProvisioning').mockResolvedValue({
+      success: false,
+      failures: ['route-rollback-failed:tunnel-1'],
+    });
+    vi.spyOn(service, 'verifyRollback').mockResolvedValue(false);
+    const result = (await port.capacityRollback('prov-1')) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      sessionId: 'prov-1',
+      success: false,
+      verified: false,
+      failures: ['route-rollback-failed:tunnel-1'],
+    });
+  });
+
+  it('does not mask committed mutations when post-mutation reads or the audit sink fail', async () => {
+    const host = createRuntimeDaemonHost();
+    host.lifecycle = 'running';
+    (host as unknown as { authorization: HostAuthorization }).authorization = {
+      ...host.authorization,
+      effectiveMode: 'live',
+      liveActive: true,
+    };
+    const service = host.capacityIntegration.service;
+    const port = host.controlPort();
+    const active = capacitySession();
+
+    // Release commits; the follow-up read and the audit emit both fail. The caller still
+    // receives the committed release outcome (grounded in the pre-release read), in-band.
+    vi.spyOn(service, 'getSession')
+      .mockResolvedValueOnce(active)
+      .mockRejectedValueOnce(new Error('session store unavailable'));
+    vi.spyOn(service, 'release').mockResolvedValue(undefined);
+    vi.spyOn(host.runtime.events, 'emit').mockRejectedValue(new Error('audit sink unavailable'));
+    const releaseResult = (await port.capacityRelease('prov-1')) as Record<string, unknown>;
+    expect(releaseResult).toMatchObject({
+      sessionId: 'prov-1',
+      released: true,
+      state: 'RELEASED',
+      networkCleanupRequired: true,
+      session: null,
+    });
+    expect(String(releaseResult.sessionReadError)).toContain('session store unavailable');
+
+    // Rollback commits; verification throws. Verified stays false (never claimed) with
+    // the reason named, and the session summary is still reported.
+    vi.spyOn(service, 'getSession')
+      .mockResolvedValueOnce(active)
+      .mockResolvedValueOnce({
+        ...active,
+        state: 'FAILED',
+        rollbackResult: { success: true, failures: [] },
+      } as ProvisioningSession);
+    vi.spyOn(service, 'rollbackProvisioning').mockResolvedValue({ success: true, failures: [] });
+    vi.spyOn(service, 'verifyRollback').mockRejectedValue(
+      new Error('allocation store unavailable'),
+    );
+    const rollbackResult = (await port.capacityRollback('prov-1')) as Record<string, unknown>;
+    expect(rollbackResult).toMatchObject({
+      sessionId: 'prov-1',
+      success: true,
+      verified: false,
+      failures: [],
+    });
+    expect(String(rollbackResult.verificationError)).toContain('allocation store unavailable');
+    expect(rollbackResult.session).toMatchObject({ sessionId: 'prov-1', state: 'FAILED' });
+
+    // Recovery commits; only the audit emit fails. The report is returned unchanged.
+    vi.spyOn(service, 'recoverActiveSessions').mockResolvedValue([
+      { sessionId: 'prov-1', outcome: 'recovered', reason: 'reconciled' },
+    ]);
+    const recovery = (await port.capacityRecover()) as Record<string, unknown>;
+    expect(recovery).toMatchObject({ total: 1, recovered: 1, failed: 0 });
+  });
+
+  it('refuses capacity provision until running and live-authorized', async () => {
+    const host = createRuntimeDaemonHost();
+    const port = host.controlPort();
+    const provision = vi.spyOn(host.runtime, 'provisionCapacity');
+    const request = {
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+    };
+    expect(host.lifecycle).toBe('created');
+    await expect(port.capacityProvision(request)).rejects.toMatchObject({ status: 409 });
+
+    host.lifecycle = 'running';
+    await expect(port.capacityProvision(request)).rejects.toMatchObject({ status: 403 });
+    expect(provision).not.toHaveBeenCalled();
+  });
+
+  it('bridges issuer entitlements from the gateway file and delegates activation to the runtime', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'irp-capacity-provision-'));
+    vi.stubEnv('IRP_GATEWAY_TRUSTED_SOURCE_IDS', 'gw-1');
+    try {
+      const entitlementFile = join(directory, 'entitlements.json');
+      writeFileSync(
+        entitlementFile,
+        JSON.stringify({
+          schemaVersion: 1,
+          gateways: {
+            'gw-1': {
+              entitlementId: 'ent-1',
+              tenantId: 'tenant-1',
+              planId: 'plan-1',
+              scope: 'bandwidth.mbps.10.region.us',
+              quotaBytes: 10_000_000_000_000,
+              usedBytes: 0,
+              expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+              renewal: { autoRenew: false },
+              status: 'active',
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const host = createRuntimeDaemonHost();
+      expect(host.authorizedGatewayIds).toEqual(['gw-1']);
+      host.lifecycle = 'running';
+      (host as unknown as { authorization: HostAuthorization }).authorization = {
+        ...host.authorization,
+        effectiveMode: 'live',
+        liveActive: true,
+      };
+      (host as unknown as { networking: { gatewaySelection?: unknown } }).networking = {
+        gatewaySelection: { entitlementFile },
+      };
+      const provisionCapacity = vi
+        .spyOn(host.runtime, 'provisionCapacity')
+        .mockResolvedValue({ outcome: 'provisioned', sessionId: 'prov-1' });
+      const port = host.controlPort();
+
+      const result = (await port.capacityProvision({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+      })) as Record<string, unknown>;
+
+      expect(provisionCapacity).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId: 'tenant-1',
+          planId: 'plan-1',
+          targetThroughputMbps: 10,
+          durationDays: 7,
+          region: 'us',
+        }),
+      );
+      expect(result).toMatchObject({
+        outcome: 'provisioned',
+        sessionId: 'prov-1',
+        entitlementsImported: 1,
+      });
+      // The issuer record was replicated into the capacity store provisioning reads.
+      const stored = await host.capacityIntegration.entitlementStore.getByTenantAndScope(
+        'tenant-1',
+        'bandwidth.mbps.10.region.us',
+      );
+      expect(stored).toMatchObject({ entitlementId: 'ent-1', tenantId: 'tenant-1' });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('reports entitlement bridge refusals in-band instead of hiding them', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'irp-capacity-provision-'));
+    vi.stubEnv('IRP_GATEWAY_TRUSTED_SOURCE_IDS', 'gw-1');
+    try {
+      const entitlementFile = join(directory, 'entitlements.json');
+      writeFileSync(entitlementFile, JSON.stringify({ schemaVersion: 1, gateways: {} }), {
+        mode: 0o600,
+      });
+      const host = createRuntimeDaemonHost();
+      host.lifecycle = 'running';
+      (host as unknown as { authorization: HostAuthorization }).authorization = {
+        ...host.authorization,
+        effectiveMode: 'live',
+        liveActive: true,
+      };
+      (host as unknown as { networking: { gatewaySelection?: unknown } }).networking = {
+        gatewaySelection: { entitlementFile },
+      };
+      vi.spyOn(host.runtime, 'provisionCapacity').mockResolvedValue({
+        outcome: 'failed',
+        reason: 'no plan-issued entitlement exists for this tenant and scope',
+      });
+      const port = host.controlPort();
+
+      const result = (await port.capacityProvision({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+      })) as Record<string, unknown>;
+
+      expect(result).toMatchObject({ outcome: 'failed', entitlementsImported: 0 });
+      expect(String((result.entitlementUnavailable as string[])[0])).toContain('gw-1');
     } finally {
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });

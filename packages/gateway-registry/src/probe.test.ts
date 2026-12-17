@@ -1,8 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import {
-  GatewayHealthProber,
-  TcpGatewayHealthProbe,
-} from './probe.js';
+import { GatewayHealthProber, TcpGatewayHealthProbe } from './probe.js';
 import { evaluateGatewayHealth } from './health.js';
 import type { GatewayEndpoint } from './index.js';
 
@@ -83,16 +80,22 @@ describe('TcpGatewayHealthProbe', () => {
   });
 
   it('closes the socket when the connection times out', async () => {
-    // 203.0.113.0/24 is reserved for documentation and is not routed, so the connect cannot
-    // complete quickly. The probe must resolve and must not leave the socket open.
-    const probe = new TcpGatewayHealthProbe({ timeoutMs: 300 });
-    const result = await probe.probe(
-      { host: '203.0.113.1', port: 51820, family: 'ipv4' },
-      300,
-    );
+    // Hermetic: the injected connector never connects, errors or answers, so the
+    // timeout path is exercised without depending on how this host routes
+    // unroutable addresses (a TUN/proxy host may complete any handshake locally).
+    const destroy = vi.fn();
+    const probe = new TcpGatewayHealthProbe({
+      timeoutMs: 300,
+      connect: () => ({
+        on: () => undefined,
+        destroy,
+      }),
+    });
+    const result = await probe.probe({ host: '203.0.113.1', port: 51820, family: 'ipv4' }, 300);
     expect(result.reachable).toBe(false);
     expect(result.evidence).toBe('transport');
     expect(result.error).toContain('timeout');
+    expect(destroy).toHaveBeenCalledTimes(1);
   }, 10_000);
 });
 

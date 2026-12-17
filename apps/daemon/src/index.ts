@@ -46,6 +46,9 @@ import {
   type PathStrategyEvidence,
   type RuntimeContext,
   type RuntimeSchedulerConfig,
+  type CapacityRecoveryReport,
+  type ProvisioningSession,
+  type ProvisioningRequest,
 } from '@irp/resilience-runtime';
 import {
   NetworkSecurityProtectionEngine,
@@ -57,10 +60,26 @@ import {
 } from '@irp/security';
 import { AutoOptimizationHost } from './auto-optimization-host.js';
 import { PluginHost } from './plugin-host.js';
-import { authorizeHost, classifyAdapters, probeHostFacts, type HostAuthorization } from './host-authorization.js';
+import {
+  authorizeHost,
+  classifyAdapters,
+  probeHostFacts,
+  type HostAuthorization,
+} from './host-authorization.js';
 import { DnsRestoreJournal } from './dns-restore.js';
-import { ControlConflictError, ControlServer, type ControlPort } from './control-server.js';
-import { resolveControlSocketPath, resolveRuntimeMode, resolveStateDirectory } from './daemon-config.js';
+import {
+  ControlConflictError,
+  ControlForbiddenError,
+  ControlServer,
+  type ControlPort,
+} from './control-server.js';
+import { summarizeCapacitySession } from './capacity-control.js';
+import {
+  resolveControlSocketMode,
+  resolveControlSocketPath,
+  resolveRuntimeMode,
+  resolveStateDirectory,
+} from './daemon-config.js';
 import { destinationWithRouteIntent } from './destination-route-intent.js';
 import { createCapacityDaemonIntegration } from './capacity-daemon-integration.js';
 import {
@@ -101,10 +120,7 @@ export class RuntimeDaemonHost {
    * facts probed from the host (CAP_NET_ADMIN, iproute2, resolvectl, uid). Trust comes only from
    * here; a live request the host cannot honour degrades to safe and records why.
    */
-  readonly authorization: HostAuthorization = authorizeHost(
-    this.modeResolution,
-    probeHostFacts(),
-  );
+  readonly authorization: HostAuthorization = authorizeHost(this.modeResolution, probeHostFacts());
   /**
    * Tunnel and gateway configuration, read once. Anything requested but not configurable is kept
    * as an error and reported by health; it is never silently treated as "not requested".
@@ -124,6 +140,7 @@ export class RuntimeDaemonHost {
       engine: this.dns,
       getActiveProviderId: () => this.dns.status().activeProviderId,
       applyProvider: async (provider: { id: string }) => this.applyDnsProvider(provider.id),
+      verifyActiveServers: async (providerId: string) => this.verifyDnsServers(providerId),
     },
     ...(configuredDestination
       ? { destination: parseDestination(configuredDestination.hostname) }
@@ -148,7 +165,20 @@ export class RuntimeDaemonHost {
             ? { gatewaySelection: this.networking.gatewaySelection }
             : {}),
           ...(this.networking.uplinkFailover
-            ? { uplinkFailover: this.networking.uplinkFailover }
+            ? {
+                uplinkFailover: {
+                  ...this.networking.uplinkFailover,
+                  startProbing: true,
+                  // Synchronous availability answer: the transition stays pending in the
+                  // failover owner until this scheduler exists and accepts the wake.
+                  onActiveUplinkDown: () => {
+                    const scheduler = this.scheduler;
+                    if (!scheduler) return false;
+                    void scheduler.wake();
+                    return true;
+                  },
+                },
+              }
             : {}),
           canonicalExtensions: this.canonicalExtensions,
         })
@@ -161,7 +191,8 @@ export class RuntimeDaemonHost {
     ...this.canonicalExtensions,
   };
   /** The configured tunnel; absent when none is configured. */
-  readonly tunnelPlane = this.linuxPlane?.wireGuard?.controlPlane;
+  readonly tunnelPlane =
+    this.linuxPlane?.wireGuard?.controlPlane ?? this.linuxPlane?.enrolledGateways?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
   /**
    * Canonical gateway registry — no second inventory is maintained.
@@ -173,9 +204,8 @@ export class RuntimeDaemonHost {
     this.gatewaySelection?.gatewayRegistry ?? new InMemoryGatewayRegistry();
   /** Canonical fleet manager for live capacity checks and reservations. */
   readonly gatewayFleetManager: GatewayFleetManager =
-    this.gatewaySelection?.gatewayFleetManager ?? new InMemoryGatewayFleetManager(
-      this.gatewayRegistry,
-    );
+    this.gatewaySelection?.gatewayFleetManager ??
+    new InMemoryGatewayFleetManager(this.gatewayRegistry);
   /**
    * Authorized gateway IDs for shared-infrastructure acquisition. Parsed from
    * IRP_GATEWAY_TRUSTED_SOURCE_IDS. Empty means no authorized gateway; provisioning
@@ -183,8 +213,18 @@ export class RuntimeDaemonHost {
    */
   readonly authorizedGatewayIds: readonly string[] = (() => {
     const raw = process.env.IRP_GATEWAY_TRUSTED_SOURCE_IDS;
-    if (!raw || !raw.trim()) return [];
-    return raw.split(',').map((id) => id.trim()).filter(Boolean);
+    const fromEnv = raw?.trim()
+      ? raw
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean)
+      : [];
+    // Enrolled gateways the operator trusts and whose owner consent is active are
+    // authorized for shared-capacity acquisition by the same explicit decision.
+    const fromEnrollment = (this.networking.gatewaySelection?.gatewayEnrollment?.gateways ?? [])
+      .filter((gateway) => gateway.trusted && gateway.enabled)
+      .map((gateway) => gateway.gatewayId);
+    return [...new Set([...fromEnv, ...fromEnrollment])];
   })();
   /**
    * Capacity-provisioning integration wired to the canonical Linux control planes.
@@ -213,8 +253,8 @@ export class RuntimeDaemonHost {
         // Only enable SSL for production (postgresql:// with explicit sslmode=require)
         // or when explicitly configured via IRP_DB_SSL=true. Local/test postgres typically
         // doesn't support SSL.
-        const ssl = process.env.IRP_DB_SSL === 'true' ||
-          (url.searchParams.get('sslmode') === 'require');
+        const ssl =
+          process.env.IRP_DB_SSL === 'true' || url.searchParams.get('sslmode') === 'require';
         return new PostgresDecisionStore({
           host: url.hostname,
           port: Number(url.port) || 5432,
@@ -237,8 +277,8 @@ export class RuntimeDaemonHost {
     if (databaseUrl) {
       try {
         const url = new URL(databaseUrl);
-        const ssl = process.env.IRP_DB_SSL === 'true' ||
-          (url.searchParams.get('sslmode') === 'require');
+        const ssl =
+          process.env.IRP_DB_SSL === 'true' || url.searchParams.get('sslmode') === 'require';
         return new PostgresIncidentStore({
           host: url.hostname,
           port: Number(url.port) || 5432,
@@ -282,12 +322,12 @@ export class RuntimeDaemonHost {
   // Advisory-only: recommendations cannot execute through this host. Any
   // mutation must enter ResilienceRuntime's canonical safety/transaction path.
   readonly autoOptimization = new AutoOptimizationHost();
-  
+
   // Network security protection engine (Phase 18)
   readonly securityEngine: NetworkSecurityProtectionEngine;
   readonly trafficProtectionPolicy: TrafficProtectionPolicy;
   readonly killSwitchAdapter: Phase18KillSwitch;
-  
+
   readonly scheduler: RuntimeScheduler;
   /**
    * Bounded closed-loop controller (Phase 78 / issue #11).
@@ -333,7 +373,9 @@ export class RuntimeDaemonHost {
       mode: this.authorization.effectiveMode,
       cycleIntervalMs: 30_000,
       maxConcurrentCycles: 1,
-      cooldownMs: 5_000,
+      // 1 s cooldown keeps wake-on-uplink-down latency inside the failover budget;
+      // the 10 s execution budget still bounds total cycle work.
+      cooldownMs: 1_000,
       executionBudgetMs: 10_000,
       ...config,
     });
@@ -352,14 +394,25 @@ export class RuntimeDaemonHost {
     });
 
     // Create event bus adapter for security engine
-    const securityEventBus: { publish: (event: { id: string; type: string; aggregateId: string; occurredAt: Date; payload: Readonly<Record<string, unknown>>; metadata?: Record<string, string> }) => Promise<void> } = {
+    const securityEventBus: {
+      publish: (event: {
+        id: string;
+        type: string;
+        aggregateId: string;
+        occurredAt: Date;
+        payload: Readonly<Record<string, unknown>>;
+        metadata?: Record<string, string>;
+      }) => Promise<void>;
+    } = {
       publish: async (event) => {
         await this.runtime.events.emit(event.type, event.payload);
       },
     };
 
     // Create metrics adapter for security engine
-    const securityMetrics: { record: (name: string, value: number, labels?: Record<string, string>) => void } = {
+    const securityMetrics: {
+      record: (name: string, value: number, labels?: Record<string, string>) => void;
+    } = {
       record: (name: string, value: number, _labels?: Record<string, string>) => {
         this.runtime.telemetry.increment(name, value);
       },
@@ -368,54 +421,55 @@ export class RuntimeDaemonHost {
     // Create kill switch adapter that wraps the tunnel's nftables kill switch
     const tunnelPlane = this.tunnelPlane;
     const tunnelKillSwitch = tunnelPlane?.configured ? tunnelPlane.getKillSwitch() : undefined;
-    this.killSwitchAdapter = tunnelKillSwitch && tunnelPlane
-      ? {
-          prepare: async () => {
-            const status = await tunnelKillSwitch.status('daemon-tunnel');
-            if (status === 'enabled') return 'enabled' as const;
-            if (status === 'disabled') return 'disabled' as const;
-            return 'unavailable' as const;
-          },
-          enable: async () => {
-            const activeTunnel = tunnelPlane.activeTunnel;
-            if (activeTunnel) {
-              await tunnelKillSwitch.enable(activeTunnel);
-              return 'enabled' as const;
-            }
-            return 'failed' as const;
-          },
-          disable: async () => {
-            const activeTunnel = tunnelPlane.activeTunnel;
-            if (activeTunnel) {
-              await tunnelKillSwitch.disable(activeTunnel);
-              return 'disabled' as const;
-            }
-            return 'unavailable' as const;
-          },
-          status: async () => {
-            const activeTunnel = tunnelPlane.activeTunnel;
-            if (activeTunnel) {
-              const status = await tunnelKillSwitch.status(activeTunnel);
+    this.killSwitchAdapter =
+      tunnelKillSwitch && tunnelPlane
+        ? {
+            prepare: async () => {
+              const status = await tunnelKillSwitch.status('daemon-tunnel');
               if (status === 'enabled') return 'enabled' as const;
               if (status === 'disabled') return 'disabled' as const;
-              return 'degraded' as const;
-            }
-            return 'disabled' as const;
-          },
-          validate: async () => {
-            const activeTunnel = tunnelPlane.activeTunnel;
-            if (!activeTunnel) return false;
-            const status = await tunnelKillSwitch.status(activeTunnel);
-            return status === 'enabled';
-          },
-        }
-      : {
-          prepare: async () => 'unavailable' as const,
-          enable: async () => 'failed' as const,
-          disable: async () => 'unavailable' as const,
-          status: async () => 'unavailable' as const,
-          validate: async () => false,
-        };
+              return 'unavailable' as const;
+            },
+            enable: async () => {
+              const activeTunnel = tunnelPlane.activeTunnel;
+              if (activeTunnel) {
+                await tunnelKillSwitch.enable(activeTunnel);
+                return 'enabled' as const;
+              }
+              return 'failed' as const;
+            },
+            disable: async () => {
+              const activeTunnel = tunnelPlane.activeTunnel;
+              if (activeTunnel) {
+                await tunnelKillSwitch.disable(activeTunnel);
+                return 'disabled' as const;
+              }
+              return 'unavailable' as const;
+            },
+            status: async () => {
+              const activeTunnel = tunnelPlane.activeTunnel;
+              if (activeTunnel) {
+                const status = await tunnelKillSwitch.status(activeTunnel);
+                if (status === 'enabled') return 'enabled' as const;
+                if (status === 'disabled') return 'disabled' as const;
+                return 'degraded' as const;
+              }
+              return 'disabled' as const;
+            },
+            validate: async () => {
+              const activeTunnel = tunnelPlane.activeTunnel;
+              if (!activeTunnel) return false;
+              const status = await tunnelKillSwitch.status(activeTunnel);
+              return status === 'enabled';
+            },
+          }
+        : {
+            prepare: async () => 'unavailable' as const,
+            enable: async () => 'failed' as const,
+            disable: async () => 'unavailable' as const,
+            status: async () => 'unavailable' as const,
+            validate: async () => false,
+          };
 
     // Phase 78 / issue #11: the daemon exposes the canonical bounded closed
     // loop as the production repetition authority. Bounds come from validated
@@ -440,8 +494,18 @@ export class RuntimeDaemonHost {
     const maxCyclesRaw = process.env.IRP_LOOP_MAX_CYCLES;
     const intervalMsRaw = process.env.IRP_LOOP_INTERVAL_MS;
     const stopWhenHealthyRaw = process.env.IRP_LOOP_STOP_WHEN_HEALTHY;
-    if (maxCyclesRaw === undefined && intervalMsRaw === undefined && stopWhenHealthyRaw === undefined)
-      return { signal: this.closedLoopAbortController.signal };
+    if (
+      maxCyclesRaw === undefined &&
+      intervalMsRaw === undefined &&
+      stopWhenHealthyRaw === undefined
+    )
+      // The loop runs in the mode this host is actually authorized for — the same
+      // effective mode the scheduler uses. Omitting it made the loop observe-only
+      // (context default 'safe') even on a live-authorized host.
+      return {
+        mode: this.authorization.effectiveMode,
+        signal: this.closedLoopAbortController.signal,
+      };
     // Validate inputs. Out-of-range or invalid values fail closed by throwing —
     // the controller's own bound checks (`assertIntegerInRange`) already provide
     // the runtime guarantee; we mirror that for early validation.
@@ -450,15 +514,20 @@ export class RuntimeDaemonHost {
       throw new RangeError(`IRP_LOOP_MAX_CYCLES must be an integer 1-10, got: ${maxCyclesRaw}`);
     const intervalMs = intervalMsRaw === undefined ? 0 : Number(intervalMsRaw);
     if (!Number.isInteger(intervalMs) || intervalMs < 0)
-      throw new RangeError(`IRP_LOOP_INTERVAL_MS must be a non-negative integer, got: ${intervalMsRaw}`);
+      throw new RangeError(
+        `IRP_LOOP_INTERVAL_MS must be a non-negative integer, got: ${intervalMsRaw}`,
+      );
     if (
       stopWhenHealthyRaw !== undefined &&
       stopWhenHealthyRaw !== '0' &&
       stopWhenHealthyRaw !== '1'
     )
-      throw new RangeError(`IRP_LOOP_STOP_WHEN_HEALTHY must be '0' or '1', got: ${stopWhenHealthyRaw}`);
+      throw new RangeError(
+        `IRP_LOOP_STOP_WHEN_HEALTHY must be '0' or '1', got: ${stopWhenHealthyRaw}`,
+      );
     const stopWhenHealthy = stopWhenHealthyRaw === undefined ? true : stopWhenHealthyRaw === '1';
     return {
+      mode: this.authorization.effectiveMode,
       maxCycles,
       intervalMs,
       stopWhenHealthy,
@@ -629,7 +698,31 @@ export class RuntimeDaemonHost {
       timeout: 5_000,
       maxBuffer: 64 * 1024,
     });
+    // The command succeeding is not the change landing: read the link's resolvers back
+    // and refuse to report the switch until they match the provider's endpoints.
+    const readback = await this.dnsJournal.readServers(interfaceName);
+    if (readback.length !== servers.length || !servers.every((server) => readback.includes(server)))
+      throw new Error(
+        `DNS readback for ${interfaceName} (${readback.join(', ') || 'none'}) does not match provider ${providerId} endpoints (${servers.join(', ')})`,
+      );
     this.dns.selectProvider(providerId);
+  }
+
+  /**
+   * DNS postcondition for the canonical adapter: the active link's resolvers, read back
+   * from `resolvectl`, are exactly the named provider's IPv4 endpoints.
+   */
+  private async verifyDnsServers(providerId: string): Promise<boolean> {
+    const provider = this.dnsProviders.find((candidate) => candidate.id === providerId);
+    if (!provider || process.platform !== 'linux') return false;
+    const interfaceName = this.connectivity.getActiveSource()?.interfaceName;
+    if (!interfaceName) return false;
+    const expected = provider.metadata().endpoints.ipv4;
+    if (expected.length === 0) return false;
+    const readback = await this.dnsJournal.readServers(interfaceName);
+    return (
+      readback.length === expected.length && expected.every((server) => readback.includes(server))
+    );
   }
 
   /**
@@ -641,9 +734,7 @@ export class RuntimeDaemonHost {
   private resolveDeviceSourceId(deviceId: string): string | undefined {
     // Direct source ID match (e.g. "linux-host:wlp0s20f3" or "wlp0s20f3")
     const sources = this.connectivity.getAvailableSources();
-    const direct = sources.find(
-      (s) => s.id === deviceId || s.sourceId === deviceId,
-    );
+    const direct = sources.find((s) => s.id === deviceId || s.sourceId === deviceId);
     if (direct) return direct.sourceId;
     // Logical device ID → source ID mapping from the device session registry
     return this.deviceSessions.get(deviceId);
@@ -696,9 +787,11 @@ export class RuntimeDaemonHost {
    * OS-specific adapters; unsupported work is denied with an explicit reason
    * instead of executing through another path.
    */
-  platformNegotiation(requestedCapabilities: readonly string[] = this.runtime
-    .capabilities()
-    .flatMap((descriptor) => [...descriptor.capabilities])) {
+  platformNegotiation(
+    requestedCapabilities: readonly string[] = this.runtime
+      .capabilities()
+      .flatMap((descriptor) => [...descriptor.capabilities]),
+  ) {
     return negotiatePlatformCapabilities('linux', requestedCapabilities);
   }
   /** Startup dependency failures are visible to operators; they never masquerade as healthy probes. */
@@ -723,14 +816,14 @@ export class RuntimeDaemonHost {
     // Failures are surfaced, not swallowed.
     await this.recoverInterruptedState();
 
-    // Capacity sessions are reconciled after route/gateway recovery so tunnel adoption can
-    // detect ownership conflicts. Recovery mutates and resumes metering, so it runs only in
-    // live mode; failed reconciliation stays visible and never becomes an ACTIVE claim.
+    // Capacity sessions are reconciled after route/gateway recovery so the capacity tunnel
+    // adoption can detect a gateway ownership conflict instead of sharing a tunnel. This only
+    // runs in live mode because it re-installs routes and resumes real metering.
     if (this.authorization.liveActive) {
       try {
         const reports = await withOperationTimeout(
           'startup-capacity-recovery',
-          this.capacityIntegration.service.recoverPersistedSessions(),
+          this.capacityIntegration.service.recoverActiveSessions(),
           OPERATION_TIMEOUT_MS,
         );
         for (const report of reports) {
@@ -752,10 +845,7 @@ export class RuntimeDaemonHost {
     // parallel; a timeout degrades startup evidence but must not prevent the local
     // control socket from becoming usable. The observation provider applies the same
     // deadline when discovery is retried during a runtime cycle.
-    const runStartupProbe = async <T>(
-      name: string,
-      run: () => Promise<T>,
-    ): Promise<void> => {
+    const runStartupProbe = async <T>(name: string, run: () => Promise<T>): Promise<void> => {
       try {
         await withOperationTimeout(
           `startup-${name}`,
@@ -769,9 +859,7 @@ export class RuntimeDaemonHost {
       }
     };
     await Promise.all([
-      runStartupProbe('connectivity-discovery', () =>
-        this.connectivity.discoverResources(),
-      ),
+      runStartupProbe('connectivity-discovery', () => this.connectivity.discoverResources()),
       runStartupProbe('dns-evaluation', () => this.dns.evaluate()),
     ]);
     this.lifecycle = 'ready';
@@ -781,7 +869,8 @@ export class RuntimeDaemonHost {
    * simulation start changes nothing and leaves both records for a later start.
    */
   private async recoverInterruptedState(): Promise<void> {
-    for (const error of this.networking.errors) this.startupWarnings.push(`configuration: ${error}`);
+    for (const error of this.networking.errors)
+      this.startupWarnings.push(`configuration: ${error}`);
     if (process.platform === 'linux') {
       this.provisioning = await diagnoseLinuxProvisioning({
         env: process.env,
@@ -835,10 +924,14 @@ export class RuntimeDaemonHost {
     this.lifecycle = 'running';
     this.scheduler.start();
   }
-  /** Starts the owner-only control socket when a path is configured. */
-  async startControl(socketPath = resolveControlSocketPath(process.env)): Promise<string | undefined> {
+  /** Starts the control socket when a path is configured (owner-only unless configured otherwise). */
+  async startControl(
+    socketPath = resolveControlSocketPath(process.env),
+  ): Promise<string | undefined> {
     if (!socketPath) return undefined;
-    this.controlServer = new ControlServer(socketPath, this.controlPort());
+    this.controlServer = new ControlServer(socketPath, this.controlPort(), {
+      socketMode: resolveControlSocketMode(process.env),
+    });
     await this.controlServer.start();
     return socketPath;
   }
@@ -856,7 +949,11 @@ export class RuntimeDaemonHost {
     sourceId: string;
     connected: boolean;
     transition: import('@irp/connectivity').ConnectionTransition;
-    destination: { status: 'reachable' | 'failed' | 'unknown'; reason: string | undefined; latencyMs: number };
+    destination: {
+      status: 'reachable' | 'failed' | 'unknown';
+      reason: string | undefined;
+      latencyMs: number;
+    };
   }> {
     const sourceId = this.resolveDeviceSourceId(deviceId);
     if (!sourceId) {
@@ -890,9 +987,7 @@ export class RuntimeDaemonHost {
     let logicalId: string | undefined;
     if (transition.status === 'committed' && destination.status === 'reachable') {
       connected = true;
-      logicalId = [...this.deviceSessions.entries()].find(
-        ([, sid]) => sid === sourceId,
-      )?.[0];
+      logicalId = [...this.deviceSessions.entries()].find(([, sid]) => sid === sourceId)?.[0];
       if (logicalId) this.deviceSessions.set(logicalId, sourceId);
     } else {
       // Rollback: destination unreachable after activation — deactivate the source.
@@ -954,9 +1049,7 @@ export class RuntimeDaemonHost {
       }
     }
     // Remove the device session mapping.
-    const logicalId = [...this.deviceSessions.entries()].find(
-      ([, sid]) => sid === sourceId,
-    )?.[0];
+    const logicalId = [...this.deviceSessions.entries()].find(([, sid]) => sid === sourceId)?.[0];
     if (logicalId) this.deviceSessions.delete(logicalId);
     await this.runtime.events.emit('daemon.device-disconnected', {
       deviceId: logicalId ?? deviceId,
@@ -977,6 +1070,268 @@ export class RuntimeDaemonHost {
       throw new ControlConflictError(`daemon is ${this.lifecycle}; retry when it is running`);
   }
 
+  private assertCapacityMutationAuthorized(): void {
+    this.assertRunning();
+    if (!this.authorization.liveActive) {
+      throw new ControlForbiddenError(
+        `capacity mutations require live host authorization; the daemon effective mode is ${this.authorization.effectiveMode}`,
+      );
+    }
+  }
+
+  private capacitySessionNotFound(sessionId: string): Error {
+    return Object.assign(new Error(`capacity session ${sessionId} not found`), { status: 404 });
+  }
+
+  private mapCapacityOperationError(error: unknown): Error {
+    if ((error as { status?: number } | undefined)?.status !== undefined) {
+      return error instanceof Error ? error : new Error(String(error));
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      /in progress/.test(message) ||
+      /only an active, degraded or draining session/.test(message)
+    ) {
+      return new ControlConflictError(message);
+    }
+    return error instanceof Error ? error : new Error(message);
+  }
+
+  private async capacityStatus() {
+    const sessions = await this.capacityIntegration.service.listSessions();
+    const byState: Record<string, number> = {};
+    let usageGaps = 0;
+    let networkCleanupRequired = 0;
+    let failedRollbacks = 0;
+    let operatorActionRequired = 0;
+    for (const session of sessions) {
+      byState[session.state] = (byState[session.state] ?? 0) + 1;
+      if (session.usageGap) usageGaps += 1;
+      const releasedWithoutNetworkCleanup =
+        session.state === 'RELEASED' &&
+        session.tunnelId !== undefined &&
+        session.rollbackResult?.success !== true;
+      if (releasedWithoutNetworkCleanup) networkCleanupRequired += 1;
+      const rollbackFailed =
+        session.state === 'FAILED' && session.rollbackResult?.success === false;
+      if (rollbackFailed) failedRollbacks += 1;
+      if (
+        session.usageGap ||
+        releasedWithoutNetworkCleanup ||
+        rollbackFailed ||
+        session.state === 'DEGRADED' ||
+        session.state === 'DRAINING' ||
+        session.state === 'ACQUIRING'
+      ) {
+        operatorActionRequired += 1;
+      }
+    }
+    return {
+      persistent: this.stateDirectory !== undefined,
+      liveAuthorized: this.authorization.liveActive,
+      // Issuer-file configuration only (booleans/counts, never file contents): whether
+      // fresh gateway evidence and plan-issued entitlements can reach provisioning.
+      capacityEvidenceConfigured:
+        this.networking.gatewaySelection?.capacityEvidenceFile !== undefined,
+      entitlementFileConfigured: this.networking.gatewaySelection?.entitlementFile !== undefined,
+      authorizedGateways: this.authorizedGatewayIds.length,
+      total: sessions.length,
+      byState,
+      active: byState.ACTIVE ?? 0,
+      degraded: byState.DEGRADED ?? 0,
+      draining: byState.DRAINING ?? 0,
+      released: byState.RELEASED ?? 0,
+      failed: byState.FAILED ?? 0,
+      usageGaps,
+      networkCleanupRequired,
+      failedRollbacks,
+      operatorActionRequired,
+    };
+  }
+
+  private async capacitySessions() {
+    const sessions = await this.capacityIntegration.service.listSessions();
+    const sorted = [...sessions].sort(
+      (left, right) => (Date.parse(right.updatedAt) || 0) - (Date.parse(left.updatedAt) || 0),
+    );
+    return {
+      sessions: sorted.map(summarizeCapacitySession),
+      count: sorted.length,
+    };
+  }
+
+  private async capacitySession(sessionId: string) {
+    const session = await this.capacityIntegration.service.getSession(sessionId);
+    if (!session) throw this.capacitySessionNotFound(sessionId);
+    return summarizeCapacitySession(session);
+  }
+
+  /**
+   * Emits a capacity audit event without ever masking the mutation it describes: if the
+   * event sink fails after the destructive operation has already committed, the operator
+   * still receives the committed outcome instead of a raw 500.
+   */
+  private async emitCapacityEvent(
+    event: string,
+    payload: Readonly<Record<string, unknown>>,
+  ): Promise<void> {
+    try {
+      await this.runtime.events.emit(event, payload);
+    } catch {
+      // The mutation result returned to the caller carries the outcome; a lost audit
+      // event must not turn a committed cleanup into a reported failure.
+    }
+  }
+
+  /**
+   * Operator activation of authorized capacity. This handler never calls the capacity
+   * service directly: it stamps fresh gateway evidence onto the shared registry, replicates
+   * the issuer's entitlement records into the capacity store, then delegates to
+   * `ResilienceRuntime.provisionCapacity`, which runs the privileged boundary transaction
+   * whose capability triple uniquely selects the capacity adapter. Without a real
+   * entitlement, authorized gateway evidence or tunnel, provisioning fails closed inside
+   * the service and the failure is reported, not hidden.
+   */
+  private async capacityProvision(request: ProvisioningRequest) {
+    this.assertCapacityMutationAuthorized();
+    await this.gatewaySelection?.inspect().catch(() => undefined);
+    let entitlementsImported = 0;
+    let entitlementUnavailable: readonly string[] = [];
+    const entitlementFile = this.networking.gatewaySelection?.entitlementFile;
+    if (entitlementFile) {
+      const imported = await this.capacityIntegration.importGatewayEntitlements(entitlementFile);
+      entitlementsImported = imported.imported;
+      entitlementUnavailable = imported.unavailable;
+    }
+    const result = await this.runtime.provisionCapacity(request);
+    await this.emitCapacityEvent('daemon.capacity-provision', {
+      tenantId: request.tenantId,
+      planId: request.planId,
+      outcome: result.outcome,
+      ...(result.sessionId !== undefined ? { sessionId: result.sessionId } : {}),
+      entitlementsImported,
+    });
+    return {
+      ...result,
+      entitlementsImported,
+      ...(entitlementUnavailable.length > 0 ? { entitlementUnavailable } : {}),
+    };
+  }
+
+  private async capacityRelease(sessionId: string) {
+    this.assertCapacityMutationAuthorized();
+    const service = this.capacityIntegration.service;
+    const before = await service.getSession(sessionId);
+    if (!before) throw this.capacitySessionNotFound(sessionId);
+    try {
+      await service.release(sessionId);
+    } catch (error) {
+      const mapped = this.mapCapacityOperationError(error);
+      await this.emitCapacityEvent('daemon.capacity-release-failed', {
+        sessionId,
+        error: mapped.message,
+      });
+      throw mapped;
+    }
+    // The release has committed (`release()` resolves only on RELEASED, or when the
+    // session was already RELEASED). A post-mutation read failure is reported in-band
+    // instead of masking that committed outcome as a 500; the pre-release read still
+    // grounds the network-cleanup answer.
+    let updated: ProvisioningSession | undefined;
+    let sessionReadError: string | undefined;
+    try {
+      updated = await service.getSession(sessionId);
+      if (!updated) sessionReadError = `capacity session ${sessionId} not found after release`;
+    } catch (error) {
+      sessionReadError = error instanceof Error ? error.message : String(error);
+    }
+    const basis = updated ?? before;
+    const networkCleanupRequired =
+      basis.tunnelId !== undefined && basis.rollbackResult?.success !== true;
+    const state = updated?.state ?? 'RELEASED';
+    const result = {
+      sessionId,
+      released: true,
+      state,
+      networkCleanupRequired,
+      note: networkCleanupRequired
+        ? 'provider allocation released; capacity release does not remove the tunnel or route (use capacity rollback for network cleanup)'
+        : 'provider allocation released',
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
+      session: updated ? summarizeCapacitySession(updated) : null,
+    };
+    await this.emitCapacityEvent('daemon.capacity-release', {
+      sessionId,
+      state,
+      networkCleanupRequired,
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
+    });
+    return result;
+  }
+
+  private async capacityRollback(sessionId: string) {
+    this.assertCapacityMutationAuthorized();
+    const service = this.capacityIntegration.service;
+    if (!(await service.getSession(sessionId))) throw this.capacitySessionNotFound(sessionId);
+    let rollback;
+    try {
+      rollback = await service.rollbackProvisioning(sessionId);
+    } catch (error) {
+      throw this.mapCapacityOperationError(error);
+    }
+    // The rollback attempt has committed its outcome. Verification and the post-mutation
+    // read are reported in-band: a store failure there must not surface as a raw 500 that
+    // makes completed cleanup look failed, and an unconfirmable verification stays
+    // `verified: false` (the CLI therefore still exits non-zero) with the reason named.
+    let verified = false;
+    let verificationError: string | undefined;
+    try {
+      verified = await service.verifyRollback(sessionId);
+    } catch (error) {
+      verificationError = error instanceof Error ? error.message : String(error);
+    }
+    let updated: ProvisioningSession | undefined;
+    let sessionReadError: string | undefined;
+    try {
+      updated = await service.getSession(sessionId);
+      if (!updated) sessionReadError = `capacity session ${sessionId} not found after rollback`;
+    } catch (error) {
+      sessionReadError = error instanceof Error ? error.message : String(error);
+    }
+    await this.emitCapacityEvent('daemon.capacity-rollback', {
+      sessionId,
+      success: rollback.success,
+      verified,
+      failures: [...rollback.failures],
+      ...(verificationError !== undefined ? { verificationError } : {}),
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
+    });
+    return {
+      sessionId,
+      success: rollback.success,
+      verified,
+      failures: [...rollback.failures],
+      ...(verificationError !== undefined ? { verificationError } : {}),
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
+      session: updated ? summarizeCapacitySession(updated) : null,
+    };
+  }
+
+  private async capacityRecover() {
+    this.assertCapacityMutationAuthorized();
+    let reports: CapacityRecoveryReport[];
+    try {
+      reports = await this.capacityIntegration.service.recoverActiveSessions();
+    } catch (error) {
+      throw this.mapCapacityOperationError(error);
+    }
+    const counts = { recovered: 0, released: 0, failed: 0, skipped: 0 };
+    for (const report of reports) counts[report.outcome] += 1;
+    const result = { total: reports.length, ...counts, reports };
+    await this.emitCapacityEvent('daemon.capacity-recovery', result);
+    return result;
+  }
+
   /** The recorded gateway next to what the host shows now. Read-only. */
   private async gatewayStatus() {
     return {
@@ -986,6 +1341,15 @@ export class RuntimeDaemonHost {
       provisioning: this.provisioning ?? null,
       revertAuthorized: this.authorization.liveActive,
       startupRecovery: this.gatewayRecovery,
+      ...(this.linuxPlane?.enrolledGateways
+        ? {
+            enrollment: {
+              // Last enrollment-file read error, if any. The plane fails closed on
+              // such errors (no resolutions), so this is surfaced, never hidden.
+              error: this.linuxPlane.enrolledGateways.enrollmentError() ?? null,
+            },
+          }
+        : {}),
       ...(this.gatewaySelection ? await this.gatewaySelection.inspect() : {}),
     };
   }
@@ -1012,7 +1376,9 @@ export class RuntimeDaemonHost {
         } catch (error) {
           // The runtime refuses overlapping cycles; surface that as a conflict, not a server fault.
           if (error instanceof Error && error.message === 'runtime cycle already active')
-            throw new ControlConflictError('a runtime cycle is already running; retry when it finishes');
+            throw new ControlConflictError(
+              'a runtime cycle is already running; retry when it finishes',
+            );
           throw error;
         }
       },
@@ -1022,8 +1388,13 @@ export class RuntimeDaemonHost {
       },
       events: async () => {
         const sink: unknown = this.runtime.events;
-        const eventsList = (sink as { events?: readonly { event: string; payload: unknown }[] }).events ?? [];
-        const recent = eventsList.slice(-200).map((e) => ({ event: e.event, payload: e.payload, timestamp: new Date().toISOString() }));
+        const eventsList =
+          (sink as { events?: readonly { event: string; payload: unknown }[] }).events ?? [];
+        const recent = eventsList.slice(-200).map((e) => ({
+          event: e.event,
+          payload: e.payload,
+          timestamp: new Date().toISOString(),
+        }));
         return { events: recent, count: recent.length };
       },
       topology: async () => {
@@ -1053,12 +1424,25 @@ export class RuntimeDaemonHost {
             active: active?.sourceId === s.sourceId,
           })),
           dns: {
-            resolvers: dnsStatus.providers.map((p) => ({ id: p.provider.id, active: p.provider.id === dnsStatus.activeProviderId })),
+            resolvers: dnsStatus.providers.map((p) => ({
+              id: p.provider.id,
+              active: p.provider.id === dnsStatus.activeProviderId,
+            })),
             activeProviderId: dnsStatus.activeProviderId,
           },
-          tunnels: this.tunnelPlane?.configured ? [{ id: this.tunnelPlane.activeTunnel ?? 'none', state: this.tunnelPlane.activeTunnel ? 'connected' : 'disconnected', type: 'tunnel' }] : [],
+          tunnels: this.tunnelPlane?.configured
+            ? [
+                {
+                  id: this.tunnelPlane.activeTunnel ?? 'none',
+                  state: this.tunnelPlane.activeTunnel ? 'connected' : 'disconnected',
+                  type: 'tunnel',
+                },
+              ]
+            : [],
           providers: providers.map((p) => ({ id: p.id, type: 'provider', state: 'available' })),
-          gateway: active ? { id: active.sourceId, gateway: active.gateway, interface: active.interfaceName } : null,
+          gateway: active
+            ? { id: active.sourceId, gateway: active.gateway, interface: active.interfaceName }
+            : null,
           // Read-only MPTCP evidence is surfaced through the existing topology endpoint.
           mptcp: this.linuxPlane ? await this.linuxPlane.mptcp.status() : null,
         };
@@ -1078,6 +1462,13 @@ export class RuntimeDaemonHost {
         await this.runtime.events.emit('daemon.gateway-resume', { gatewayId, ...result });
         return { gatewayId, ...result };
       },
+      capacityProvision: (request) => this.capacityProvision(request),
+      capacityStatus: () => this.capacityStatus(),
+      capacitySessions: () => this.capacitySessions(),
+      capacitySession: (sessionId) => this.capacitySession(sessionId),
+      capacityRelease: (sessionId) => this.capacityRelease(sessionId),
+      capacityRollback: (sessionId) => this.capacityRollback(sessionId),
+      capacityRecover: () => this.capacityRecover(),
     };
   }
 
@@ -1096,6 +1487,7 @@ export class RuntimeDaemonHost {
   }
   async stop() {
     this.lifecycle = 'stopping';
+    this.linuxPlane?.uplinkFailover?.stopProbing();
     this.scheduler.stop();
     // Stop taking new requests, then let any cycle already running reach verification or its own
     // rollback. Exiting mid-mutation would leave an unverified change for the next start to undo.
@@ -1104,7 +1496,9 @@ export class RuntimeDaemonHost {
       (await this.scheduler.whenIdle(SHUTDOWN_DRAIN_MS)) &&
       (await this.runtime.whenIdle(SHUTDOWN_DRAIN_MS));
     if (!drained)
-      await this.runtime.events.emit('daemon.shutdown-with-active-cycle', { waitedMs: SHUTDOWN_DRAIN_MS });
+      await this.runtime.events.emit('daemon.shutdown-with-active-cycle', {
+        waitedMs: SHUTDOWN_DRAIN_MS,
+      });
     // A committed gateway deliberately survives a service restart; the next start re-adopts it.
     if (this.authorization.effectiveMode !== 'simulation') await this.restoreDns('shutdown');
     await this.plugins.stop();
@@ -1187,10 +1581,9 @@ export class RuntimeDaemonHost {
     return {
       releaseStatus: 'prerelease / developer-preview (not production-certified)',
       prereleaseBlockers: [
-        'Linux runtime soak / external validation evidence remains open (#323)',
-        'PostgreSQL production deployment evidence remains open (#410/#411)',
-        'exact-SHA CI cleanliness for the full release gate is still pending',
-        'DNS write intentionally disabled under non-root User=irp (requires root or explicit polkit, not shipped)',
+        'Physical Debian 13 host acceptance and real external validation evidence remain open (#323)',
+        'Production PostgreSQL infrastructure, backup and restore evidence remain open (#411)',
+        'Docker Publish remains blocked by the fail-closed Trivy gate (46 HIGH, 0 CRITICAL Debian OS findings with no fixed version on Debian 13); the image is unsigned',
         'Full production certification / Phase 150 evidence is open',
       ],
       lifecycle: this.lifecycle,
@@ -1249,11 +1642,13 @@ export class RuntimeDaemonHost {
     return {
       state: validation.state,
       protected: validation.protected,
-      violations: validation.violations.map((v: { type: string; severity: string; reason: string }) => ({
-        type: v.type,
-        severity: v.severity,
-        reason: v.reason,
-      })),
+      violations: validation.violations.map(
+        (v: { type: string; severity: string; reason: string }) => ({
+          type: v.type,
+          severity: v.severity,
+          reason: v.reason,
+        }),
+      ),
       killSwitch: {
         required: this.trafficProtectionPolicy.killSwitchRequired,
         status: observed.killSwitchState,
@@ -1279,7 +1674,9 @@ export class RuntimeDaemonHost {
       ? [
           {
             destination: '0.0.0.0/0',
-            ...(activeSource.interfaceName !== undefined ? { interface: activeSource.interfaceName } : {}),
+            ...(activeSource.interfaceName !== undefined
+              ? { interface: activeSource.interfaceName }
+              : {}),
             route: activeSource.gateway ?? '',
             tunnel: activeTunnel ?? '',
             securityProfile: 'secure' as const,
@@ -1320,7 +1717,12 @@ export class RuntimeDaemonHost {
     };
 
     if (activeSource?.interfaceName !== undefined && defaultRoute && activeTunnel) {
-      return { ...baseObserved, dnsInterface: activeSource.interfaceName, defaultRoute, tunnelId: activeTunnel };
+      return {
+        ...baseObserved,
+        dnsInterface: activeSource.interfaceName,
+        defaultRoute,
+        tunnelId: activeTunnel,
+      };
     }
     if (activeSource?.interfaceName !== undefined && defaultRoute) {
       return { ...baseObserved, dnsInterface: activeSource.interfaceName, defaultRoute };
@@ -1374,7 +1776,10 @@ if (process.argv[1]?.endsWith('index.js')) {
     provisioning: host.provisioning ?? null,
   });
   for (const problem of host.provisioning?.problems ?? [])
-    daemon.logger.error('gateway provisioning problem', { code: problem.code, message: problem.message });
+    daemon.logger.error('gateway provisioning problem', {
+      code: problem.code,
+      message: problem.message,
+    });
   // Optional cloud command channel: the daemon polls the control plane (never listens) and runs each
   // allowlisted command through the same control port as the local socket.
   const cloud = resolveCloudCommandConfig(process.env);

@@ -23,7 +23,10 @@ import type {
   GatewayInterfaceCounterReader,
   GatewayUsageLedger,
 } from '../gateway/gateway-usage-metering.js';
-import { GatewayUsageLedgerStore } from '../gateway/gateway-usage-metering.js';
+import {
+  CAPACITY_USAGE_OWNER,
+  GatewayUsageLedgerStore,
+} from '../gateway/gateway-usage-metering.js';
 import { InMemoryProvisioningSessionStore } from './capacity-provisioning.js';
 import {
   CapacityProvisioningService,
@@ -60,7 +63,7 @@ class CounterReaderAdapter implements UsageCounterReader {
  */
 class LedgerStoreAdapter extends GatewayUsageLedgerStore {
   constructor(ledger: GatewayUsageLedger) {
-    super(ledger);
+    super(ledger, CAPACITY_USAGE_OWNER);
   }
 }
 

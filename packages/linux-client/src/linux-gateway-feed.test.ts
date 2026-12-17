@@ -1,0 +1,401 @@
+import { describe, expect, it } from 'vitest';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { canonicalSecurityPayload, sha256Hex } from '@irp/gateway-registry';
+import {
+  LinuxGatewayFeedIngester,
+  gatewayOfferCore,
+  parseGatewayFeedTrustedKeys,
+  type GatewayFeedOffer,
+  type GatewayFeedOfferCore,
+} from './linux-gateway-feed.js';
+import { readLinuxGatewayEnrollmentFile } from './linux-gateway-enrollment.js';
+import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
+
+interface Publisher {
+  readonly keyId: string;
+  readonly privateKey: import('node:crypto').KeyObject;
+  readonly publicKeyPem: string;
+  readonly derBase64: string;
+}
+
+const makePublisher = (keyId = 'publisher-1'): Publisher => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  return {
+    keyId,
+    privateKey,
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
+    derBase64: (publicKey.export({ type: 'spki', format: 'der' }) as Buffer).toString('base64'),
+  };
+};
+
+const signed = (payload: unknown, publisher: Publisher): string =>
+  sign(null, Buffer.from(canonicalSecurityPayload(payload)), publisher.privateKey).toString(
+    'base64',
+  );
+
+const offerCore = (overrides: Partial<GatewayFeedOfferCore> = {}): GatewayFeedOfferCore => ({
+  gatewayId: 'gw-community-1',
+  ownerId: 'community-owner-1',
+  endpointHost: '198.51.100.10',
+  endpointPort: 51820,
+  peerPublicKey: `${'A'.repeat(43)}=`,
+  credentialRef: 'irp-wireguard-key',
+  interfaceName: 'irpwg0',
+  addressCidr: '10.90.0.2/32',
+  allowedIPs: ['198.51.100.200/32'],
+  keepaliveSeconds: 25,
+  enabled: true,
+  providerId: 'community-owner-1',
+  region: 'test-region',
+  ...overrides,
+});
+
+const signOffer = (
+  core: GatewayFeedOfferCore,
+  publisher: Publisher,
+  window: { issuedAt?: string; expiresAt?: string } = {},
+): GatewayFeedOffer => {
+  const issuedAt = window.issuedAt ?? new Date(Date.now() - 1000).toISOString();
+  const expiresAt = window.expiresAt ?? new Date(Date.now() + 86_400_000).toISOString();
+  const identityPayload = {
+    gatewayId: core.gatewayId,
+    providerId: core.ownerId,
+    keyId: publisher.keyId,
+    algorithm: 'ed25519' as const,
+    issuedAt,
+    expiresAt,
+    nonce: randomUUID(),
+  };
+  const digestSha256 = sha256Hex(new TextEncoder().encode(canonicalSecurityPayload(core)));
+  const artifactPayload = {
+    gatewayId: core.gatewayId,
+    artifactId: 'gateway-offer',
+    version: '1',
+    digestSha256,
+    keyId: publisher.keyId,
+    algorithm: 'ed25519' as const,
+    issuedAt,
+    expiresAt,
+    nonce: randomUUID(),
+  };
+  return {
+    ...core,
+    identityAttestation: {
+      payload: identityPayload,
+      signature: signed(identityPayload, publisher),
+    },
+    artifactAttestation: {
+      payload: artifactPayload,
+      signature: signed(artifactPayload, publisher),
+    },
+  };
+};
+
+const feedJson = (offers: GatewayFeedOffer[]): string =>
+  JSON.stringify({ schemaVersion: 1, offers });
+
+const tempEnrollmentPath = (): string =>
+  join(mkdtempSync(join(tmpdir(), 'irp-feed-')), 'gateways.json');
+
+const ingesterFor = (
+  path: string,
+  publisher: Publisher,
+  fetch: (url: string) => Promise<string>,
+  extra: { defaultUnderlaySourceId?: string; now?: () => Date } = {},
+) =>
+  new LinuxGatewayFeedIngester(
+    path,
+    {
+      url: 'https://feed.example.test/gateways.json',
+      trustedKeys: [
+        { keyId: publisher.keyId, algorithm: 'ed25519', publicKey: publisher.publicKeyPem },
+      ],
+      fetch,
+      ...(extra.defaultUnderlaySourceId
+        ? { defaultUnderlaySourceId: extra.defaultUnderlaySourceId }
+        : {}),
+    },
+    extra.now ? { now: extra.now } : {},
+  );
+
+describe('LinuxGatewayFeedIngester', () => {
+  it('enrolls a verified offer untrusted, with the configured default underlay', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const ingester = ingesterFor(path, publisher, async () =>
+      feedJson([signOffer(offerCore(), publisher)]),
+    );
+    // configure underlay via re-construction with default
+    const withUnderlay = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([signOffer(offerCore(), publisher)]),
+      { defaultUnderlaySourceId: 'linux-host:eth0' },
+    );
+    void ingester;
+    const result = await withUnderlay.refresh();
+    expect(result).toMatchObject({
+      verified: 1,
+      enrolled: 1,
+      updated: 0,
+      removed: 0,
+      rejected: [],
+    });
+    const enrollment = readLinuxGatewayEnrollmentFile(path);
+    expect(enrollment.gateways).toHaveLength(1);
+    expect(enrollment.gateways[0]).toMatchObject({
+      gatewayId: 'gw-community-1',
+      trusted: false,
+      enabled: true,
+      underlaySourceId: 'linux-host:eth0',
+      endpointHost: '198.51.100.10',
+    });
+  });
+
+  it('preserves operator underlay on refresh but resets trust when the signed identity changes', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const first = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([signOffer(offerCore(), publisher)]),
+      { defaultUnderlaySourceId: 'linux-host:eth0' },
+    );
+    await first.refresh();
+    // Operator trusts it and pins underlay+credential choices locally.
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as { gateways: Record<string, unknown>[] };
+    raw.gateways[0]!.trusted = true;
+    raw.gateways[0]!.underlaySourceId = 'linux-host:wlan0';
+    writeFileSync(path, JSON.stringify(raw));
+    // Owner moves the endpoint; signature covers the new offer. The previous
+    // approval named the old endpoint, so trust must reset for re-approval.
+    const moved = signOffer(offerCore({ endpointHost: '198.51.100.99' }), publisher);
+    const second = ingesterFor(path, publisher, async () => feedJson([moved]), {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    const result = await second.refresh();
+    expect(result.updated).toBe(1);
+    expect(result.trustReset).toBe(1);
+    const enrollment = readLinuxGatewayEnrollmentFile(path);
+    expect(enrollment.gateways[0]).toMatchObject({
+      endpointHost: '198.51.100.99',
+      trusted: false,
+      underlaySourceId: 'linux-host:wlan0',
+    });
+  });
+
+  it('preserves trust for cosmetic-only changes and resets it on peer-key change', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const mk = (fetch: () => Promise<string>) =>
+      ingesterFor(path, publisher, fetch, { defaultUnderlaySourceId: 'linux-host:eth0' });
+    await mk(async () => feedJson([signOffer(offerCore(), publisher)])).refresh();
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as { gateways: Record<string, unknown>[] };
+    raw.gateways[0]!.trusted = true;
+    writeFileSync(path, JSON.stringify(raw));
+
+    const regionOnly = await mk(async () =>
+      feedJson([signOffer(offerCore({ region: 'other-region' }), publisher)]),
+    ).refresh();
+    expect(regionOnly.trustReset).toBe(0);
+    expect(readLinuxGatewayEnrollmentFile(path).gateways[0]?.trusted).toBe(true);
+
+    const newKey = signOffer(offerCore({ peerPublicKey: `${'B'.repeat(43)}=` }), publisher);
+    const keyChange = await mk(async () => feedJson([newKey])).refresh();
+    expect(keyChange.trustReset).toBe(1);
+    expect(readLinuxGatewayEnrollmentFile(path).gateways[0]?.trusted).toBe(false);
+  });
+
+  it('revokes a previously enrolled gateway whose offer now fails verification (expired)', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const good = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([signOffer(offerCore(), publisher)]),
+      { defaultUnderlaySourceId: 'linux-host:eth0' },
+    );
+    await good.refresh();
+    expect(existsSync(path)).toBe(true);
+    const expired = signOffer(offerCore(), publisher, {
+      issuedAt: new Date(Date.now() - 7_200_000).toISOString(),
+      expiresAt: new Date(Date.now() - 3_600_000).toISOString(),
+    });
+    const next = ingesterFor(path, publisher, async () => feedJson([expired]), {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    const result = await next.refresh();
+    expect(result.verified).toBe(0);
+    expect(result.removed).toBe(1);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('rejects tampered, untrusted-signer and expired offers without enrolling them', async () => {
+    const publisher = makePublisher();
+    const stranger = makePublisher('stranger-1');
+    const path = tempEnrollmentPath();
+    const good = signOffer(offerCore({ gatewayId: 'gw-good' }), publisher);
+    const tampered = {
+      ...signOffer(offerCore({ gatewayId: 'gw-tampered' }), publisher),
+      endpointHost: '203.0.113.66',
+    } as GatewayFeedOffer;
+    const wrongSigner = signOffer(offerCore({ gatewayId: 'gw-wrong-signer' }), stranger);
+    const expired = signOffer(offerCore({ gatewayId: 'gw-expired' }), publisher, {
+      issuedAt: new Date(Date.now() - 7_200_000).toISOString(),
+      expiresAt: new Date(Date.now() - 3_600_000).toISOString(),
+    });
+    const ingester = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([good, tampered, wrongSigner, expired]),
+      { defaultUnderlaySourceId: 'linux-host:eth0' },
+    );
+    const result = await ingester.refresh();
+    expect(result.verified).toBe(1);
+    expect(result.rejected.map((r) => r.gatewayId).sort()).toEqual([
+      'gw-expired',
+      'gw-tampered',
+      'gw-wrong-signer',
+    ]);
+    const enrollment = readLinuxGatewayEnrollmentFile(path);
+    expect(enrollment.gateways.map((g) => g.gatewayId)).toEqual(['gw-good']);
+  });
+
+  it('removes delisted gateways on the next refresh (sidecar-tracked revocation)', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    let current = feedJson([signOffer(offerCore(), publisher)]);
+    const ingester = ingesterFor(path, publisher, async () => current, {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    await ingester.refresh();
+    expect(existsSync(path)).toBe(true);
+    current = feedJson([]);
+    const result = await ingester.refresh();
+    expect(result.removed).toBe(1);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('skips new offers when no default underlay is configured, and honors owner enabled=false', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const noUnderlay = ingesterFor(path, publisher, async () =>
+      feedJson([signOffer(offerCore(), publisher)]),
+    );
+    const skipped = await noUnderlay.refresh();
+    expect(skipped).toMatchObject({ verified: 1, enrolled: 0, skippedNoUnderlay: 1 });
+    expect(existsSync(path)).toBe(false);
+
+    const disabled = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([signOffer(offerCore({ enabled: false }), publisher)]),
+      { defaultUnderlaySourceId: 'linux-host:eth0' },
+    );
+    await disabled.refresh();
+    expect(readLinuxGatewayEnrollmentFile(path).gateways[0]?.enabled).toBe(false);
+  });
+
+  it('maybeRefresh fetches once per interval', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    let fetches = 0;
+    let nowMs = Date.now();
+    const ingester = new LinuxGatewayFeedIngester(
+      path,
+      {
+        url: 'https://feed.example.test/gateways.json',
+        trustedKeys: [
+          { keyId: publisher.keyId, algorithm: 'ed25519', publicKey: publisher.publicKeyPem },
+        ],
+        defaultUnderlaySourceId: 'linux-host:eth0',
+        refreshIntervalSeconds: 900,
+        fetch: async () => {
+          fetches += 1;
+          return feedJson([signOffer(offerCore(), publisher)]);
+        },
+      },
+      { now: () => new Date(nowMs) },
+    );
+    ingester.maybeRefresh();
+    ingester.maybeRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fetches).toBe(1);
+    ingester.maybeRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fetches).toBe(1);
+    nowMs += 901_000;
+    ingester.maybeRefresh();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fetches).toBe(2);
+  });
+});
+
+describe('gatewayOfferCore', () => {
+  it('strips attestations so the digest binds exactly the offer fields', () => {
+    const publisher = makePublisher();
+    const offer = signOffer(offerCore(), publisher);
+    expect(gatewayOfferCore(offer)).toEqual(offerCore());
+  });
+});
+
+describe('parseGatewayFeedTrustedKeys', () => {
+  it('round-trips a DER public key into a verifier-ready PEM key', () => {
+    const publisher = makePublisher();
+    const keys = parseGatewayFeedTrustedKeys(`publisher-1=${publisher.derBase64}`);
+    expect(keys).toHaveLength(1);
+    expect(keys[0]?.publicKey).toContain('BEGIN PUBLIC KEY');
+  });
+
+  it('rejects malformed entries', () => {
+    expect(() => parseGatewayFeedTrustedKeys('no-equals-sign')).toThrow(/keyId=base64-der/);
+    expect(() => parseGatewayFeedTrustedKeys('k1=!!!not-base64!!!')).toThrow(
+      /not valid base64 DER/,
+    );
+    expect(() =>
+      parseGatewayFeedTrustedKeys(`k1=${Buffer.from('short').toString('base64')}`),
+    ).toThrow(/not a valid Ed25519 public key/);
+  });
+});
+
+describe('feed environment wiring', () => {
+  const baseEnv = {
+    IRP_GATEWAY_SELECTION_ENABLED: '1',
+    IRP_GATEWAY_DESTINATION_HOST: '198.51.100.200',
+    IRP_GATEWAY_DESTINATION_PORT: '18080',
+    IRP_GATEWAY_ENROLLMENT_FILE: '/etc/irp/gateways.json',
+  };
+
+  it('parses a complete feed configuration', () => {
+    const publisher = makePublisher();
+    const networking = readLinuxNetworkingEnvironment({
+      ...baseEnv,
+      IRP_GATEWAY_FEED_URL: 'https://feed.example.test/gateways.json',
+      IRP_GATEWAY_FEED_TRUSTED_KEYS: `publisher-1=${publisher.derBase64}`,
+      IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID: 'linux-host:eth0',
+    });
+    // Enrollment file itself is absent on this host, so gateway selection is
+    // reported via configurationErrors — but the feed config must parse.
+    const feedErrors = networking.errors.filter((e) => e.includes('FEED'));
+    expect(feedErrors).toEqual([]);
+  });
+
+  it('requires trusted keys and https when a feed URL is set', () => {
+    const noKeys = readLinuxNetworkingEnvironment({
+      ...baseEnv,
+      IRP_GATEWAY_FEED_URL: 'https://feed.example.test/gateways.json',
+    });
+    expect(noKeys.errors.join(' ')).toContain('IRP_GATEWAY_FEED_TRUSTED_KEYS is required');
+
+    const http = readLinuxNetworkingEnvironment({
+      ...baseEnv,
+      IRP_GATEWAY_FEED_URL: 'http://feed.example.test/gateways.json',
+      IRP_GATEWAY_FEED_TRUSTED_KEYS: 'publisher-1=AAAA',
+    });
+    expect(http.errors.join(' ')).toContain('must use https');
+  });
+});

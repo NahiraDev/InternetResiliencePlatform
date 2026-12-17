@@ -31,7 +31,7 @@ jobs:
     container: node:24-trixie
     timeout-minutes: 35
     env:
-      PNPM_IGNORE_TTY: "1"
+      PNPM_IGNORE_TTY: '1'
 
     steps:
       - name: Checkout repository
@@ -138,7 +138,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      PNPM_IGNORE_TTY: "1"
+      PNPM_IGNORE_TTY: '1'
 
     steps:
       - name: Checkout repository
@@ -195,7 +195,7 @@ jobs:
     # failover ones (default-route failover, rollback, crash recovery) run one after the other.
     timeout-minutes: 75
     env:
-      PNPM_IGNORE_TTY: "1"
+      PNPM_IGNORE_TTY: '1'
 
     steps:
       - name: Checkout repository
@@ -233,6 +233,12 @@ jobs:
           echo "### Gateway E2E WireGuard implementation: \`$impl\`" >> "$GITHUB_STEP_SUMMARY"
           if [ "$impl" != kernel ]; then
             echo "Userspace WireGuard only: this run is **not** kernel WireGuard validation." >> "$GITHUB_STEP_SUMMARY"
+            # A green required job on main must mean kernel validation happened; the
+            # userspace fallback remains available to PR runs as labelled test evidence.
+            if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+              echo "::error::Gateway E2E on main must validate kernel WireGuard; the userspace fallback is not kernel evidence."
+              exit 1
+            fi
           fi
 
       - name: Setup pnpm
@@ -272,6 +278,19 @@ jobs:
             unshare -n ../../node_modules/.bin/vitest run --reporter=default --reporter=json \
             --outputFile="$RUNNER_TEMP/gateway-e2e.json" src/gateway-e2e.test.ts
 
+      - name: Two-gateway enrollment E2E in an isolated network namespace (privileged)
+        env:
+          WG_SHIM: ${{ steps.wg.outputs.shim }}
+        run: |
+          # Two real WireGuard gateway peers behind one enrollment file: selection,
+          # peer-observed egress, measured switch on owner stop, revocation refusal.
+          # Runs in an empty namespace under sudo like the daemon E2E above; the
+          # result is required by infra/ci/gateway-e2e-required.json.
+          cd packages/linux-client
+          sudo env "PATH=${WG_SHIM:+$WG_SHIM:}$PATH" "HOME=$HOME" CI=true IRP_REQUIRE_NETNS_E2E=1 \
+            unshare -n ../../node_modules/.bin/vitest run --reporter=default --reporter=json \
+            --outputFile="$RUNNER_TEMP/gateway-two.json" src/gateway-two-gateways.integration.test.ts
+
       - name: Kernel security denials (diagnostic)
         if: failure()
         run: sudo dmesg 2>/dev/null | grep -iE 'apparmor|denied|audit' | tail -20 || true
@@ -280,7 +299,7 @@ jobs:
         if: always()
         run: |
           node scripts/require-test-results.mjs infra/ci/gateway-e2e-required.json \
-            "$RUNNER_TEMP/gateway-unit.json" "$RUNNER_TEMP/gateway-e2e.json"
+            "$RUNNER_TEMP/gateway-unit.json" "$RUNNER_TEMP/gateway-e2e.json" "$RUNNER_TEMP/gateway-two.json"
 
       - name: Upload test reports
         if: always()

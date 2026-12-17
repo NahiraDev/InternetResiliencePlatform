@@ -19,10 +19,13 @@ ImportCredential=irp-wireguard-key
 ImportCredential=irp-cloud-device-secret
 Environment=IRP_STATE_DIR=/var/lib/irp
 Environment=IRP_CONTROL_SOCKET=/run/irp/irp.sock
+# Operators in the irp group may use the CLI against this socket (0660);
+# everyone else needs root. Grant with: sudo usermod -aG irp $USER
+Environment=IRP_CONTROL_SOCKET_MODE=0660
 StateDirectory=irp
 StateDirectoryMode=0700
 RuntimeDirectory=irp
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0750
 WorkingDirectory=/opt/irp/daemon
 ExecStart=/usr/bin/node dist/index.js
 Restart=on-failure

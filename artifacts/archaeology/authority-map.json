@@ -1,6 +1,10 @@
 {
   "schemaVersion": 1,
+<<<<<<< HEAD
   "generatedAt": "341eeb877764af1237b97141e8cab50f71be169ea62e7efd89b552961c36b721",
+=======
+  "generatedAt": "e1b8b63a8d5b4727335d6a9974a52bff8ca81302d7e3989661aa40916fb84909",
+>>>>>>> origin/main
   "contractAuthorities": {
     "runtime": "@irp/resilience-runtime",
     "decision": "@irp/resilience-runtime",

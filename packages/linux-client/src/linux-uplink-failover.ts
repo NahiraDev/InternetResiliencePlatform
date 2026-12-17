@@ -48,6 +48,13 @@ export const DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS = 120_000;
 const MAX_UPLINK_FAILBACK_DWELL_MS = 86_400_000;
 /** A measurement newer than this is reused instead of probing again. */
 const MEASUREMENT_TTL_MS = 5_000;
+/** Default cadence of the dedicated bound-probe loop (see `startProbing`). */
+export const DEFAULT_UPLINK_PROBE_INTERVAL_MS = 1_000;
+/**
+ * Failover probes must finish inside one probe interval so a 1 s loop never stacks probes. This is
+ * scoped to the failover probe; general destination verification keeps its own longer default.
+ */
+export const DEFAULT_FAILOVER_PROBE_TIMEOUT_MS = 900;
 
 export interface UplinkMeasurement {
   readonly interfaceName: string;
@@ -84,7 +91,11 @@ export interface UplinkFailoverStatus {
   /** The uplink the kernel is using for the default route now. */
   readonly activeUplink?: string;
   /** The default route IRP owns, if it has installed one. */
-  readonly owned?: { readonly interfaceName: string; readonly gateway?: string; readonly metric: number };
+  readonly owned?: {
+    readonly interfaceName: string;
+    readonly gateway?: string;
+    readonly metric: number;
+  };
   /** Why IRP will not manage the default route, when it will not. */
   readonly blocker?: string;
   readonly reservedMetric: number;
@@ -110,6 +121,23 @@ export interface LinuxUplinkFailoverOptions {
   /** Injected for tests; defaults to `ip`. */
   readonly ipRunner?: (args: readonly string[]) => Promise<{ stdout: string; exitCode: number }>;
   readonly now?: () => number;
+  /**
+   * Start the dedicated probe loop at construction (hosts with a scheduler do this and
+   * pass `onActiveUplinkDown`); left off by default so constructing the measurement in
+   * tests never spawns background probes.
+   */
+  readonly startProbing?: boolean;
+  /** Probe-loop cadence; defaults to {@link DEFAULT_UPLINK_PROBE_INTERVAL_MS}. */
+  readonly probeIntervalMs?: number;
+  /**
+   * Called when the active uplink transitions reachable → down while another uplink is
+   * currently reachable. Hosts use it to wake the canonical scheduler immediately; the
+   * failover itself still happens only through a runtime cycle (no second executor).
+   * May return/resolve a boolean: `false` means the wake was not delivered (e.g. no
+   * scheduler yet) and the transition stays pending so it re-fires on a later tick
+   * instead of being silently consumed. Boolean-less callbacks count as delivered.
+   */
+  readonly onActiveUplinkDown?: () => boolean | void | Promise<boolean | void>;
 }
 
 interface KernelDefaultRoute {
@@ -136,6 +164,8 @@ export class LinuxUplinkFailover {
   private defaults: readonly KernelDefaultRoute[] = [];
   private blocker: string | undefined;
   private readonly now: () => number;
+  private probeTimer: NodeJS.Timeout | undefined;
+  private lastActiveReachable: boolean | undefined;
 
   constructor(private readonly options: LinuxUplinkFailoverOptions) {
     if (options.uplinks.length < 2) {
@@ -145,20 +175,33 @@ export class LinuxUplinkFailover {
       throw new RangeError('uplink failover interface names must be unique');
     }
     for (const name of options.uplinks) {
-      if (!INTERFACE_NAME.test(name)) throw new RangeError(`invalid uplink interface name '${name}'`);
+      if (!INTERFACE_NAME.test(name))
+        throw new RangeError(`invalid uplink interface name '${name}'`);
     }
     if (!IPV4_LITERAL.test(options.probeHost)) {
       throw new RangeError('uplink failover probe host must be an IPv4 literal');
     }
-    if (!Number.isInteger(options.probePort) || options.probePort < 1 || options.probePort > 65_535) {
+    if (
+      !Number.isInteger(options.probePort) ||
+      options.probePort < 1 ||
+      options.probePort > 65_535
+    ) {
       throw new RangeError('uplink failover probe port must be between 1 and 65535');
     }
     this.reservedMetric = options.reservedMetric ?? DEFAULT_UPLINK_RESERVED_METRIC;
     this.kernelProtocol = options.kernelProtocol ?? DEFAULT_UPLINK_KERNEL_PROTOCOL;
-    if (!Number.isInteger(this.reservedMetric) || this.reservedMetric < 1 || this.reservedMetric > 1_000_000) {
+    if (
+      !Number.isInteger(this.reservedMetric) ||
+      this.reservedMetric < 1 ||
+      this.reservedMetric > 1_000_000
+    ) {
       throw new RangeError('uplink failover reserved metric must be a positive integer');
     }
-    if (!Number.isInteger(this.kernelProtocol) || this.kernelProtocol < 1 || this.kernelProtocol > 255) {
+    if (
+      !Number.isInteger(this.kernelProtocol) ||
+      this.kernelProtocol < 1 ||
+      this.kernelProtocol > 255
+    ) {
       throw new RangeError('uplink failover kernel protocol must be between 1 and 255');
     }
     this.failureThreshold = options.failureThreshold ?? DEFAULT_UPLINK_FAILURE_THRESHOLD;
@@ -190,6 +233,7 @@ export class LinuxUplinkFailover {
         consecutiveSuccesses: 0,
       });
     }
+    if (options.startProbing) this.startProbing(options.probeIntervalMs);
   }
 
   get uplinks(): readonly string[] {
@@ -198,6 +242,61 @@ export class LinuxUplinkFailover {
 
   isUplink(interfaceName: string | undefined): boolean {
     return interfaceName !== undefined && this.states.has(interfaceName);
+  }
+
+  /**
+   * Starts the dedicated interface-bound probe loop. The 30 s general scheduler is too
+   * coarse for time-critical uplink loss (2 failed cycles ≈ 65 s worst case), so the
+   * failover owner probes on its own bounded cadence and wakes the canonical scheduler
+   * via `onActiveUplinkDown` when the active uplink actually transitions to down with a
+   * reachable alternative. Probing only measures; it never changes routes itself.
+   */
+  startProbing(intervalMs: number = DEFAULT_UPLINK_PROBE_INTERVAL_MS): void {
+    if (this.probeTimer) return;
+    if (!Number.isInteger(intervalMs) || intervalMs < 100 || intervalMs > 60_000) {
+      throw new RangeError('uplink probe interval must be an integer between 100 and 60000 ms');
+    }
+    this.probeTimer = setInterval(() => {
+      void this.measureAndNotify().catch(() => undefined);
+    }, intervalMs);
+    this.probeTimer.unref?.();
+  }
+
+  stopProbing(): void {
+    if (this.probeTimer) clearInterval(this.probeTimer);
+    this.probeTimer = undefined;
+  }
+
+  private async measureAndNotify(): Promise<void> {
+    if (!this.probeTimer) return; // stopped while a measurement was in flight
+    await this.measure();
+    this.defaults = await this.readDefaults();
+    this.updateActiveRoute(this.defaults);
+    const active = this.observedActiveUplink;
+    if (!active || !this.isUplink(active)) {
+      this.lastActiveReachable = undefined;
+      return;
+    }
+    const reachableNow = this.states.get(active)?.reachable;
+    const wasReachable = this.lastActiveReachable;
+    if (wasReachable !== true || reachableNow !== false) {
+      this.lastActiveReachable = reachableNow;
+      return;
+    }
+    const alternative = this.options.uplinks.find(
+      (name) => name !== active && this.states.get(name)?.reachable === true,
+    );
+    if (!alternative) return; // nothing to fail over to; stay pending if it appears
+    // Consume the transition only once the wake is actually delivered. A dropped wake
+    // (no scheduler yet, callback failure) leaves the transition pending so the next
+    // tick re-fires it instead of silently degrading to the 30 s scheduler cadence.
+    let delivered: boolean;
+    try {
+      delivered = (await this.options.onActiveUplinkDown?.()) !== false;
+    } catch {
+      delivered = false;
+    }
+    if (delivered) this.lastActiveReachable = false;
   }
 
   /** Probes every uplink on its own path and updates the debounced reachability state. */
@@ -214,10 +313,11 @@ export class LinuxUplinkFailover {
   }
 
   private probeOne(name: string): Promise<TcpProbeResult> {
-    if (this.options.probe) return this.options.probe(name, this.options.probeHost, this.options.probePort);
+    if (this.options.probe)
+      return this.options.probe(name, this.options.probeHost, this.options.probePort);
     return new LinuxTcpDestinationProbe({
       port: this.options.probePort,
-      ...(this.options.probeTimeoutMs !== undefined ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
       interfaceName: name,
       ...(this.options.netns ? { netns: this.options.netns } : {}),
     }).probe(this.options.probeHost);
@@ -244,11 +344,25 @@ export class LinuxUplinkFailover {
         continue;
       }
       const connected = result.outcome === 'connected';
-      // A refused connection proves the path works: something answered from the far end.
+      // A refused connection (RST from the far end) proves the path works: something
+      // answered. It is destination-level evidence, though: it resets the failure
+      // debounce (the path is alive) but does not count as a consecutive success the way
+      // a real connection does. Kernel no-route/no-device errors are inconclusive for
+      // this uplink — the current table may simply not reach the target through it —
+      // and must never count toward a down transition. Only timeouts and other hard
+      // errors count as failures, so a dead probe endpoint alone cannot flap the route
+      // onto refusals forever re-proving the path.
       const pathWorks = connected || result.outcome === 'refused';
-      const failures = pathWorks ? 0 : previous.consecutiveFailures + 1;
-      const successes = pathWorks ? previous.consecutiveSuccesses + 1 : 0;
-      const reachable = pathWorks ? true : failures >= this.failureThreshold ? false : previous.reachable;
+      const inconclusive = result.outcome === 'unreachable';
+      const failures = pathWorks || inconclusive ? 0 : previous.consecutiveFailures + 1;
+      const successes = connected ? previous.consecutiveSuccesses + 1 : 0;
+      const reachable = pathWorks
+        ? true
+        : inconclusive
+          ? previous.reachable
+          : failures >= this.failureThreshold
+            ? false
+            : previous.reachable;
       this.states.set(name, {
         interfaceName: name,
         reachable,
@@ -268,7 +382,16 @@ export class LinuxUplinkFailover {
   }
 
   private async readDefaults(): Promise<readonly KernelDefaultRoute[]> {
-    const args = [...(this.options.netns ? ['-n', this.options.netns] : []), '-j', '-4', 'route', 'show', 'table', 'main', 'default'];
+    const args = [
+      ...(this.options.netns ? ['-n', this.options.netns] : []),
+      '-j',
+      '-4',
+      'route',
+      'show',
+      'table',
+      'main',
+      'default',
+    ];
     let stdout = '';
     let exitCode = 0;
     if (this.options.ipRunner) {
@@ -307,7 +430,8 @@ export class LinuxUplinkFailover {
   private gatewayOf(defaults: readonly KernelDefaultRoute[], uplink: string): string | undefined {
     return [...defaults]
       .filter((route) => route.dev === uplink && route.gateway !== undefined)
-      .sort((a, b) => Number(this.isOwned(a)) - Number(this.isOwned(b)) || a.metric - b.metric)[0]?.gateway;
+      .sort((a, b) => Number(this.isOwned(a)) - Number(this.isOwned(b)) || a.metric - b.metric)[0]
+      ?.gateway;
   }
 
   /** Track when the kernel's active default route changes; restarts start a fresh dwell window. */
@@ -324,7 +448,8 @@ export class LinuxUplinkFailover {
     const activeUplink = this.activeUplink();
     const measurement = this.states.get(preferredUplink);
     const owned = this.defaults.find((route) => this.isOwned(route));
-    const elapsed = this.activeSinceMs === undefined ? 0 : Math.max(0, this.now() - this.activeSinceMs);
+    const elapsed =
+      this.activeSinceMs === undefined ? 0 : Math.max(0, this.now() - this.activeSinceMs);
     const remainingDwellMs = Math.max(0, this.failbackMinDwellMs - elapsed);
     let reason = 'ready to return to the preferred uplink';
     let eligible = true;
@@ -443,7 +568,8 @@ export class LinuxUplinkFailover {
       const overrideIsActive =
         manualOverride !== undefined &&
         manualOverride.mode !== 'clear' &&
-        (manualOverride.expiresAt === undefined || Date.parse(manualOverride.expiresAt) > this.now());
+        (manualOverride.expiresAt === undefined ||
+          Date.parse(manualOverride.expiresAt) > this.now());
       // An active operator override wins; failback must never silently countermand it.
       if (overrideIsActive) return { allowed: true };
       const preferred = this.failbackTarget();
@@ -455,7 +581,10 @@ export class LinuxUplinkFailover {
         return { allowed: true };
       }
       if (route.interfaceName === preferred) {
-        return { allowed: true, reason: 'preferred uplink recovered and passed failback stability gates' };
+        return {
+          allowed: true,
+          reason: 'preferred uplink recovered and passed failback stability gates',
+        };
       }
       return {
         allowed: false,
@@ -488,7 +617,9 @@ export class LinuxUplinkFailover {
    * below the reserved metric would make the owned route either ineffective or a hijack.
    */
   private assess(defaults: readonly KernelDefaultRoute[]): void {
-    const foreign = defaults.filter((route) => !this.isOwned(route) && route.metric <= this.reservedMetric);
+    const foreign = defaults.filter(
+      (route) => !this.isOwned(route) && route.metric <= this.reservedMetric,
+    );
     this.blocker = foreign.length
       ? `a default route that IRP did not install exists at metric ${String(foreign[0]!.metric)} (via ${foreign[0]!.dev ?? 'unknown'}); the reserved metric ${String(this.reservedMetric)} is not free`
       : undefined;
@@ -609,7 +740,7 @@ export class LinuxUplinkFailover {
     if (!this.isDefaultDestination(destination)) return undefined;
     const result = await new LinuxTcpDestinationProbe({
       port: this.options.probePort,
-      ...(this.options.probeTimeoutMs !== undefined ? { timeoutMs: this.options.probeTimeoutMs } : {}),
+      timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
       ...(this.options.netns ? { netns: this.options.netns } : {}),
     }).probe(this.options.probeHost);
     // A refused connection proves the path works; the target answered from the far end.
@@ -617,7 +748,9 @@ export class LinuxUplinkFailover {
     return {
       status: reachable ? 'reachable' : result.outcome === 'unavailable' ? 'unknown' : 'failed',
       latencyMs: result.latencyMs,
-      reason: reachable ? 'default route reaches the probe target' : `probe ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
+      reason: reachable
+        ? 'default route reaches the probe target'
+        : `probe ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
     };
   };
 }

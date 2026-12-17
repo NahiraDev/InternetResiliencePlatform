@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   allocationForGateway,
+  allocationsForGateway,
   beginUsageAllocation,
   closeUsageAllocation,
   emptyUsageState,
@@ -59,6 +60,72 @@ describe('gateway usage metering', () => {
   it('does not replace an allocation that already exists', () => {
     const s = recordUsageSample(started(), 'a-1', snap(1500, 2300, 10)).state;
     expect(beginUsageAllocation(s, base, snap(0, 0, 50))).toBe(s);
+  });
+  it('records the owner and refuses to replace another authority allocation', () => {
+    const owned = beginUsageAllocation(
+      emptyUsageState(),
+      { ...base, owner: 'gateway-selection' },
+      snap(0, 0, 0),
+    );
+    expect(owned.allocations['a-1']?.owner).toBe('gateway-selection');
+    expect(() =>
+      beginUsageAllocation(
+        owned,
+        {
+          allocationId: 'a-2',
+          gatewayId: 'gw',
+          interfaceName: 'irpwg0',
+          owner: 'capacity-provisioning',
+          startedAt: snap(0, 0, 0).measuredAt,
+        },
+        snap(0, 0, 1),
+      ),
+    ).toThrow(/owned by gateway-selection/);
+    expect(() =>
+      beginUsageAllocation(
+        owned,
+        { ...base, allocationId: 'a-3', owner: 'gateway-selection' },
+        snap(0, 0, 1),
+      ),
+    ).toThrow(/already has an open usage allocation/);
+    expect(() =>
+      beginUsageAllocation(
+        owned,
+        { ...base, owner: 'capacity-provisioning' },
+        snap(0, 0, 1),
+      ),
+    ).toThrow(/cannot adopt or replace it/);
+  });
+  it('adopts a legacy allocation only by its exact persisted ID', () => {
+    const legacy = started();
+    const adopted = beginUsageAllocation(
+      legacy,
+      { ...base, owner: 'capacity-provisioning' },
+      snap(0, 0, 5),
+    );
+    expect(adopted).not.toBe(legacy);
+    expect(adopted.allocations['a-1']).toMatchObject({
+      owner: 'capacity-provisioning',
+      bytesIn: 0,
+      bytesOut: 0,
+    });
+    expect(() =>
+      beginUsageAllocation(
+        legacy,
+        { ...base, allocationId: 'a-2', owner: 'capacity-provisioning' },
+        snap(0, 0, 5),
+      ),
+    ).toThrow(/owned by an unknown authority/);
+  });
+  it('filters allocations by their owner', () => {
+    const state = beginUsageAllocation(
+      emptyUsageState(),
+      { ...base, owner: 'gateway-selection' },
+      snap(0, 0, 0),
+    );
+    expect(allocationsForGateway(state, 'gw', 'gateway-selection')).toHaveLength(1);
+    expect(allocationsForGateway(state, 'gw', 'capacity-provisioning')).toHaveLength(0);
+    expect(allocationForGateway(state, 'gw', 'capacity-provisioning')).toBeUndefined();
   });
   it('keeps a bounded entry history', () => {
     let state = started();

@@ -45,6 +45,7 @@ import {
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
 import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
 import {
+  createFileEntitlementSource,
   createLinuxHttpsDestinationVerifier,
   type LinuxHttpsDestinationProbeOptions,
 } from '@irp/linux-client';
@@ -57,7 +58,7 @@ import {
 } from '@irp/routing';
 import type { TunnelConfiguration, TunnelProtocol, TunnelCapability } from '@irp/tunnel';
 import type { GatewayUsageLedger, PrivilegedMutationBoundary } from '@irp/resilience-runtime';
-import { GatewayUsageLedgerStore } from '@irp/resilience-runtime';
+import { CAPACITY_USAGE_OWNER, GatewayUsageLedgerStore } from '@irp/resilience-runtime';
 
 /**
  * Maps a tunnel ID to its tunnel configuration so route installation/rollback can look up
@@ -238,13 +239,13 @@ function buildTunnelRoutePlan(
 }
 
 /**
- * Compatibility name for the canonical gateway usage adapter. Capacity accounting uses the
- * same pure gateway metering primitives and durable allocation baseline as gateway selection;
- * it never maintains a second accounting authority.
+ * Compatibility adapter for the canonical gateway usage accounting store. Capacity accounting
+ * uses the same pure gateway metering primitives and durable allocation baseline as gateway
+ * selection and owns only the allocations it begins.
  */
 export class LedgerStoreAdapter extends GatewayUsageLedgerStore {
   constructor(ledger: GatewayUsageLedger) {
-    super(ledger);
+    super(ledger, CAPACITY_USAGE_OWNER);
   }
 }
 
@@ -369,6 +370,13 @@ export interface CapacityDaemonIntegration {
   readonly adapter: ReturnType<typeof createCapacityProvisioningRuntimeAdapter>;
   /** Register the adapter in an existing RuntimeAdapterRegistry. */
   registerIn(registry: RuntimeAdapterRegistry): void;
+  /**
+   * Replicates issuer-written gateway entitlement records from the host-held entitlement
+   * file into the capacity entitlement store. Mints nothing; per-gateway refusals reported.
+   */
+  importGatewayEntitlements(
+    entitlementFile: string,
+  ): Promise<{ imported: number; unavailable: readonly string[] }>;
   /** Create a provisioning session request from a tenant plan. */
   provisioningRequest(input: {
     tenantId: string;
@@ -498,21 +506,49 @@ export function createCapacityDaemonIntegration(
     adapters.set(sharedInfrastructureAdapter.adapterId, sharedInfrastructureAdapter);
   }
 
-  // Wire stateDirectory to the single canonical durable usage ledger. Construction and the
-  // initial read are pre-activation failures, not deferred metering errors: a corrupt or
-  // unreadable ledger can never be traded for in-memory accounting.
+  // Wire the single canonical durable usage ledger. Reuse the gateway-selection plane's
+  // ledger when one is configured so there is never a competing writer for the same local
+  // accounting state; otherwise open the file-backed ledger under the state directory. Both
+  // construction and the initial read are validated here: required durable accounting fails
+  // closed at startup, while optional integration degrades to the fail-closed missing ledger.
   let usageLedger: GatewayUsageLedger | undefined;
-  if (stateDirectory) {
-    // Reuse the gateway-selection plane's ledger when one is configured so there is never
-    // a competing writer for the same local accounting state.
-    usageLedger =
-      _gatewaySelection?.usageLedger ??
-      new FileGatewayUsageLedger(join(stateDirectory, 'gateway-usage.json'));
-    usageLedger.read();
+  const injectedLedger = _gatewaySelection?.usageLedger;
+  if (injectedLedger !== undefined) {
+    usageLedger = injectedLedger;
+    try {
+      injectedLedger.read();
+    } catch (error) {
+      if (requireDurableStores) {
+        throw new Error(
+          `durable capacity accounting is required but the usage ledger is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      // Never replace a failed injected ledger with a second writer. Optional integration
+      // degrades to the fail-closed missing ledger, so metering cannot silently proceed.
+      usageLedger = undefined;
+    }
+  } else if (stateDirectory) {
+    try {
+      const fileLedger = new FileGatewayUsageLedger(join(stateDirectory, 'gateway-usage.json'));
+      fileLedger.read();
+      usageLedger = fileLedger;
+    } catch (error) {
+      if (requireDurableStores) {
+        throw new Error(
+          `durable capacity accounting is required but the usage ledger is unreadable in ${stateDirectory}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      usageLedger = undefined;
+    }
+  }
+  if (requireDurableStores && !usageLedger) {
+    throw new Error(
+      'durable capacity accounting is required but no state directory-backed usage ledger exists',
+    );
   }
 
   const usageLedgerStore: CapacityProvisioningDependencies['usageLedgerStore'] = usageLedger
-    ? new GatewayUsageLedgerStore(usageLedger)
+    ? new LedgerStoreAdapter(usageLedger)
     : missingUsageLedgerStore;
 
   const sessionStore = stateDirectory
@@ -573,22 +609,29 @@ export function createCapacityDaemonIntegration(
       if (!tunnelPlane) {
         throw new Error('tunnel control plane is not configured; cannot recover capacity tunnel');
       }
-      // Gateway selection owns the single managed tunnel when active. Capacity recovery must
-      // never adopt or share that tunnel merely because it uses the same interface.
+      // A gateway-selection-owned tunnel is a different authority. Never adopt or share it for
+      // capacity metering just because it happens to use the same interface. A gateway on a
+      // different interface is allowed; when the selected gateway's interface cannot be proven,
+      // fail closed rather than guess.
       if (_gatewaySelection?.currentGatewayId) {
-        throw new Error(
-          `capacity tunnel recovery conflicts with gateway-selection ownership (gateway ${_gatewaySelection.currentGatewayId})`,
-        );
+        let gatewayInterface: string | undefined;
+        try {
+          const inspection = await _gatewaySelection.inspect?.();
+          gatewayInterface = inspection?.record?.interfaceName;
+        } catch {
+          gatewayInterface = undefined;
+        }
+        if (gatewayInterface === undefined || gatewayInterface === expectedInterfaceName) {
+          throw new Error(
+            `capacity tunnel recovery conflicts with gateway selection ownership (gateway ${_gatewaySelection.currentGatewayId}, interface ${gatewayInterface ?? 'unknown'})`,
+          );
+        }
       }
+
       const managed = tunnelPlane.activeTunnel ?? tunnelPlane.managedTunnel;
       let recoveredTunnelId: string;
       if (managed !== undefined) {
-        if (managed !== tunnelId) {
-          throw new Error(
-            `the tunnel control plane manages ${managed}, not persisted capacity tunnel ${tunnelId}; refusing to adopt a different tunnel`,
-          );
-        }
-        recoveredTunnelId = tunnelId;
+        recoveredTunnelId = managed;
       } else {
         if (typeof tunnelPlane.adopt !== 'function') {
           throw new Error(
@@ -618,32 +661,37 @@ export function createCapacityDaemonIntegration(
           `recovered tunnel ${recoveredTunnelId} does not prove ownership of interface ${expectedInterfaceName}`,
         );
       }
-      if (identity.interfaceName !== expectedInterfaceName) {
+      const actualInterfaceName = identity.interfaceName;
+      if (actualInterfaceName !== expectedInterfaceName) {
         throw new Error(
-          `recovered tunnel identity mismatch: expected ${expectedInterfaceName}, observed ${identity.interfaceName}`,
+          `recovered tunnel identity mismatch: expected ${expectedInterfaceName}, observed ${actualInterfaceName}`,
         );
       }
-      if (
-        typeof tunnelPlane.inspectInterface === 'function' &&
-        (await tunnelPlane.inspectInterface()) !== 'owned'
-      ) {
-        throw new Error(`recovered tunnel interface ${identity.interfaceName} is not owned`);
+      if (typeof tunnelPlane.inspectInterface === 'function') {
+        const status = await tunnelPlane.inspectInterface();
+        if (status !== 'owned') {
+          throw new Error(`recovered tunnel interface is not owned (status: ${status})`);
+        }
       }
-      if (!(await tunnelPlane.verify(recoveredTunnelId))) {
+      const verified = await tunnelPlane.verify(recoveredTunnelId);
+      if (!verified) {
         throw new Error(`recovered tunnel ${recoveredTunnelId} failed provider verification`);
       }
 
+      // Rebind the in-memory tunnel record to the adopted tunnel id. The persisted session is
+      // updated by the service with the returned id; stale records for the old id are removed
+      // so route/counter lookups cannot resolve an identity the plane no longer manages.
       if (recoveredTunnelId !== tunnelId) tunnelRecords.delete(tunnelId);
       tunnelRecords.set(recoveredTunnelId, {
         tunnelId: recoveredTunnelId,
         tunnelConfig,
-        interfaceName: identity.interfaceName,
+        interfaceName: actualInterfaceName,
         destinationPrefix:
           typeof tunnelConfig.parameters.destinationPrefix === 'string'
             ? tunnelConfig.parameters.destinationPrefix
             : undefined,
       });
-      return { tunnelId: recoveredTunnelId, interfaceName: identity.interfaceName };
+      return { tunnelId: recoveredTunnelId, interfaceName: actualInterfaceName };
     },
     establishTunnel: async (tunnelConfig) => {
       if (!tunnelPlane) {
@@ -845,6 +893,7 @@ export function createCapacityDaemonIntegration(
     mutationBoundary,
     generateFencingToken: () => randomUUID(),
     runtimeId,
+    requireDurableAccounting: requireDurableStores,
   });
 
   const adapter = createCapacityProvisioningRuntimeAdapter({
@@ -860,6 +909,39 @@ export function createCapacityDaemonIntegration(
     adapter,
     registerIn(registryParam: RuntimeAdapterRegistry): void {
       registryParam.register(adapter);
+    },
+    /**
+     * Replicates the plan owner's entitlement records for the authorized gateways from the
+     * host-held gateway-selection entitlement file into the capacity entitlement store.
+     * This mints nothing: records are copied verbatim (validated by the store on `put`)
+     * from the issuer-written file the gateway selection plane already enforces, so the
+     * same issuer record governs both planes. Per-gateway refusals are reported, never
+     * hidden behind a count.
+     */
+    async importGatewayEntitlements(
+      entitlementFile: string,
+    ): Promise<{ imported: number; unavailable: readonly string[] }> {
+      const source = createFileEntitlementSource(entitlementFile);
+      const unavailable: string[] = [];
+      let imported = 0;
+      for (const gatewayId of authorizedGatewayIds) {
+        const evidence = source(gatewayId);
+        if ('unavailable' in evidence) {
+          unavailable.push(evidence.unavailable);
+          continue;
+        }
+        try {
+          await entitlementStore.put(evidence.entitlement);
+          imported += 1;
+        } catch (error) {
+          unavailable.push(
+            `entitlement for gateway ${gatewayId} was rejected: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+      return { imported, unavailable };
     },
     provisioningRequest(input: {
       tenantId: string;

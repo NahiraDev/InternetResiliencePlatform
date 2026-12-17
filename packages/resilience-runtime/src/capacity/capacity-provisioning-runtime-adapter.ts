@@ -255,6 +255,7 @@ export class CapacityProvisioningRuntimeAdapter implements RuntimeAdapter {
     // The exact session belonging to this execution is the source of truth for verification.
     // ACTIVE is accepted only with persisted operational proof naming this exact tunnel,
     // provider-established interface and destination; a state string alone is not proof.
+    // A different session for the same tenant/plan must never satisfy this.
     const session = await this.resolveExactSession(plan, request, context, execution);
     if (
       !session ||

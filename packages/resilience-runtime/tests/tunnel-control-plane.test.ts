@@ -93,6 +93,21 @@ class HealthyProvider implements TunnelProvider {
   }
 }
 
+class HealthyProviderB extends HealthyProvider {
+  override readonly id = 'provider-b';
+  override async create(c: TunnelConfiguration): Promise<Tunnel> {
+    const tunnel = await super.create(c);
+    return { ...tunnel, id: 'tun-b', providerId: this.id };
+  }
+  override async connect(t: Tunnel): Promise<TunnelConnection> {
+    const connection = await super.connect(t);
+    return { ...connection, tunnelId: t.id };
+  }
+  override async inspectInterfaceIdentity(tunnelId: string) {
+    return { tunnelId, interfaceName: 'wg-b', status: 'owned' as const };
+  }
+}
+
 const buildPlane = (options?: {
   enabled?: boolean;
   providerId?: string;
@@ -186,5 +201,45 @@ describe('TunnelRegistryControlPlane', () => {
   it('does not throw on non-existent tunnels for verification', async () => {
     const plane = buildPlane();
     await expect(plane.verify('missing')).resolves.toBe(false);
+  });
+
+  it('connects and verifies through an authorized non-primary provider (enrolled gateways)', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    registry.register(new HealthyProviderB());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-b'],
+      providerIdForGateway: (gatewayId) => (gatewayId === 'gw-b' ? 'provider-b' : 'provider-a'),
+      configuration: config,
+    });
+
+    const connection = await plane.connect({ providerId: 'provider-b', configuration: config });
+    expect(connection.providerId).toBe('provider-b');
+    expect(connection.interfaceName).toBe('wg-b');
+    // Verification goes to the tunnel's own provider, not the primary.
+    await expect(plane.verify('tun-b')).resolves.toBe(true);
+
+    const adopted = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-b'],
+      providerIdForGateway: (gatewayId) => (gatewayId === 'gw-b' ? 'provider-b' : 'provider-a'),
+      configuration: config,
+    });
+    await expect(adopted.connect({ providerId: 'provider-c' })).rejects.toThrow(/not authorized/);
+  });
+
+  it('is not configured while an authorized provider is missing from the registry', () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-missing'],
+      configuration: config,
+    });
+    expect(plane.configured).toBe(false);
   });
 });
