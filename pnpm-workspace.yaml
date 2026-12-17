@@ -5,10 +5,10 @@ packages:
 overrides:
   prisma: 6.19.3
   '@prisma/client': 6.19.3
-  vitest: 3.2.7
-  '@vitest/coverage-v8': 3.2.7
-  vite: 6.4.3
-  '@fastify/static': 10.1.5
+  vitest: 4.1.12
+  '@vitest/coverage-v8': 4.1.12
+  vite: 6.4.6
+  '@fastify/static': 10.1.12
   effect: 3.22.5
   deepmerge-ts: 8.0.0
   # ffi-napi 4.0.3 depends on node-addon-api 3.x, which cannot compile on Node 24

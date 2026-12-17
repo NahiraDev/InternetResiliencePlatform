@@ -80,6 +80,13 @@ export interface WireGuardPeerConfig {
   persistentKeepalive?: number;
 }
 export interface WireGuardProviderOptions {
+  /**
+   * Registry identity of this provider instance. Defaults to `wireguard`. A host that
+   * enrols several WireGuard gateways registers one provider instance per gateway (each
+   * with its own peer, interface and address) under a distinct id such as
+   * `wireguard:<gateway-id>`; the id is routing identity only and carries no secret.
+   */
+  id?: string;
   commandRunner?: CommandRunner;
   credentialStore: WireGuardCredentialStore;
   interfaceName?: string;
@@ -110,7 +117,7 @@ const capabilities: TunnelCapability[] = [
 ];
 
 export class WireGuardProvider implements TunnelProvider {
-  readonly id = 'wireguard';
+  readonly id: string;
   readonly type: TunnelType = 'vpn';
   readonly protocol = 'wireguard' as const;
   readonly endpoints: Endpoint[] = [];
@@ -129,6 +136,9 @@ export class WireGuardProvider implements TunnelProvider {
   private readonly tunnelType: TunnelType;
   private readonly runtime = new Map<string, WireGuardRuntime>();
   constructor(options: WireGuardProviderOptions) {
+    if (options.id !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(options.id))
+      throw tunnelErrors.configuration('WireGuard provider id is invalid');
+    this.id = options.id ?? 'wireguard';
     this.commandRunner = options.commandRunner ?? new NodeCommandRunner();
     this.credentialStore = options.credentialStore;
     this.interfaceName = options.interfaceName ?? 'irpwg0';

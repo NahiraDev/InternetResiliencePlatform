@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "341eeb877764af1237b97141e8cab50f71be169ea62e7efd89b552961c36b721",
+  "generatedAt": "e1b8b63a8d5b4727335d6a9974a52bff8ca81302d7e3989661aa40916fb84909",
   "vitestIncludeGlobs": [
     "packages/resilience-runtime/tests/**/*.test.ts",
     "packages/resilience-runtime/tests/**/*.integration.test.ts",
@@ -9,6 +9,7 @@
   "orphanTests": [
     "packages/resilience-runtime/src/adapters/adapters.test.ts",
     "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-recovery.test.ts",
     "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
     "packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts",
     "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
@@ -18,6 +19,7 @@
   "orphanModules": [
     "packages/resilience-runtime/src/adapters/adapters.test.ts",
     "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-recovery.test.ts",
     "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
     "packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts",
     "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
@@ -297,6 +299,11 @@
       "symbol": "TwinChangeError",
       "kind": "class",
       "declaredIn": "packages/resilience-runtime/src/intelligence/digital-twin.ts"
+    },
+    {
+      "symbol": "UsageAccountingGapError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
     },
     {
       "symbol": "validateRule",
@@ -1087,9 +1094,9 @@
   ],
   "persistenceModels": [],
   "summary": {
-    "orphanTests": 7,
-    "orphanModules": 10,
-    "orphanExports": 55,
+    "orphanTests": 8,
+    "orphanModules": 11,
+    "orphanExports": 56,
     "duplicateContracts": 110,
     "unreferencedPersistenceModels": 0
   }

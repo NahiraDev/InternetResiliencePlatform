@@ -2,6 +2,7 @@
 | --- | --- | --- | --- | --- |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/adapters/adapters.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
+| MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-provisioning-recovery.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |

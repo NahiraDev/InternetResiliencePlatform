@@ -8,7 +8,11 @@ import {
   GatewayEstablishmentError,
 } from '../src/gateway/gateway-registry-plane.js';
 import type { ConnectivityManager, ConnectivitySource } from '@irp/connectivity';
-import { emptyUsageState, type GatewayUsageLedger } from '../src/gateway/gateway-usage-metering.js';
+import {
+  beginUsageAllocation,
+  emptyUsageState,
+  type GatewayUsageLedger,
+} from '../src/gateway/gateway-usage-metering.js';
 import type {
   GatewayHealthProbe,
   GatewayMetadata,
@@ -1793,7 +1797,14 @@ describe('GatewayRegistrySelectionPlane — entitlement, metering and enforcemen
     await plane.apply('gw-1'); // the runtime's periodic cycle re-proves the established gateway
 
     const [allocation] = Object.values(ledger.read().allocations);
-    expect(allocation).toMatchObject({ gatewayId: 'gw-1', entitlementId: 'ent-1', bytesIn: 300, bytesOut: 200, samples: 1 });
+    expect(allocation).toMatchObject({
+      gatewayId: 'gw-1',
+      entitlementId: 'ent-1',
+      owner: 'gateway-selection',
+      bytesIn: 300,
+      bytesOut: 200,
+      samples: 1,
+    });
     const status = await plane.status();
     expect(status.usage).toMatchObject({ metering: true, allocations: [{ bytesIn: 300, bytesOut: 200 }] });
   });
@@ -1810,6 +1821,40 @@ describe('GatewayRegistrySelectionPlane — entitlement, metering and enforcemen
     const { plane, counters, tunnelPlane, reserved } = await setup();
     counters.fail = true;
     await expect(plane.apply('gw-1')).rejects.toThrow();
+    expect(tunnelPlane.rollback).toHaveBeenCalled();
+    expect(reserved()).toBe(0);
+  });
+
+  it('refuses to close or replace a capacity-owned allocation for the same gateway', async () => {
+    const { plane, ledger, tunnelPlane, reserved } = await setup();
+    ledger.write(
+      beginUsageAllocation(
+        emptyUsageState(),
+        {
+          allocationId: 'alloc-capacity-1',
+          gatewayId: 'gw-1',
+          interfaceName: 'irpwg-capacity',
+          owner: 'capacity-provisioning',
+          startedAt: new Date(T0).toISOString(),
+        },
+        {
+          bytesIn: 0,
+          bytesOut: 0,
+          measuredAt: new Date(T0).toISOString(),
+          source: 'tunnel-counter',
+        },
+      ),
+    );
+
+    await expect(plane.apply('gw-1')).rejects.toThrow(/owned by capacity-provisioning/);
+
+    const allocation = ledger.read().allocations['alloc-capacity-1'];
+    expect(allocation).toMatchObject({
+      owner: 'capacity-provisioning',
+      bytesIn: 0,
+      bytesOut: 0,
+      samples: 0,
+    });
     expect(tunnelPlane.rollback).toHaveBeenCalled();
     expect(reserved()).toBe(0);
   });

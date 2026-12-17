@@ -14,6 +14,8 @@ import {
 const TAG = 'v1.2.3';
 const manifest = await loadManifest();
 
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 const createdDirectories = [];
 
 afterEach(async () => {
@@ -102,7 +104,7 @@ describe('Phase 71 release contract', () => {
 
     await expect(
       validateReleaseInventory({ tag: TAG, assetsDir: directory, manifest }),
-    ).rejects.toThrow(new RegExp(`requires exactly one .* asset named ${missing.replace(/\./g, '\\.')}`));
+    ).rejects.toThrow(new RegExp(`requires exactly one .* asset named ${escapeRegExp(missing)}`));
   });
 
   it('rejects an asset whose name is not exactly the release tag', async () => {
@@ -120,7 +122,7 @@ describe('Phase 71 release contract', () => {
 
     await expect(
       validateReleaseInventory({ tag: TAG, assetsDir: directory, manifest }),
-    ).rejects.toThrow(new RegExp(`asset is missing or empty: ${name.replace(/\./g, '\\.')}`));
+    ).rejects.toThrow(new RegExp(`asset is missing or empty: ${escapeRegExp(name)}`));
   });
 
   it('rejects forbidden artifacts', async () => {

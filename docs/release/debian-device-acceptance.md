@@ -12,7 +12,7 @@
 - Service identity: dedicated non-root `irp` user/group
 - Initial operating mode: safe/observe-only
 
-This runbook concerns the packaged daemon (`irp-daemon`). The separate *Linux Primary Device* CI job also validates the `@irp/linux-client` package/service; its success must not be confused with physical acceptance of the daemon.
+This runbook concerns the packaged daemon (`irp-daemon`). The separate _Linux Primary Device_ CI job also validates the `@irp/linux-client` package/service; its success must not be confused with physical acceptance of the daemon.
 
 ## Evidence already available from CI
 
@@ -23,7 +23,7 @@ Keep these evidence classes separate:
 3. **Network-namespace E2E/soak:** tests route and tunnel behavior in disposable namespaces. The packaged daemon soak deliberately refuses to run outside an isolated network namespace.
 4. **Physical device:** still pending. Only this runbook's real-device evidence can close the device-level release gate.
 
-For main SHA `40df8ccdd2f8545007a1049d3412df703cbeed70`, the required CI jobs and Linux Daemon Package workflow completed successfully on 2026-12-07, including the packaged namespace soak. Its report records 6/6 failovers and 12/12 opt-in failback checks with zero violations; the evidence is still isolated namespace evidence, not physical hardware. Re-check the linked GitHub Actions runs for any newer main before starting a device session.
+For main SHA `4a8253230ca468d7b8e306676003c94e26bf3f30`, the required `CI` jobs ([run 49323045807](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/49323045807)) and the `Linux Daemon Package` workflow ([run 49323045546](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/49323045546)) completed successfully on 2026-12-14, including the packaged namespace soak. Its report records 6/6 verified failovers (max 53.169 s), 158 samples, zero scheduler failures and 12/12 opt-in failback checks with zero violations; the evidence is still isolated namespace evidence, not physical hardware. Re-check the linked GitHub Actions runs for any newer main before starting a device session.
 
 ## Safety and test-host requirements
 
@@ -65,6 +65,7 @@ sudo irp status
 ```
 
 Acceptance:
+
 - package installs from the artifact, not a source checkout;
 - `irp-daemon.service` is enabled and starts;
 - process runs as `irp`, not root;
@@ -92,13 +93,14 @@ Do not create a crash during an active host mutation unless the test plan has a 
 ## 4. Interface, route and DNS observation
 
 With the daemon still in safe mode:
+
 - verify it discovers all expected physical interfaces and their link state;
 - verify reported routes match `ip route` and do not claim ownership of foreign routes;
 - verify reported DNS state matches the host resolver;
 - verify normal connectivity observation remains available;
 - verify unavailable capabilities are reported as blockers, not as successful operations.
 
-The shipped service runs as `User=irp`; DNS write remains intentionally unavailable under that identity. Do not work around this by running the entire daemon as root.
+The shipped service runs as `User=irp`; DNS write under that identity is limited to the exact packaged root-owned Polkit rule (`org.freedesktop.resolve1.set-dns-servers` only) and stays fail-closed without it. Do not work around this by running the entire daemon as root.
 
 ## 5. Real two-uplink failover/failback (controlled maintenance window)
 
@@ -115,6 +117,7 @@ The current implementation is limited to the IPv4 default route in the main tabl
 - `IRP_GATEWAY_SELECTION_ENABLED` must remain disabled; uplink failover and gateway selection both manage routes and cannot be enabled together
 
 Only after reviewing the original routes and the recovery plan:
+
 1. Enable the above settings in the approved test configuration and restart the service.
 2. Verify status reports live authorization and the intended two interfaces; do not proceed if any blocker remains.
 3. With the preferred uplink's physical link still up, interrupt only its upstream path to the configured probe and confirm the IPv4 default route moves to the secondary path and the post-change destination probe succeeds.
@@ -129,6 +132,7 @@ Stop immediately and use local console recovery if route state differs from the 
 ## 6. Upgrade, removal and reinstall
 
 On the disposable acceptance target:
+
 - upgrade to a newer package from the same controlled build process;
 - confirm `/etc/irp/irp.env` and intended credentials are preserved across upgrade;
 - confirm the service restarts and returns to the expected safe/live state;
@@ -143,6 +147,7 @@ On the disposable acceptance target:
 The packaged `scripts/soak-linux-daemon.mjs` harness intentionally refuses to run outside an isolated network namespace so it cannot change the operator's host networking. Do not bypass that guard.
 
 For physical acceptance, leave the packaged daemon running on the target device under its intended systemd unit and collect:
+
 - total duration and start/end timestamps;
 - daemon restarts, crashes, socket availability and status transitions;
 - memory/file-descriptor trend;

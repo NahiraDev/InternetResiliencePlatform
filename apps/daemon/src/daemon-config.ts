@@ -41,3 +41,28 @@ export const resolveRuntimeMode = (env: DaemonEnvironment): DaemonModeResolution
 };
 
 export { resolveControlSocketPath, resolveStateDirectory } from '@irp/resilience-runtime';
+
+/**
+ * `IRP_CONTROL_SOCKET_MODE` is an octal permission string for the control socket
+ * (default `0600`, owner-only). The packaged systemd unit sets `0660` together
+ * with a group-traversable runtime directory, granting CLI access to members of
+ * the `irp` group (operators) while state files stay owner-only. The owner must
+ * always keep read+write, or the daemon itself could be locked out of its socket.
+ */
+export const resolveControlSocketMode = (env: DaemonEnvironment): number => {
+  const raw = (env.IRP_CONTROL_SOCKET_MODE ?? '0600').trim();
+  if (!/^[0-7]{3,4}$/.test(raw))
+    throw new DaemonConfigError(
+      `IRP_CONTROL_SOCKET_MODE must be an octal mode like 0600 or 0660, got: ${raw}`,
+    );
+  const mode = Number.parseInt(raw, 8);
+  if ((mode & ~0o777) !== 0)
+    throw new DaemonConfigError(
+      `IRP_CONTROL_SOCKET_MODE must not set bits beyond 0777, got: ${raw}`,
+    );
+  if ((mode & 0o600) !== 0o600)
+    throw new DaemonConfigError(
+      `IRP_CONTROL_SOCKET_MODE must keep owner read+write (0600 bits), got: ${raw}`,
+    );
+  return mode;
+};
