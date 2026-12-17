@@ -781,6 +781,8 @@ export * from './linux-mesh-neighbor.js';
 export * from './linux-babel-observer.js';
 export * from './linux-mptcp-management.js';
 export * from './linux-mptcp-contract.js';
+export * from './linux-starlink-reverse-egress.js';
+export * from './linux-neighbor-link.js';
 export * from './linux-wireguard.js';
 export * from './linux-provisioning.js';
 export * from './linux-host-authorization.js';
