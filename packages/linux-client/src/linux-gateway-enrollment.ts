@@ -64,7 +64,7 @@ export interface LinuxGatewayEnrollment {
   readonly gateways: readonly LinuxEnrolledGateway[];
 }
 
-const GATEWAY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+export const GATEWAY_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const MAX_GATEWAYS = 16;
 
 const ENTRY_FIELDS = new Set([
@@ -244,7 +244,11 @@ export function readLinuxGatewayEnrollmentFile(path: string): LinuxGatewayEnroll
 export class FileLinuxGatewayEnrollmentSource {
   private error: string | undefined;
 
-  constructor(readonly path: string) {}
+  constructor(
+    readonly path: string,
+    /** Fire-and-forget hook run on each resolutions() read (feed refresh trigger). */
+    private readonly onRead?: () => void,
+  ) {}
 
   read(): LinuxGatewayEnrollment {
     const enrollment = readLinuxGatewayEnrollmentFile(this.path);
@@ -253,6 +257,7 @@ export class FileLinuxGatewayEnrollmentSource {
   }
 
   resolutions(): readonly EnrolledGatewayResolution[] {
+    this.onRead?.();
     try {
       return enrollmentResolutions(this.read());
     } catch (error) {
@@ -339,6 +344,7 @@ export function createLinuxEnrolledGatewayIntegration(
   enrollment: LinuxGatewayEnrollment,
   dependencies: LinuxWireGuardIntegrationDependencies = {},
   source?: FileLinuxGatewayEnrollmentSource,
+  feedIngester?: import('./linux-gateway-feed.js').LinuxGatewayFeedIngester,
 ): LinuxEnrolledGatewayIntegration {
   const credentialStore =
     dependencies.credentialStore ??
@@ -415,7 +421,7 @@ export function createLinuxEnrolledGatewayIntegration(
       // The tunnel plane selects the adopting provider from metadata.gatewayId.
       return configuration ? { ...configuration, metadata: { gatewayId } } : undefined;
     },
-    enrollmentError: () => source?.lastError(),
+    enrollmentError: () => source?.lastError() ?? feedIngester?.lastError(),
   };
 }
 

@@ -118,6 +118,34 @@ operator stop/go controls for a committed gateway.
 - No gateway self-registration or federation discovery yet: enrollment is an
   explicit operator/owner publication. Do not put untrusted public endpoints in
   this file.
+
+## Community gateway feed (optional)
+
+Instead of hand-writing entries, an operator can point IRP at a signed gateway
+feed; ingestion maintains the same enrollment file:
+
+```ini
+IRP_GATEWAY_ENROLLMENT_FILE=/etc/irp/gateways.json
+IRP_GATEWAY_FEED_URL=https://feed.example.org/gateways.json
+IRP_GATEWAY_FEED_TRUSTED_KEYS=<keyId>=<base64-der-spki-publisher-key>
+IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID=linux-host:<uplink-interface>
+```
+
+- The feed is a JSON document (`schemaVersion: 1`) of offers. Each offer has the
+  enrollment fields (minus `underlaySourceId`/`trusted`, which are client-local)
+  plus `identityAttestation` and `artifactAttestation` (Ed25519, canonical
+  `GatewaySecurityVerifier` payloads; the artifact digest binds the exact offer
+  bytes). Publishers sign with `node:crypto` `sign(null, canonicalPayload, key)`.
+- Only offers signed by a **pinned** trusted key, within their attestation
+  window, are ingested; everything else is rejected with a recorded reason.
+- New entries are written with `trusted: false` — **a feed never grants trust**.
+  Review the entry, then set `trusted: true` yourself. Refreshes preserve your
+  `trusted`, `underlaySourceId` and `credentialRef` edits.
+- Owner consent is the signed `enabled` flag. Offers that expire or disappear
+  from the feed are removed on the next refresh (revocation).
+- There is no built-in public feed: a publisher must actually operate gateways
+  and sign offers. IRP ships no default feed URL and trusts no publisher by
+  default.
 - Evidence level: namespace tests with two real WireGuard peer namespaces
   (`gateway-two-gateways.integration.test.ts`, required in CI). Physical
   multi-gateway hardware/provider evidence is still open (#323/#463).

@@ -58,6 +58,7 @@ import {
   type LinuxEnrolledGatewayIntegration,
   type LinuxGatewayEnrollment,
 } from './linux-gateway-enrollment.js';
+import { parseGatewayFeedTrustedKeys, type GatewayFeedConfig } from './linux-gateway-feed.js';
 
 export interface LinuxGatewaySelectionOptions {
   /** The WireGuard integration that carries gateway traffic. */
@@ -112,6 +113,10 @@ export interface LinuxGatewaySelectionEnvironment {
   readonly IRP_GATEWAY_CAPACITY_EVIDENCE_FILE?: string;
   readonly IRP_GATEWAY_CAPACITY_MAX_EVIDENCE_AGE_SECONDS?: string;
   readonly IRP_GATEWAY_ENROLLMENT_FILE?: string;
+  readonly IRP_GATEWAY_FEED_URL?: string;
+  readonly IRP_GATEWAY_FEED_TRUSTED_KEYS?: string;
+  readonly IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?: string;
+  readonly IRP_GATEWAY_FEED_REFRESH_SECONDS?: string;
 }
 
 const TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
@@ -299,6 +304,7 @@ export function readLinuxGatewaySelectionEnvironment(
   readonly entitlementFile: string | undefined;
   readonly gatewayEnrollmentFile: string | undefined;
   readonly destinationTransferBytes: number | undefined;
+  readonly gatewayFeed: GatewayFeedConfig | undefined;
 } {
   const enabled = TRUE_VALUES.has((env.IRP_GATEWAY_SELECTION_ENABLED ?? '').trim().toLowerCase());
   const trustedSourceIds = (env.IRP_GATEWAY_TRUSTED_SOURCE_IDS ?? '')
@@ -336,6 +342,37 @@ export function readLinuxGatewaySelectionEnvironment(
     env.IRP_GATEWAY_DESTINATION_TRANSFER_BYTES,
     16 * 1024 * 1024,
   );
+  const feedUrl = env.IRP_GATEWAY_FEED_URL?.trim() || undefined;
+  let gatewayFeed: GatewayFeedConfig | undefined;
+  if (feedUrl !== undefined) {
+    if (gatewayEnrollmentFile === undefined)
+      throw new Error('IRP_GATEWAY_FEED_URL requires IRP_GATEWAY_ENROLLMENT_FILE');
+    let feedParsed: URL;
+    try {
+      feedParsed = new URL(feedUrl);
+    } catch {
+      throw new Error('IRP_GATEWAY_FEED_URL must be a valid https URL');
+    }
+    if (feedParsed.protocol !== 'https:') throw new Error('IRP_GATEWAY_FEED_URL must use https');
+    const trustedKeysRaw = env.IRP_GATEWAY_FEED_TRUSTED_KEYS?.trim() || undefined;
+    if (trustedKeysRaw === undefined)
+      throw new Error(
+        'IRP_GATEWAY_FEED_TRUSTED_KEYS is required with IRP_GATEWAY_FEED_URL (operator-pinned publisher keys, keyId=base64-der-spki)',
+      );
+    const refreshSeconds = positiveInteger(
+      'IRP_GATEWAY_FEED_REFRESH_SECONDS',
+      env.IRP_GATEWAY_FEED_REFRESH_SECONDS,
+      86_400,
+    );
+    gatewayFeed = {
+      url: feedUrl,
+      trustedKeys: parseGatewayFeedTrustedKeys(trustedKeysRaw),
+      ...(env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?.trim()
+        ? { defaultUnderlaySourceId: env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID.trim() }
+        : {}),
+      ...(refreshSeconds !== undefined ? { refreshIntervalSeconds: refreshSeconds } : {}),
+    };
+  }
   return {
     enabled,
     trustedSourceIds,
@@ -343,6 +380,7 @@ export function readLinuxGatewaySelectionEnvironment(
     entitlementFile,
     gatewayEnrollmentFile,
     destinationTransferBytes,
+    gatewayFeed,
     capacityEvidenceFile,
     capacityMaxEvidenceAgeMs: maxAgeSeconds === undefined ? undefined : maxAgeSeconds * 1000,
   };
@@ -482,6 +520,8 @@ export interface LinuxNetworkingEnvironment {
     readonly gatewayEnrollmentFile?: string;
     /** Startup snapshot of the enrollment file, when configured and read successfully. */
     readonly gatewayEnrollment?: LinuxGatewayEnrollment;
+    /** Authenticated community-gateway feed, when configured (see linux-gateway-feed). */
+    readonly gatewayFeed?: GatewayFeedConfig;
   };
   /** The operator asked for gateway selection, whether or not it could be configured. */
   readonly gatewaySelectionRequested?: boolean;
@@ -564,6 +604,7 @@ export function readLinuxNetworkingEnvironment(
             ? {}
             : { destinationTransferBytes: selection.destinationTransferBytes }),
           ...(gatewayEnrollment ? { gatewayEnrollment } : {}),
+          ...(selection.gatewayFeed ? { gatewayFeed: selection.gatewayFeed } : {}),
         };
     }
   } catch (error) {
