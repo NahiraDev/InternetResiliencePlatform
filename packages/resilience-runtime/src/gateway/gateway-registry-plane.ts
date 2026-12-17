@@ -613,15 +613,6 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     return this.options.fleetManager;
   }
 
-  /**
-   * The plane's single durable usage ledger, when metering is configured. Hosts must reuse
-   * this instance for capacity accounting instead of opening a competing writer on the same
-   * local accounting state.
-   */
-  get usageLedger(): GatewayUsageLedger | undefined {
-    return this.options.metering?.ledger;
-  }
-
   gateways(): readonly GatewayMetadata[] {
     return this.registry.list({ lifecycle: 'active', trust: 'trusted' });
   }
