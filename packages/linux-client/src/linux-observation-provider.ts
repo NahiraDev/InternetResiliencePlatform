@@ -217,6 +217,7 @@ export class LinuxObservationProvider implements ObservationProvider {
     }
     const sources = this.connectivity.getAvailableSources();
     const observations: Observation[] = [];
+    const measuredHealths = new Map<string, Health>();
     await Promise.all(
       sources.map(async (source) => {
         try {
@@ -225,6 +226,7 @@ export class LinuxObservationProvider implements ObservationProvider {
             this.connectivity.registry.get(source.providerId)!.getHealth(source.id),
             OPERATION_TIMEOUT_MS,
           );
+          measuredHealths.set(source.sourceId, health);
           observations.push(...observationsForSource(context, source, health));
         } catch (error) {
           errors.push(
@@ -234,6 +236,19 @@ export class LinuxObservationProvider implements ObservationProvider {
       }),
     );
     const active = this.connectivity.getActiveSource();
+    // Internet reachability is evidence, not pointer state: prefer the per-source
+    // measurements taken this cycle. The active-source pointer is only the fallback
+    // when no provider measured reachability — in safe/observe mode nothing
+    // maintains that pointer, and its absence must not manufacture a critical
+    // "internet down" incident (and permanent unknown runtime health) while
+    // healthy sources are being measured every cycle.
+    const measured = [...measuredHealths.values()].filter(
+      (health) => typeof health.internetReachable === 'boolean',
+    );
+    const reachable =
+      measured.length > 0
+        ? measured.some((health) => health.internetReachable === true)
+        : active !== undefined;
     const now = new Date().toISOString();
     observations.push({
       id: `connectivity-internet-${context.correlationId}`,
@@ -241,15 +256,19 @@ export class LinuxObservationProvider implements ObservationProvider {
       createdAt: now,
       correlationId: context.correlationId,
       source: 'irp-daemon-connectivity',
-      metadata: { active: active?.sourceId },
+      metadata: {
+        active: active?.sourceId,
+        measuredSources: measured.length,
+        reachableSources: measured.filter((health) => health.internetReachable === true).length,
+      },
       category: 'network',
       metric: 'internet_connectivity',
-      value: active ? 1 : 0,
+      value: reachable ? 1 : 0,
       timestamp: now,
       freshnessMs: 0,
       confidence: 0.95,
-      severity: active ? 'info' : 'critical',
-      status: active ? 'healthy' : 'failed',
+      severity: reachable ? 'info' : 'critical',
+      status: reachable ? 'healthy' : 'failed',
     });
     // Rate limiting is applied per observation, not once per cycle. Admitting a
     // single token per 30s cycle meant a 500/s budget could never be reached, so

@@ -32,4 +32,83 @@ describe.skipIf(process.platform !== 'linux')('LinuxObservationProvider', () => 
       expect.objectContaining({ metric: 'internet_connectivity', value: 1 }),
     ]));
   });
+
+  it('derives internet_connectivity from measurements when no source is active (safe mode)', async () => {
+    const source = {
+      id: 'resource-eth0', sourceId: 'eth0', providerId: 'linux-host',
+      interfaceName: 'eth0', gateway: '192.0.2.1', available: true,
+    };
+    const manager = {
+      discoverResources: vi.fn(async () => undefined),
+      getAvailableSources: () => [source],
+      // Observe-only cycles do not maintain an active-source pointer.
+      getActiveSource: () => undefined,
+      registry: {
+        get: () => ({
+          getHealth: async () => ({
+            score: 96, status: 'healthy', internetReachable: true, dnsReachable: true,
+            gatewayReachable: true, ipv4: true, ipv6: true,
+          }),
+        }),
+      },
+    } as unknown as ConnectivityManager;
+    const observer = new LinuxObservationProvider(manager, { dedupTtlMs: 60_000 });
+    const result = await observer.collect({ correlationId: 'linux-observer-active-test' } as never);
+    expect(result.errors).toEqual([]);
+    expect(result.observations).toContainEqual(
+      expect.objectContaining({
+        metric: 'internet_connectivity',
+        value: 1,
+        status: 'healthy',
+        metadata: expect.objectContaining({ measuredSources: 1, reachableSources: 1 }),
+      }),
+    );
+    // Every observation healthy is what lets runtime health become healthy.
+    expect(result.observations.every((o) => o.status === 'healthy')).toBe(true);
+  });
+
+  it('fails internet_connectivity only when measured sources all report unreachable', async () => {
+    const source = {
+      id: 'resource-eth0', sourceId: 'eth0', providerId: 'linux-host',
+      interfaceName: 'eth0', gateway: '192.0.2.1', available: true,
+    };
+    const manager = {
+      discoverResources: vi.fn(async () => undefined),
+      getAvailableSources: () => [source],
+      getActiveSource: () => source,
+      registry: {
+        get: () => ({
+          getHealth: async () => ({
+            score: 10, status: 'unhealthy', internetReachable: false, dnsReachable: true,
+            gatewayReachable: false, ipv4: true, ipv6: true,
+          }),
+        }),
+      },
+    } as unknown as ConnectivityManager;
+    const observer = new LinuxObservationProvider(manager, { dedupTtlMs: 60_000 });
+    const result = await observer.collect({ correlationId: 'linux-observer-down-test' } as never);
+    expect(result.observations).toContainEqual(
+      expect.objectContaining({ metric: 'internet_connectivity', value: 0, status: 'failed' }),
+    );
+  });
+
+  it('falls back to the active-source pointer when reachability was not measured', async () => {
+    const source = {
+      id: 'resource-eth0', sourceId: 'eth0', providerId: 'linux-host',
+      interfaceName: 'eth0', gateway: '192.0.2.1', available: true,
+    };
+    const manager = {
+      discoverResources: vi.fn(async () => undefined),
+      getAvailableSources: () => [source],
+      getActiveSource: () => source,
+      registry: {
+        get: () => ({ getHealth: async () => ({ score: 80, status: 'healthy' }) }),
+      },
+    } as unknown as ConnectivityManager;
+    const observer = new LinuxObservationProvider(manager, { dedupTtlMs: 60_000 });
+    const result = await observer.collect({ correlationId: 'linux-observer-fallback-test' } as never);
+    expect(result.observations).toContainEqual(
+      expect.objectContaining({ metric: 'internet_connectivity', value: 1, status: 'healthy' }),
+    );
+  });
 });

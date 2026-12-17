@@ -334,8 +334,20 @@ export class LinuxMptcpObservationProvider implements ObservationProvider {
           const limits = parseCollection(limitsResult.stdout)[0];
           subflowsLimit = readNumber(limits?.subflows);
           addAddressLimit = readNumber(limits?.add_addr_accepted);
-        } catch (error) {
-          errors.push(`ip mptcp limits show: invalid JSON (${errorMessage(error)})`);
+        } catch {
+          // Some iproute2 versions ignore `-j` for `mptcp limits show` and print
+          // plain `key value` pairs ("add_addr_accepted 0 subflows 2"). Parse that
+          // shape instead of recording a JSON error on every cycle.
+          const plain: Record<string, number> = {};
+          for (const match of limitsResult.stdout.matchAll(/([a-z_]+)\s+(\d+)/gi)) {
+            plain[match[1]!] = Number(match[2]);
+          }
+          if (plain['subflows'] !== undefined || plain['add_addr_accepted'] !== undefined) {
+            subflowsLimit = readNumber(plain['subflows']);
+            addAddressLimit = readNumber(plain['add_addr_accepted']);
+          } else {
+            errors.push('ip mptcp limits show: unrecognized output format');
+          }
         }
       } else {
         errors.push(

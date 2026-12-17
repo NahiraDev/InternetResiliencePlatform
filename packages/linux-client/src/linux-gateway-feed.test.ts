@@ -156,7 +156,7 @@ describe('LinuxGatewayFeedIngester', () => {
     });
   });
 
-  it('preserves operator trust and underlay on refresh while updating owner fields', async () => {
+  it('preserves operator underlay on refresh but resets trust when the signed identity changes', async () => {
     const publisher = makePublisher();
     const path = tempEnrollmentPath();
     const first = ingesterFor(
@@ -171,19 +171,67 @@ describe('LinuxGatewayFeedIngester', () => {
     raw.gateways[0]!.trusted = true;
     raw.gateways[0]!.underlaySourceId = 'linux-host:wlan0';
     writeFileSync(path, JSON.stringify(raw));
-    // Owner moves the endpoint; signature covers the new offer.
+    // Owner moves the endpoint; signature covers the new offer. The previous
+    // approval named the old endpoint, so trust must reset for re-approval.
     const moved = signOffer(offerCore({ endpointHost: '198.51.100.99' }), publisher);
     const second = ingesterFor(path, publisher, async () => feedJson([moved]), {
       defaultUnderlaySourceId: 'linux-host:eth0',
     });
     const result = await second.refresh();
     expect(result.updated).toBe(1);
+    expect(result.trustReset).toBe(1);
     const enrollment = readLinuxGatewayEnrollmentFile(path);
     expect(enrollment.gateways[0]).toMatchObject({
       endpointHost: '198.51.100.99',
-      trusted: true,
+      trusted: false,
       underlaySourceId: 'linux-host:wlan0',
     });
+  });
+
+  it('preserves trust for cosmetic-only changes and resets it on peer-key change', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const mk = (fetch: () => Promise<string>) =>
+      ingesterFor(path, publisher, fetch, { defaultUnderlaySourceId: 'linux-host:eth0' });
+    await mk(async () => feedJson([signOffer(offerCore(), publisher)])).refresh();
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as { gateways: Record<string, unknown>[] };
+    raw.gateways[0]!.trusted = true;
+    writeFileSync(path, JSON.stringify(raw));
+
+    const regionOnly = await mk(async () =>
+      feedJson([signOffer(offerCore({ region: 'other-region' }), publisher)]),
+    ).refresh();
+    expect(regionOnly.trustReset).toBe(0);
+    expect(readLinuxGatewayEnrollmentFile(path).gateways[0]?.trusted).toBe(true);
+
+    const newKey = signOffer(offerCore({ peerPublicKey: `${'B'.repeat(43)}=` }), publisher);
+    const keyChange = await mk(async () => feedJson([newKey])).refresh();
+    expect(keyChange.trustReset).toBe(1);
+    expect(readLinuxGatewayEnrollmentFile(path).gateways[0]?.trusted).toBe(false);
+  });
+
+  it('revokes a previously enrolled gateway whose offer now fails verification (expired)', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const good = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([signOffer(offerCore(), publisher)]),
+      { defaultUnderlaySourceId: 'linux-host:eth0' },
+    );
+    await good.refresh();
+    expect(existsSync(path)).toBe(true);
+    const expired = signOffer(offerCore(), publisher, {
+      issuedAt: new Date(Date.now() - 7_200_000).toISOString(),
+      expiresAt: new Date(Date.now() - 3_600_000).toISOString(),
+    });
+    const next = ingesterFor(path, publisher, async () => feedJson([expired]), {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    const result = await next.refresh();
+    expect(result.verified).toBe(0);
+    expect(result.removed).toBe(1);
+    expect(existsSync(path)).toBe(false);
   });
 
   it('rejects tampered, untrusted-signer and expired offers without enrolling them', async () => {
