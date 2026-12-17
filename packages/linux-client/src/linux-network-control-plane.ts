@@ -33,7 +33,10 @@ import {
 import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
 import { LinuxUplinkFailover, type LinuxUplinkFailoverOptions } from './linux-uplink-failover.js';
 import { LinuxUplinkFailoverIPv6, type LinuxUplinkFailoverIPv6Options } from './linux-uplink-failover-ipv6.js';
-import { LinuxMptcpManager } from './linux-mptcp-management.js';
+import {
+  LinuxMptcpManager,
+  createMptcpCommandRunner,
+} from './linux-mptcp-management.js';
 import { createMptcpContract } from './linux-mptcp-contract.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import {
@@ -283,9 +286,10 @@ export function createLinuxNetworkControlPlane(
   // 1b. Register the MPTCP management contract on the kernel. All MPTCP mutations
   // (endpoint/subflow/sysctl) go through the privileged mutation boundary via this
   // contract; the manager enforces ownership and conflict detection.
-  const mptcpManager = new LinuxMptcpManager(
-    netns !== undefined ? { netns } : {},
-  );
+  const mptcpManager = new LinuxMptcpManager({
+    ...(netns !== undefined ? { netns } : {}),
+    commandRunner: createMptcpCommandRunner(),
+  });
   const { contract: mptcpContract } = createMptcpContract({ manager: mptcpManager });
   kernel.registerContract(mptcpContract);
 

@@ -738,9 +738,22 @@ export class LinuxUplinkFailover {
     destination: RoutingDestination,
   ): Promise<CanonicalDestinationOutcome | undefined> => {
     if (!this.isDefaultDestination(destination)) return undefined;
+    // Read the current kernel routes and probe through the selected IPv4 uplink rather than
+    // letting the kernel pick whatever default route happens to win. Otherwise a route change
+    // that failed to install the intended path could still "verify" through the old uplink.
+    this.defaults = await this.readDefaults();
+    this.updateActiveRoute(this.defaults);
+    const active = this.activeUplink();
+    if (!active) {
+      return {
+        status: 'failed',
+        reason: 'no managed IPv4 uplink has an active default route',
+      };
+    }
     const result = await new LinuxTcpDestinationProbe({
       port: this.options.probePort,
       timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
+      interfaceName: active,
       ...(this.options.netns ? { netns: this.options.netns } : {}),
     }).probe(this.options.probeHost);
     // A refused connection proves the path works; the target answered from the far end.
@@ -749,8 +762,8 @@ export class LinuxUplinkFailover {
       status: reachable ? 'reachable' : result.outcome === 'unavailable' ? 'unknown' : 'failed',
       latencyMs: result.latencyMs,
       reason: reachable
-        ? 'default route reaches the probe target'
-        : `probe ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
+        ? `default route via ${active} reaches the probe target`
+        : `probe via ${active} ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
     };
   };
 }
