@@ -30,6 +30,7 @@ import {
   type UsageSampleRecord,
   type UsageAllocationSeed,
   type UsageCounterSnapshot,
+  type UsageLedgerAllocation,
   type GatewayUsageState,
   allocationsForGateway,
   beginUsageAllocation,
@@ -426,6 +427,34 @@ export class LedgerStoreAdapter {
       throw new Error(`no usage allocation ${allocationId}; cannot report totals`);
     }
     return { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut };
+  }
+
+  async getAllocation(allocationId: string): Promise<UsageLedgerAllocation | undefined> {
+    const state = this.ledger.read();
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return undefined;
+    return {
+      allocationId: allocation.allocationId,
+      gatewayId: allocation.gatewayId,
+      interfaceName: allocation.interfaceName,
+      ...(allocation.entitlementId !== undefined
+        ? { entitlementId: allocation.entitlementId }
+        : {}),
+      startedAt: allocation.startedAt,
+      baseline: { ...allocation.lastSnapshot },
+      total: { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut },
+    };
+  }
+
+  async getMeteredUsageForEntitlement(entitlementId: string): Promise<number> {
+    const state = this.ledger.read();
+    let total = state.closedBytes[entitlementId] ?? 0;
+    for (const allocation of Object.values(state.allocations)) {
+      if (allocation.entitlementId === entitlementId) {
+        total += allocation.bytesIn + allocation.bytesOut;
+      }
+    }
+    return total;
   }
 }
 
