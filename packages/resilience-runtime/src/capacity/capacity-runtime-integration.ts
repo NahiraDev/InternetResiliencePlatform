@@ -23,8 +23,6 @@ import type {
   GatewayInterfaceCounterReader,
   GatewayUsageLedger,
 } from '../gateway/gateway-usage-metering.js';
-import { GatewayUsageLedgerStore } from '../gateway/gateway-usage-metering.js';
-import { InMemoryProvisioningSessionStore } from './capacity-provisioning.js';
 import {
   CapacityProvisioningService,
   type ProvisioningRequest,
@@ -55,12 +53,82 @@ class CounterReaderAdapter implements UsageCounterReader {
 }
 
 /**
- * Canonical GatewayUsageLedger adapter; this legacy integration no longer maintains its own
- * accounting semantics.
+ * Adapts GatewayUsageLedger to UsageLedgerStore. GatewayUsageLedger uses read/write semantics
+ * over a plain GatewayUsageState; UsageLedgerStore uses append/getByAllocation/getTotalUsage.
+ * This shim reads the full state, appends by reconstructing entries from the allocation's
+ * recentEntries, and exposes total usage per allocation.
  */
-class LedgerStoreAdapter extends GatewayUsageLedgerStore {
-  constructor(ledger: GatewayUsageLedger) {
-    super(ledger);
+class LedgerStoreAdapter {
+  constructor(private readonly ledger: GatewayUsageLedger) {}
+
+  async append(entry: {
+    readonly entryId: string;
+    readonly allocationId: string;
+    readonly timestamp: string;
+    readonly bytesIn: number;
+    readonly bytesOut: number;
+    readonly windowMs: number;
+    readonly source: string;
+  }): Promise<void> {
+    const state = this.ledger.read();
+    const allocation = state.allocations[entry.allocationId];
+    if (!allocation) return;
+    const existing = allocation.recentEntries.find((e) => e.entryId === entry.entryId);
+    if (existing) return;
+    const next = {
+      ...state,
+      allocations: {
+        ...state.allocations,
+        [entry.allocationId]: {
+          ...allocation,
+          recentEntries: [
+            ...allocation.recentEntries,
+            {
+              entryId: entry.entryId,
+              allocationId: entry.allocationId,
+              timestamp: entry.timestamp,
+              bytesIn: entry.bytesIn,
+              bytesOut: entry.bytesOut,
+              windowMs: entry.windowMs,
+              source: entry.source as 'tunnel-counter' | 'flow-accounting' | 'provider-report',
+            },
+          ].slice(-20),
+        },
+      },
+    };
+    this.ledger.write(next);
+  }
+
+  async getByAllocation(allocationId: string): Promise<
+    Array<{
+      readonly entryId: string;
+      readonly allocationId: string;
+      readonly timestamp: string;
+      readonly bytesIn: number;
+      readonly bytesOut: number;
+      readonly windowMs: number;
+      readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+    }>
+  > {
+    const state = this.ledger.read();
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return [];
+    return allocation.recentEntries.map((e) => ({
+      entryId: e.entryId,
+      allocationId: e.allocationId,
+      timestamp: e.timestamp,
+      bytesIn: e.bytesIn,
+      bytesOut: e.bytesOut,
+      windowMs: e.windowMs,
+      source: e.source as 'tunnel-counter' | 'flow-accounting' | 'provider-report',
+    }));
+  }
+
+  async getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }> {
+    const state = this.ledger.read();
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return { bytesIn: 0, bytesOut: 0 };
+    return { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut };
   }
 }
 
@@ -179,7 +247,11 @@ export function createCapacityRuntimeIntegration(
       release: async () => undefined,
     },
     usageLedgerStore: ledgerAdapter,
-    sessionStore: new InMemoryProvisioningSessionStore(),
+    sessionStore: {
+      get: async () => undefined,
+      put: async () => undefined,
+      findByTenantAndPlan: async () => undefined,
+    },
     adapters,
     establishTunnel: async () => ({ success: false, tunnelId: '' }),
     installRoute: async () => false,

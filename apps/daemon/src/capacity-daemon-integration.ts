@@ -27,6 +27,14 @@ import {
   type EntitlementStore,
   type CapacityProvisioningDependencies,
   type CanonicalDestinationOutcome,
+  type UsageSampleRecord,
+  type UsageAllocationSeed,
+  type UsageCounterSnapshot,
+  type GatewayUsageState,
+  allocationsForGateway,
+  beginUsageAllocation,
+  recordUsageSample,
+  closeUsageAllocation,
   InMemoryEntitlementStore,
   InMemoryAllocationStore,
   InMemoryProvisioningSessionStore,
@@ -45,6 +53,7 @@ import {
 import { createLinuxInterfaceCounterReader } from '@irp/linux-client/dist/linux-interface-counters.js';
 import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-ledger.js';
 import {
+  createFileEntitlementSource,
   createLinuxHttpsDestinationVerifier,
   type LinuxHttpsDestinationProbeOptions,
 } from '@irp/linux-client';
@@ -57,7 +66,6 @@ import {
 } from '@irp/routing';
 import type { TunnelConfiguration, TunnelProtocol, TunnelCapability } from '@irp/tunnel';
 import type { GatewayUsageLedger, PrivilegedMutationBoundary } from '@irp/resilience-runtime';
-import { GatewayUsageLedgerStore } from '@irp/resilience-runtime';
 
 /**
  * Maps a tunnel ID to its tunnel configuration so route installation/rollback can look up
@@ -238,46 +246,188 @@ function buildTunnelRoutePlan(
 }
 
 /**
- * Compatibility name for the canonical gateway usage adapter. Capacity accounting uses the
- * same pure gateway metering primitives and durable allocation baseline as gateway selection;
- * it never maintains a second accounting authority.
+ * Adapts GatewayUsageLedger to UsageLedgerStore. GatewayUsageLedger uses read/write semantics
+ * over a plain GatewayUsageState; UsageLedgerStore uses append/getByAllocation/getTotalUsage.
+ *
+ * Every append is validated against the durable ledger state: missing allocations are rejected,
+ * invalid counter snapshots are rejected, duplicate entryIds are idempotently ignored, and
+ * cumulative bytesIn/bytesOut are updated atomically with the ledger write. Usage is never
+ * silently dropped; a failed write throws so the caller cannot mistake a no-op for success.
  */
-export class LedgerStoreAdapter extends GatewayUsageLedgerStore {
-  constructor(ledger: GatewayUsageLedger) {
-    super(ledger);
+const CAPACITY_USAGE_OWNER = 'capacity-provisioning' as const;
+
+export class LedgerStoreAdapter {
+  constructor(private readonly ledger: GatewayUsageLedger) {}
+
+  /**
+   * Capacity provisioning may mutate only allocations it owns. An allocation written before
+   * ownership was recorded is adopted only when the caller supplies its exact persisted
+   * allocation ID; every other authority's allocation is refused, never closed or recharged.
+   */
+  private assertOwned(state: GatewayUsageState, allocationId: string): GatewayUsageState {
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return state;
+    if (allocation.owner === undefined)
+      return {
+        ...state,
+        allocations: {
+          ...state.allocations,
+          [allocationId]: { ...allocation, owner: CAPACITY_USAGE_OWNER },
+        },
+      };
+    if (allocation.owner !== CAPACITY_USAGE_OWNER)
+      throw new Error(
+        `usage allocation ${allocationId} is owned by ${allocation.owner}; capacity provisioning will not mutate it`,
+      );
+    return state;
+  }
+
+  async beginAllocation(
+    allocation: UsageAllocationSeed,
+    baseline: UsageCounterSnapshot,
+  ): Promise<void> {
+    const state = this.ledger.read();
+    let next = state;
+    for (const current of allocationsForGateway(state, allocation.gatewayId)) {
+      if (current.allocationId === allocation.allocationId) continue;
+      if (current.owner !== CAPACITY_USAGE_OWNER)
+        throw new Error(
+          `gateway ${allocation.gatewayId} already has a usage allocation owned by ${
+            current.owner ?? 'an unknown authority'
+          } (${current.allocationId}); refusing to begin capacity accounting for it`,
+        );
+      // A leftover capacity allocation for the same gateway is finished: its last bytes were
+      // never observed and are not guessed.
+      next = closeUsageAllocation(next, current.allocationId);
+    }
+    next = beginUsageAllocation(next, { ...allocation, owner: CAPACITY_USAGE_OWNER }, baseline);
+    if (next !== state) this.ledger.write(next);
+  }
+
+  async recordSample(
+    allocationId: string,
+    sample: UsageCounterSnapshot,
+  ): Promise<UsageSampleRecord> {
+    let state = this.ledger.read();
+    state = this.assertOwned(state, allocationId);
+    const result = recordUsageSample(state, allocationId, sample);
+    if (result.state !== state) this.ledger.write(result.state);
+    const allocation = result.state.allocations[allocationId];
+    if (!allocation) {
+      throw new Error(`no usage allocation ${allocationId} after recording a sample`);
+    }
+    return {
+      outcome: result.outcome,
+      ...(result.entry ? { entry: result.entry } : {}),
+      total: { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut },
+    };
+  }
+
+  async closeAllocation(allocationId: string): Promise<void> {
+    const state = this.ledger.read();
+    const owned = this.assertOwned(state, allocationId);
+    const next = closeUsageAllocation(owned, allocationId);
+    if (next !== state) this.ledger.write(next);
+  }
+
+  async append(entry: {
+    readonly entryId: string;
+    readonly allocationId: string;
+    readonly timestamp: string;
+    readonly bytesIn: number;
+    readonly bytesOut: number;
+    readonly windowMs: number;
+    readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+  }): Promise<void> {
+    let state = this.ledger.read();
+    state = this.assertOwned(state, entry.allocationId);
+    const allocation = state.allocations[entry.allocationId];
+    if (!allocation) {
+      throw new Error(`no usage allocation ${entry.allocationId}; cannot append usage entry`);
+    }
+    if (!Number.isSafeInteger(entry.bytesIn) || entry.bytesIn < 0) {
+      throw new Error(`invalid bytesIn ${entry.bytesIn} for entry ${entry.entryId}`);
+    }
+    if (!Number.isSafeInteger(entry.bytesOut) || entry.bytesOut < 0) {
+      throw new Error(`invalid bytesOut ${entry.bytesOut} for entry ${entry.entryId}`);
+    }
+    if (!Number.isFinite(Date.parse(entry.timestamp))) {
+      throw new Error(`invalid timestamp ${entry.timestamp} for entry ${entry.entryId}`);
+    }
+    if (entry.windowMs <= 0) {
+      throw new Error(`invalid windowMs ${entry.windowMs} for entry ${entry.entryId}`);
+    }
+
+    // Idempotent: the same entryId is never applied twice.
+    const existing = allocation.recentEntries.find((e) => e.entryId === entry.entryId);
+    if (existing) return;
+
+    const ledgerEntry = {
+      entryId: entry.entryId,
+      allocationId: entry.allocationId,
+      timestamp: entry.timestamp,
+      bytesIn: entry.bytesIn,
+      bytesOut: entry.bytesOut,
+      windowMs: entry.windowMs,
+      source: entry.source,
+    };
+
+    const next = {
+      ...state,
+      allocations: {
+        ...state.allocations,
+        [entry.allocationId]: {
+          ...allocation,
+          bytesIn: allocation.bytesIn + entry.bytesIn,
+          bytesOut: allocation.bytesOut + entry.bytesOut,
+          samples: allocation.samples + 1,
+          lastSnapshot: {
+            bytesIn: allocation.lastSnapshot.bytesIn + entry.bytesIn,
+            bytesOut: allocation.lastSnapshot.bytesOut + entry.bytesOut,
+            measuredAt: entry.timestamp,
+            source: entry.source,
+          },
+          recentEntries: [...allocation.recentEntries, ledgerEntry].slice(-20),
+        },
+      },
+    };
+    this.ledger.write(next);
+  }
+
+  async getByAllocation(allocationId: string): Promise<
+    Array<{
+      readonly entryId: string;
+      readonly allocationId: string;
+      readonly timestamp: string;
+      readonly bytesIn: number;
+      readonly bytesOut: number;
+      readonly windowMs: number;
+      readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+    }>
+  > {
+    const state = this.ledger.read();
+    const allocation = state.allocations[allocationId];
+    if (!allocation) return [];
+    return allocation.recentEntries.map((e) => ({
+      entryId: e.entryId,
+      allocationId: e.allocationId,
+      timestamp: e.timestamp,
+      bytesIn: e.bytesIn,
+      bytesOut: e.bytesOut,
+      windowMs: e.windowMs,
+      source: e.source as 'tunnel-counter' | 'flow-accounting' | 'provider-report',
+    }));
+  }
+
+  async getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }> {
+    const state = this.ledger.read();
+    const allocation = state.allocations[allocationId];
+    if (!allocation) {
+      throw new Error(`no usage allocation ${allocationId}; cannot report totals`);
+    }
+    return { bytesIn: allocation.bytesIn, bytesOut: allocation.bytesOut };
   }
 }
-
-/**
- * The explicit fail-closed accounting port when no durable ledger exists. Every operation
- * throws, so provisioning can never report ACTIVE with unaccounted capacity.
- */
-const missingUsageLedgerStore: CapacityProvisioningDependencies['usageLedgerStore'] = {
-  append: async () => {
-    throw new Error('no durable usage ledger available; cannot append usage');
-  },
-  beginAllocation: async () => {
-    throw new Error('no durable usage ledger available; cannot begin accounting');
-  },
-  recordSample: async () => {
-    throw new Error('no durable usage ledger available; cannot record usage');
-  },
-  closeAllocation: async () => {
-    throw new Error('no durable usage ledger available; cannot close accounting');
-  },
-  getAllocation: async () => {
-    throw new Error('no durable usage ledger available; cannot read accounting');
-  },
-  getByAllocation: async () => {
-    throw new Error('no durable usage ledger available; cannot read per-allocation usage');
-  },
-  getTotalUsage: async () => {
-    throw new Error('no durable usage ledger available; cannot report usage');
-  },
-  getMeteredUsageForEntitlement: async () => {
-    throw new Error('no durable usage ledger available; cannot prove metered usage');
-  },
-};
 
 /**
  * Reads cumulative byte counters from the actual kernel tunnel interface.
@@ -369,6 +519,13 @@ export interface CapacityDaemonIntegration {
   readonly adapter: ReturnType<typeof createCapacityProvisioningRuntimeAdapter>;
   /** Register the adapter in an existing RuntimeAdapterRegistry. */
   registerIn(registry: RuntimeAdapterRegistry): void;
+  /**
+   * Replicates issuer-written gateway entitlement records from the host-held entitlement
+   * file into the capacity entitlement store. Mints nothing; per-gateway refusals reported.
+   */
+  importGatewayEntitlements(
+    entitlementFile: string,
+  ): Promise<{ imported: number; unavailable: readonly string[] }>;
   /** Create a provisioning session request from a tenant plan. */
   provisioningRequest(input: {
     tenantId: string;
@@ -498,22 +655,76 @@ export function createCapacityDaemonIntegration(
     adapters.set(sharedInfrastructureAdapter.adapterId, sharedInfrastructureAdapter);
   }
 
-  // Wire stateDirectory to the single canonical durable usage ledger. Construction and the
-  // initial read are pre-activation failures, not deferred metering errors: a corrupt or
-  // unreadable ledger can never be traded for in-memory accounting.
+  // Wire stateDirectory to FileGatewayUsageLedger for durable usage accounting.
+  // The usage ledger is independent of the capacity stores above; all four are file-backed
+  // when a state directory is configured.
   let usageLedger: GatewayUsageLedger | undefined;
   if (stateDirectory) {
-    // Reuse the gateway-selection plane's ledger when one is configured so there is never
-    // a competing writer for the same local accounting state.
-    usageLedger =
-      _gatewaySelection?.usageLedger ??
-      new FileGatewayUsageLedger(join(stateDirectory, 'gateway-usage.json'));
-    usageLedger.read();
+    try {
+      usageLedger = new FileGatewayUsageLedger(join(stateDirectory, 'gateway-usage.json'));
+    } catch (error) {
+      if (requireDurableStores) {
+        throw new Error(
+          `durable capacity accounting is required but the usage ledger could not be opened in ${stateDirectory}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      // Non-production integration may start without a ledger; provisioning still fails closed
+      // when metering is attempted because the adapter below throws.
+    }
+  }
+  if (requireDurableStores) {
+    if (!usageLedger) {
+      throw new Error(
+        'durable capacity accounting is required but no state directory-backed usage ledger exists',
+      );
+    }
+    try {
+      // Validate readability now, before the daemon accepts provisioning work. A corrupt or
+      // unreadable ledger must fail startup rather than surface only after a session is ACTIVE.
+      usageLedger.read();
+    } catch (error) {
+      throw new Error(
+        `durable capacity accounting is required but the usage ledger is unreadable: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
-  const usageLedgerStore: CapacityProvisioningDependencies['usageLedgerStore'] = usageLedger
-    ? new GatewayUsageLedgerStore(usageLedger)
-    : missingUsageLedgerStore;
+  // Adapt GatewayUsageLedger to UsageLedgerStore when a durable ledger is available.
+  // When no durable ledger exists, usage metering cannot record entries, so provisioning
+  // fails closed rather than silently accepting traffic without metering.
+  const usageLedgerStore = usageLedger
+    ? new LedgerStoreAdapter(usageLedger)
+    : {
+        append: async (_entry: {
+          readonly entryId: string;
+          readonly allocationId: string;
+          readonly timestamp: string;
+          readonly bytesIn: number;
+          readonly bytesOut: number;
+          readonly windowMs: number;
+          readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+        }): Promise<void> => {
+          throw new Error(
+            'no durable usage ledger available; provisioning cannot record usage and must fail closed',
+          );
+        },
+        getByAllocation: async (): Promise<
+          Array<{
+            readonly entryId: string;
+            readonly allocationId: string;
+            readonly timestamp: string;
+            readonly bytesIn: number;
+            readonly bytesOut: number;
+            readonly windowMs: number;
+            readonly source: 'tunnel-counter' | 'flow-accounting' | 'provider-report';
+          }>
+        > => {
+          throw new Error('no durable usage ledger available; cannot report per-allocation usage');
+        },
+        getTotalUsage: async (): Promise<{ bytesIn: number; bytesOut: number }> => {
+          throw new Error('no durable usage ledger available; cannot report total usage');
+        },
+      };
 
   const sessionStore = stateDirectory
     ? new FileProvisioningSessionStore(join(stateDirectory, 'capacity-sessions.jsonl'))
@@ -573,22 +784,27 @@ export function createCapacityDaemonIntegration(
       if (!tunnelPlane) {
         throw new Error('tunnel control plane is not configured; cannot recover capacity tunnel');
       }
-      // Gateway selection owns the single managed tunnel when active. Capacity recovery must
-      // never adopt or share that tunnel merely because it uses the same interface.
+      // A gateway-selection-owned tunnel is a different authority. Never adopt or share it for
+      // capacity metering just because it happens to use the same interface.
       if (_gatewaySelection?.currentGatewayId) {
-        throw new Error(
-          `capacity tunnel recovery conflicts with gateway-selection ownership (gateway ${_gatewaySelection.currentGatewayId})`,
-        );
-      }
-      const managed = tunnelPlane.activeTunnel ?? tunnelPlane.managedTunnel;
-      let recoveredTunnelId: string;
-      if (managed !== undefined) {
-        if (managed !== tunnelId) {
+        let gatewayInterface: string | undefined;
+        try {
+          const inspection = await _gatewaySelection.inspect?.();
+          gatewayInterface = inspection?.record?.interfaceName;
+        } catch {
+          gatewayInterface = undefined;
+        }
+        if (gatewayInterface === undefined || gatewayInterface === expectedInterfaceName) {
           throw new Error(
-            `the tunnel control plane manages ${managed}, not persisted capacity tunnel ${tunnelId}; refusing to adopt a different tunnel`,
+            `capacity tunnel recovery conflicts with gateway selection ownership (gateway ${_gatewaySelection.currentGatewayId}, interface ${gatewayInterface ?? 'unknown'})`,
           );
         }
-        recoveredTunnelId = tunnelId;
+      }
+
+      const managed = tunnelPlane.activeTunnel ?? tunnelPlane.managedTunnel;
+      let recoveredTunnelId: string;
+      if (managed) {
+        recoveredTunnelId = managed;
       } else {
         if (typeof tunnelPlane.adopt !== 'function') {
           throw new Error(
@@ -596,54 +812,59 @@ export function createCapacityDaemonIntegration(
           );
         }
         const adopted = await tunnelPlane.adopt(toTunnelConfiguration(tunnelConfig));
-        if (!adopted.tunnelId) {
-          throw new Error('tunnel adoption returned no tunnel identity');
-        }
         recoveredTunnelId = adopted.tunnelId;
       }
 
-      if (typeof tunnelPlane.inspectInterfaceIdentity !== 'function') {
+      let actualInterfaceName: string | undefined;
+      if (typeof tunnelPlane.inspectInterfaceIdentity === 'function') {
+        const identity = await tunnelPlane.inspectInterfaceIdentity(recoveredTunnelId);
+        if (!identity || identity.tunnelId !== recoveredTunnelId || !identity.interfaceName) {
+          throw new Error(
+            `tunnel control plane could not establish the actual interface identity for recovered tunnel ${recoveredTunnelId}`,
+          );
+        }
+        if (identity.status !== 'owned') {
+          throw new Error(
+            `recovered tunnel ${recoveredTunnelId} interface ${identity.interfaceName} is not owned (status: ${identity.status})`,
+          );
+        }
+        actualInterfaceName = identity.interfaceName;
+      }
+      if (actualInterfaceName === undefined) {
         throw new Error(
-          `tunnel control plane cannot prove per-tunnel interface identity for recovered tunnel ${recoveredTunnelId}`,
+          `tunnel control plane did not return an actual interface identity for recovered tunnel ${recoveredTunnelId}`,
         );
       }
-      const identity = await tunnelPlane.inspectInterfaceIdentity(recoveredTunnelId);
-      if (
-        !identity ||
-        identity.tunnelId !== recoveredTunnelId ||
-        !identity.interfaceName ||
-        identity.status !== 'owned'
-      ) {
+      if (actualInterfaceName !== expectedInterfaceName) {
         throw new Error(
-          `recovered tunnel ${recoveredTunnelId} does not prove ownership of interface ${expectedInterfaceName}`,
+          `recovered tunnel identity mismatch: expected ${expectedInterfaceName}, observed ${actualInterfaceName}`,
         );
       }
-      if (identity.interfaceName !== expectedInterfaceName) {
-        throw new Error(
-          `recovered tunnel identity mismatch: expected ${expectedInterfaceName}, observed ${identity.interfaceName}`,
-        );
+      if (typeof tunnelPlane.inspectInterface === 'function') {
+        const status = await tunnelPlane.inspectInterface();
+        if (status !== 'owned') {
+          throw new Error(`recovered tunnel interface is not owned (status: ${status})`);
+        }
       }
-      if (
-        typeof tunnelPlane.inspectInterface === 'function' &&
-        (await tunnelPlane.inspectInterface()) !== 'owned'
-      ) {
-        throw new Error(`recovered tunnel interface ${identity.interfaceName} is not owned`);
-      }
-      if (!(await tunnelPlane.verify(recoveredTunnelId))) {
+      const verified = await tunnelPlane.verify(recoveredTunnelId);
+      if (!verified) {
         throw new Error(`recovered tunnel ${recoveredTunnelId} failed provider verification`);
       }
 
+      // Rebind the in-memory tunnel record to the adopted tunnel id. The persisted session is
+      // updated by the service with the returned id; stale records for the old id are removed
+      // so route/counter lookups cannot resolve an identity the plane no longer manages.
       if (recoveredTunnelId !== tunnelId) tunnelRecords.delete(tunnelId);
       tunnelRecords.set(recoveredTunnelId, {
         tunnelId: recoveredTunnelId,
         tunnelConfig,
-        interfaceName: identity.interfaceName,
+        interfaceName: actualInterfaceName,
         destinationPrefix:
           typeof tunnelConfig.parameters.destinationPrefix === 'string'
             ? tunnelConfig.parameters.destinationPrefix
             : undefined,
       });
-      return { tunnelId: recoveredTunnelId, interfaceName: identity.interfaceName };
+      return { tunnelId: recoveredTunnelId, interfaceName: actualInterfaceName };
     },
     establishTunnel: async (tunnelConfig) => {
       if (!tunnelPlane) {
@@ -845,6 +1066,7 @@ export function createCapacityDaemonIntegration(
     mutationBoundary,
     generateFencingToken: () => randomUUID(),
     runtimeId,
+    requireDurableAccounting: requireDurableStores,
   });
 
   const adapter = createCapacityProvisioningRuntimeAdapter({
@@ -860,6 +1082,39 @@ export function createCapacityDaemonIntegration(
     adapter,
     registerIn(registryParam: RuntimeAdapterRegistry): void {
       registryParam.register(adapter);
+    },
+    /**
+     * Replicates the plan owner's entitlement records for the authorized gateways from the
+     * host-held gateway-selection entitlement file into the capacity entitlement store.
+     * This mints nothing: records are copied verbatim (validated by the store on `put`)
+     * from the issuer-written file the gateway selection plane already enforces, so the
+     * same issuer record governs both planes. Per-gateway refusals are reported, never
+     * hidden behind a count.
+     */
+    async importGatewayEntitlements(
+      entitlementFile: string,
+    ): Promise<{ imported: number; unavailable: readonly string[] }> {
+      const source = createFileEntitlementSource(entitlementFile);
+      const unavailable: string[] = [];
+      let imported = 0;
+      for (const gatewayId of authorizedGatewayIds) {
+        const evidence = source(gatewayId);
+        if ('unavailable' in evidence) {
+          unavailable.push(evidence.unavailable);
+          continue;
+        }
+        try {
+          await entitlementStore.put(evidence.entitlement);
+          imported += 1;
+        } catch (error) {
+          unavailable.push(
+            `entitlement for gateway ${gatewayId} was rejected: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        }
+      }
+      return { imported, unavailable };
     },
     provisioningRequest(input: {
       tenantId: string;
