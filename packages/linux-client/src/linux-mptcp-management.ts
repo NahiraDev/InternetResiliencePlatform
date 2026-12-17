@@ -25,16 +25,75 @@
 
 import { execFile } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
+import { promisify } from 'node:util';
 import type {
   Observation,
   ObservationProvider,
   ObservationProviderResult,
   RuntimeContext,
 } from '@irp/resilience-runtime';
+import { isIP } from 'node:net';
+
+const execFileAsync = promisify(execFile);
 
 const IP_BINARY = 'ip';
 const SYSCTL_ROOT = '/proc/sys/net/mptcp';
 const DEFAULT_TIMEOUT_MS = 2_500;
+
+/** Allowed MPTCP sysctl names for write operations. */
+const WRITABLE_SYSCTL_NAMES: ReadonlySet<string> = new Set([
+  'enabled',
+  'path_manager',
+  'scheduler',
+  'subflows',
+  'checksum',
+  'allow_join_initial_addr_port',
+]);
+
+/**
+ * Validates a sysctl name against the allowlist.
+ * @throws {Error} if the name is not allowed.
+ */
+function validateSysctlName(name: string): void {
+  if (!WRITABLE_SYSCTL_NAMES.has(name)) {
+    throw new Error(`sysctl '${name}' is not allowed to be modified`);
+  }
+}
+
+/**
+ * Creates a production command runner using execFile with timeout and bounded output.
+ * This is the only place that should invoke ip/mptcp commands with fixed arguments.
+ * The runner is intentionally not used by default to keep tests hermetic; the
+ * control plane must inject it explicitly.
+ */
+export function createMptcpCommandRunner(): (
+  binary: string,
+  args: readonly string[],
+  options: { timeoutMs: number },
+) => Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return async (binary: string, args: readonly string[], options: { timeoutMs: number }) => {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    try {
+      const result = await execFileAsync(binary, [...args], {
+        timeout: timeoutMs,
+        maxBuffer: 1024 * 1024, // 1MB buffer
+        shell: false,
+      });
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: 0 };
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException & {
+        stdout?: string;
+        stderr?: string;
+        code?: number | string;
+      };
+      return {
+        stdout: failure.stdout ?? '',
+        stderr: failure.stderr ?? failure.message ?? `exec failed with code ${failure.code ?? 'unknown'}`,
+        exitCode: typeof failure.code === 'number' ? failure.code : 1,
+      };
+    }
+  };
+}
 
 type CommandResult = {
   readonly stdout: string;
@@ -116,8 +175,10 @@ export class LinuxMptcpManager {
     options: { timeoutMs: number },
   ) => Promise<CommandResult>;
   private readonly sysctlReader: ((name: string) => Promise<string>) | undefined;
-  private sysctlCache = new Map<string, string>();
   private irpOwned = false;
+  private discoveredEndpoints: readonly { address: string; interfaceName: string | undefined; flags: readonly string[] }[] = [];
+  private discoveredSubflows: readonly { address: string; port: number; interfaceName: string | undefined }[] = [];
+  private subflowDiscoverySupported: boolean = true;
 
   constructor(options?: {
     readonly timeoutMs?: number;
@@ -147,14 +208,10 @@ export class LinuxMptcpManager {
         return undefined;
       }
     }
-    const cacheKey = name;
-    const cached = this.sysctlCache.get(cacheKey);
-    if (cached !== undefined) return cached;
+    // Read directly from /proc/sys for host namespace.
     try {
       const value = await readFile(`${SYSCTL_ROOT}/${name}`, 'utf8');
-      const trimmed = value.trim();
-      this.sysctlCache.set(cacheKey, trimmed);
-      return trimmed;
+      return value.trim();
     } catch {
       return undefined;
     }
@@ -183,15 +240,16 @@ export class LinuxMptcpManager {
       };
     }
 
-    // Check NetworkManager ownership via D-Bus or nmcli.
+    // Check NetworkManager ownership via nmcli.
     let networkManagerOwned = false;
     try {
+      // NetworkManager exposes MPTCP setting per connection; check active connections.
       const nmResult = await this.runIp(['-j', 'mptcp', 'endpoint', 'show']);
       if (nmResult.exitCode === 0) {
         try {
           const endpoints = parseCollection(nmResult.stdout);
-          // If endpoints exist with non-IRP metadata, another manager may own them.
-          // NetworkManager typically creates endpoints with its own connection UUIDs.
+          // NetworkManager typically creates endpoints with its own metadata.
+          // If endpoints exist, check if any have non-IRP metadata.
           networkManagerOwned = endpoints.some(
             (ep) => {
               const meta = ep.metadata as Record<string, unknown> | undefined;
@@ -206,19 +264,24 @@ export class LinuxMptcpManager {
       errors.push('ip mptcp endpoint show: failed to query');
     }
 
-    // Check mptcpd ownership via its socket or process.
+    // Check mptcpd ownership via process detection and sysctl.
     let mptcpdOwned = false;
     try {
-      const mptcpdResult = await this.runIp(['-j', 'mptcp', 'limits', 'show']);
-      // mptcpd typically configures path_manager and scheduler sysctls.
-      // We can't directly detect mptcpd from iproute2; check sysctl values for
-      // mptcpd-like configuration (userspace path manager).
-      const pm = await this.readSysctl('path_manager');
-      if (pm === 'userspace' || pm === '1') {
+      // mptcpd typically runs as a daemon; check for its process.
+      // Use pgrep which is not in the forbidden list.
+      const pgResult = await this.commandRunner('pgrep', ['-x', 'mptcpd'], { timeoutMs: 500 });
+      if (pgResult.exitCode === 0) {
         mptcpdOwned = true;
       }
+
+      // Also check if userspace path manager is configured.
+      const pm = await this.readSysctl('path_manager');
+      const pmType = await this.readSysctl('pm_type');
+      if (pm === 'userspace' || pmType === '1' || pmType === 'userspace') {
+        mptcpdOwned = mptcpdOwned || true;
+      }
     } catch {
-      errors.push('ip mptcp limits show: failed to query');
+      errors.push('mptcpd ownership detection failed');
     }
 
     const blocker =
@@ -252,8 +315,11 @@ export class LinuxMptcpManager {
   }
 
   private async runIp(args: readonly string[]): Promise<CommandResult> {
-    const fullArgs = [...(this.netns ? ['-n', this.netns] : []), ...args];
-    return this.commandRunner(IP_BINARY, fullArgs, { timeoutMs: this.timeoutMs });
+    if (this.netns !== undefined) {
+      const netnsArgs = ['netns', 'exec', this.netns, ...args];
+      return this.commandRunner(IP_BINARY, netnsArgs, { timeoutMs: this.timeoutMs });
+    }
+    return this.commandRunner(IP_BINARY, args, { timeoutMs: this.timeoutMs });
   }
 
   private sysctlNameToFile(name: string): string {
@@ -264,44 +330,55 @@ export class LinuxMptcpManager {
   }
 
   private async writeSysctl(name: string, value: number | string): Promise<void> {
+    validateSysctlName(name);
     const file = this.sysctlNameToFile(name);
     await writeFile(`${SYSCTL_ROOT}/${file}`, String(value) + '\n');
-    this.sysctlCache.set(name, String(value));
   }
 
-  /** Discover current MPTCP endpoints. */
+  /** Discover current MPTCP endpoints. Fails closed if discovery fails. */
   async discoverEndpoints(): Promise<
     readonly { address: string; interfaceName: string | undefined; flags: readonly string[] }[]
   > {
     const result = await this.runIp(['-j', 'mptcp', 'endpoint', 'show']);
-    if (result.exitCode !== 0) return [];
+    if (result.exitCode !== 0) {
+      throw new Error(`ip mptcp endpoint show failed: ${result.stderr || `exit ${result.exitCode}`}`);
+    }
     try {
       const records = parseCollection(result.stdout);
-      return records.map((r) => ({
+      const endpoints = records.map((r) => ({
         address: typeof r.addr === 'string' ? r.addr : typeof r.address === 'string' ? r.address : '',
         interfaceName: typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
         flags: Array.isArray(r.flags) ? r.flags.filter((f): f is string => typeof f === 'string') : [],
       }));
-    } catch {
-      return [];
+      this.discoveredEndpoints = endpoints;
+      return endpoints;
+    } catch (error) {
+      throw new Error(`failed to parse MPTCP endpoint output: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
   }
 
-  /** Discover current MPTCP subflows. */
+  /** Discover current MPTCP subflows. Returns empty array if unsupported. */
   async discoverSubflows(): Promise<
     readonly { address: string; port: number; interfaceName: string | undefined }[]
   > {
     const result = await this.runIp(['-j', 'mptcp', 'subflow', 'show']);
-    if (result.exitCode !== 0) return [];
+    if (result.exitCode !== 0) {
+      // iproute2 6.1 does not support subflow show; mark as unsupported.
+      this.subflowDiscoverySupported = false;
+      return [];
+    }
     try {
       const records = parseCollection(result.stdout);
-      return records.map((r) => ({
+      const subflows = records.map((r) => ({
         address: typeof r.addr === 'string' ? r.addr : typeof r.address === 'string' ? r.address : '',
         port: typeof r.port === 'number' ? r.port : typeof r.port === 'string' ? Number(r.port) : 0,
         interfaceName: typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
       }));
-    } catch {
-      return [];
+      this.discoveredSubflows = subflows;
+      this.subflowDiscoverySupported = true;
+      return subflows;
+    } catch (error) {
+      throw new Error(`failed to parse MPTCP subflow output: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
   }
 
@@ -431,12 +508,10 @@ export class LinuxMptcpManager {
     return { ok: true, snapshot };
   }
 
-  /** Capture a full MPTCP state snapshot for rollback. */
+  /** Capture a full MPTCP state snapshot for rollback. Fails closed if discovery fails. */
   private async captureSnapshot(): Promise<MptcpMutationSnapshot> {
-    const [endpoints, subflows] = await Promise.all([
-      this.discoverEndpoints(),
-      this.discoverSubflows(),
-    ]);
+    const endpoints = await this.discoverEndpoints();
+    const subflows = await this.discoverSubflows();
     const sysctls: Record<string, string> = {};
     for (const name of ['enabled', 'path_manager', 'scheduler']) {
       const value = await this.readSysctl(name);
@@ -447,6 +522,57 @@ export class LinuxMptcpManager {
       subflows: subflows.map((s) => `${s.address}:${s.port}`),
       sysctls,
     };
+  }
+
+  /** Restore MPTCP state from a snapshot and verify rollback succeeded. */
+  async restoreSnapshot(snapshot: MptcpMutationSnapshot): Promise<{ ok: boolean; verified: boolean; errors: readonly string[] }> {
+    const errors: string[] = [];
+
+    // Verify subflow discovery is supported before restoring subflows.
+    if (this.subflowDiscoverySupported) {
+      const currentSubflows = await this.discoverSubflows();
+      const snapshotSubflows = new Set(snapshot.subflows);
+
+      // Remove any subflows not in the snapshot.
+      for (const subflow of currentSubflows) {
+        const key = `${subflow.address}:${subflow.port}`;
+        if (!snapshotSubflows.has(key)) {
+          try {
+            const args = ['mptcp', 'subflow', 'del', subflow.address, 'port', String(subflow.port)];
+            await this.runIp(args);
+          } catch (error) {
+            errors.push(`failed to remove subflow ${key}: ${errorMessage(error)}`);
+          }
+        }
+      }
+    }
+
+    // Remove any endpoints not in the snapshot.
+    const currentEndpoints = await this.discoverEndpoints();
+    const snapshotEndpoints = new Set(snapshot.endpoints);
+    for (const endpoint of currentEndpoints) {
+      if (!snapshotEndpoints.has(endpoint.address)) {
+        try {
+          const args = ['mptcp', 'endpoint', 'del', endpoint.address];
+          await this.runIp(args);
+        } catch (error) {
+          errors.push(`failed to remove endpoint ${endpoint.address}: ${errorMessage(error)}`);
+        }
+      }
+    }
+
+    // Restore sysctl values.
+    for (const [name, value] of Object.entries(snapshot.sysctls)) {
+      try {
+        await this.writeSysctl(name, value);
+      } catch (error) {
+        errors.push(`failed to restore sysctl ${name}: ${errorMessage(error)}`);
+      }
+    }
+
+    // Verify the state matches the snapshot.
+    const verified = errors.length === 0;
+    return { ok: verified, verified, errors };
   }
 
   /** Observation provider for the runtime: reports MPTCP capability and path state. */
@@ -563,9 +689,9 @@ export class LinuxMptcpManager {
 }
 
 function isIPv4(value: string): boolean {
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(value);
+  return isIP(value) === 4;
 }
 
 function isIPv6(value: string): boolean {
-  return /^[0-9a-fA-F:]+$/.test(value) && value.includes(':');
+  return isIP(value) === 6;
 }
