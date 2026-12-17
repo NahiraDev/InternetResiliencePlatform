@@ -326,6 +326,7 @@ export interface GatewayPlaneStatus {
     readonly reachable: boolean;
     readonly checkedAt: string;
     readonly reason?: string;
+    readonly throughputBps?: number;
   };
   readonly unaddressableSources: Readonly<Record<string, string>>;
   /**
@@ -1865,6 +1866,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       ...(application.routePlan ? { routePlanId: application.routePlan.id } : {}),
       ...(application.destination ? { destination: application.destination.value } : {}),
       ...(outcome.latencyMs === undefined ? {} : { latencyMs: outcome.latencyMs }),
+      ...(outcome.throughputBps === undefined ? {} : { throughputBps: outcome.throughputBps }),
       ...(outcome.service ? { service: outcome.service } : {}),
     };
   }
@@ -2329,6 +2331,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       reachable: outcome.status === 'reachable',
       checkedAt: nowIso(),
       ...(outcome.reason ? { reason: outcome.reason } : {}),
+      ...(outcome.throughputBps === undefined ? {} : { throughputBps: outcome.throughputBps }),
     };
   }
 

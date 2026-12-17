@@ -144,6 +144,7 @@ describe('two enrolled gateways over real WireGuard tunnels', () => {
       const gatewaySelection = createLinuxGatewaySelectionPlane(plane.connectivity, {
         enrolled: integration,
         destination: { kind: 'ip', value: DESTINATION, family: 'ipv4', port: DESTINATION_PORT },
+        destinationTransferBytes: 262144,
         routing: plane.routing,
         stateDirectory,
       });
@@ -159,6 +160,9 @@ describe('two enrolled gateways over real WireGuard tunnels', () => {
 
       const receipt = await gatewaySelection!.apply(firstGatewayId);
       expect(receipt.egressVerified).toBe(true);
+      // Measured throughput: the full bounded transfer echoed back through the tunnel.
+      expect(receipt.throughputBps).toBeGreaterThan(0);
+      console.log(`[two-gateway] throughput_bps=${receipt.throughputBps} via=${firstGatewayId}`);
 
       // Egress proof at the selected gateway's peer, and only there.
       expect(await labFast.observedPeerAddresses()).toContain(firstLab.clientTunnelAddress);
@@ -178,6 +182,7 @@ describe('two enrolled gateways over real WireGuard tunnels', () => {
         `[two-gateway] switch_ms=${switchMs} from=${firstGatewayId} to=${secondGatewayId}`,
       );
       expect(receiptSecond.egressVerified).toBe(true);
+      expect(receiptSecond.throughputBps).toBeGreaterThan(0);
       expect(switchMs).toBeLessThan(120_000);
 
       // Traffic now verifiably exits through the second gateway.

@@ -40,25 +40,56 @@ const MAX_PROBE_TIMEOUT_MS = 30_000;
 const PROBE_PROCESS_SLACK_MS = 3_000;
 const NETNS_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 
+/** Upper bound for an opt-in throughput transfer in one probe. */
+export const MAX_PROBE_TRANSFER_BYTES = 16 * 1024 * 1024;
+
 /**
- * Fixed probe program executed by the child `node` process. It receives `host port timeoutMs` as
- * argv, makes one TCP connection and prints exactly one JSON line describing the outcome. It is a
- * constant: no caller-controlled text is ever interpolated into it.
+ * Fixed probe program executed by the child `node` process. It receives
+ * `host port timeoutMs transferBytes` as argv, makes one TCP connection and prints exactly one
+ * JSON line describing the outcome. It is a constant: no caller-controlled text is ever
+ * interpolated into it. With `transferBytes > 0` it additionally writes that many bytes and
+ * counts what returns before EOF/idle-timeout; `latencyMs` stays the connect latency and
+ * `throughputBps` is reported only when bytes actually returned.
  */
 export const TCP_PROBE_SCRIPT = [
   "const net = require('node:net');",
-  'const [host, port, timeoutMs] = process.argv.slice(1);',
+  'const [host, port, timeoutMs, transferBytesArg] = process.argv.slice(1);',
+  'const transferBytes = Number(transferBytesArg || 0);',
   'const started = process.hrtime.bigint();',
+  'let connectLatencyMs;',
+  'let sentBytes = 0;',
+  'let receivedBytes = 0;',
+  'let settled = false;',
   'const finish = (outcome, code) => {',
-  '  const latencyMs = Number(process.hrtime.bigint() - started) / 1e6;',
-  "  process.stdout.write(JSON.stringify({ outcome, code, latencyMs }) + '\\n');",
+  '  if (settled) return; settled = true;',
+  '  try { socket.destroy(); } catch { /* already closed */ }',
+  '  const now = process.hrtime.bigint();',
+  '  const latencyMs = connectLatencyMs !== undefined ? connectLatencyMs : Number(now - started) / 1e6;',
+  '  const transferMs = connectLatencyMs !== undefined ? Number(now - started) / 1e6 - connectLatencyMs : 0;',
+  '  const throughputBps = transferBytes > 0 && receivedBytes > 0 && transferMs > 0 ? Math.round((receivedBytes * 8) / (transferMs / 1000)) : undefined;',
+  "  process.stdout.write(JSON.stringify({ outcome, code, latencyMs, ...(transferBytes > 0 ? { sentBytes, receivedBytes } : {}), ...(throughputBps !== undefined ? { throughputBps } : {}) }) + '\\n');",
   '  process.exit(0);',
   '};',
   'const socket = net.connect({ host, port: Number(port) });',
   'socket.setTimeout(Number(timeoutMs));',
-  "socket.once('connect', () => finish('connected'));",
-  "socket.once('timeout', () => finish('timeout', 'ETIMEDOUT'));",
+  "socket.once('connect', () => {",
+  '  connectLatencyMs = Number(process.hrtime.bigint() - started) / 1e6;',
+  "  if (!(transferBytes > 0)) return finish('connected');",
+  "  socket.on('data', (chunk) => { receivedBytes += chunk.length; if (receivedBytes >= transferBytes) finish('connected'); });",
+  "  socket.once('end', () => finish('connected'));",
+  '  const payload = Buffer.alloc(Math.min(transferBytes, 65536), 0x61);',
+  '  let remaining = transferBytes;',
+  '  const pump = () => {',
+  '    if (settled || remaining <= 0) return;',
+  '    const slice = remaining < payload.length ? payload.subarray(0, remaining) : payload;',
+  '    remaining -= slice.length;',
+  '    socket.write(slice, () => { sentBytes += slice.length; pump(); });',
+  '  };',
+  '  pump();',
+  '});',
+  "socket.once('timeout', () => (connectLatencyMs !== undefined ? finish('connected') : finish('timeout', 'ETIMEDOUT')));",
   "socket.once('error', (error) => {",
+  "  if (connectLatencyMs !== undefined) return finish('connected');",
   '  const code = error && error.code;',
   "  if (code === 'ECONNREFUSED') return finish('refused', code);",
   "  if (code === 'ENETUNREACH' || code === 'EHOSTUNREACH' || code === 'ENETDOWN')",
@@ -115,6 +146,12 @@ export interface TcpProbeResult {
   /** errno-style code from the connection attempt, or the cause when `unavailable`. */
   readonly code?: string;
   readonly detail?: string;
+  /** Bytes the bounded transfer wrote (only when a transfer was requested). */
+  readonly sentBytes?: number;
+  /** Bytes that actually returned before EOF/idle-timeout (only when requested). */
+  readonly receivedBytes?: number;
+  /** Measured round-trip throughput in bits/sec; absent when nothing returned. */
+  readonly throughputBps?: number;
 }
 
 /** Result of running one external command; never throws. */
@@ -185,6 +222,13 @@ export interface LinuxDestinationProbeOptions {
   readonly interfaceName?: string;
   /** Path of the Perl binary used for an interface-bound probe. Default `perl`. */
   readonly perlBinary?: string;
+  /**
+   * Opt-in bounded transfer measured after connect (bytes written; returned bytes may be
+   * fewer). Only meaningful against a cooperating echo endpoint — against ordinary
+   * services the peer returns nothing and no throughput is reported. Default 0 (connect only).
+   * Unsupported together with `interfaceName` (the bound Perl probe is connect-only).
+   */
+  readonly transferBytes?: number;
 }
 
 function assertValidPort(port: number, label: string): void {
@@ -209,6 +253,16 @@ export class LinuxTcpDestinationProbe {
 
   constructor(private readonly options: LinuxDestinationProbeOptions) {
     assertValidPort(options.port, 'probe port');
+    if (
+      options.transferBytes !== undefined &&
+      (!Number.isInteger(options.transferBytes) ||
+        options.transferBytes < 0 ||
+        options.transferBytes > MAX_PROBE_TRANSFER_BYTES)
+    ) {
+      throw new RangeError(
+        `probe transferBytes must be an integer between 0 and ${MAX_PROBE_TRANSFER_BYTES}, received ${String(options.transferBytes)}`,
+      );
+    }
     if (options.netns !== undefined && !NETNS_NAME_PATTERN.test(options.netns)) {
       throw new RangeError(`invalid network namespace name '${options.netns}'`);
     }
@@ -245,7 +299,18 @@ export class LinuxTcpDestinationProbe {
       };
     }
 
+    const transferBytes = this.options.transferBytes ?? 0;
     const bound = this.options.interfaceName;
+    if (bound !== undefined && transferBytes > 0) {
+      return {
+        ...base,
+        outcome: 'unavailable',
+        latencyMs: 0,
+        code: 'UNSUPPORTED_TRANSFER',
+        detail:
+          'throughput transfer is measured by the route-bound probe only; the interface-bound probe is connect-only',
+      };
+    }
     if (bound !== undefined && isIP(host) !== 4) {
       return {
         ...base,
@@ -259,15 +324,24 @@ export class LinuxTcpDestinationProbe {
     const probeArgs =
       bound !== undefined
         ? ['-e', BOUND_TCP_PROBE_SCRIPT, host, String(port), String(this.timeoutMs), bound]
-        : ['-e', TCP_PROBE_SCRIPT, host, String(port), String(this.timeoutMs)];
+        : [
+            '-e',
+            TCP_PROBE_SCRIPT,
+            host,
+            String(port),
+            String(this.timeoutMs),
+            String(transferBytes),
+          ];
     const [file, args] =
       this.options.netns !== undefined
         ? (['ip', ['netns', 'exec', this.options.netns, binary, ...probeArgs]] as const)
         : ([binary, probeArgs] as const);
 
     const started = Date.now();
+    const transferAllowanceMs =
+      transferBytes > 0 ? 5000 + Math.ceil(transferBytes / (1024 * 1024)) * 2000 : 0;
     const result = await this.runner.run(file, args, {
-      timeoutMs: this.timeoutMs + PROBE_PROCESS_SLACK_MS,
+      timeoutMs: this.timeoutMs + PROBE_PROCESS_SLACK_MS + transferAllowanceMs,
     });
     const elapsedMs = Date.now() - started;
 
@@ -307,7 +381,14 @@ export class LinuxTcpDestinationProbe {
     }
 
     try {
-      const parsed = JSON.parse(line) as { outcome?: unknown; code?: unknown; latencyMs?: unknown };
+      const parsed = JSON.parse(line) as {
+        outcome?: unknown;
+        code?: unknown;
+        latencyMs?: unknown;
+        sentBytes?: unknown;
+        receivedBytes?: unknown;
+        throughputBps?: unknown;
+      };
       const outcome = parsed.outcome;
       if (
         outcome !== 'connected' &&
@@ -318,11 +399,19 @@ export class LinuxTcpDestinationProbe {
       ) {
         throw new Error(`unexpected probe outcome '${String(outcome)}'`);
       }
+      const measured = (value: unknown): number | undefined =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+      const sentBytes = measured(parsed.sentBytes);
+      const receivedBytes = measured(parsed.receivedBytes);
+      const throughputBps = measured(parsed.throughputBps);
       return {
         ...base,
         outcome,
         latencyMs: typeof parsed.latencyMs === 'number' ? parsed.latencyMs : elapsedMs,
         ...(typeof parsed.code === 'string' ? { code: parsed.code } : {}),
+        ...(sentBytes !== undefined ? { sentBytes } : {}),
+        ...(receivedBytes !== undefined ? { receivedBytes } : {}),
+        ...(throughputBps !== undefined ? { throughputBps } : {}),
       };
     } catch (error) {
       return {
@@ -364,7 +453,12 @@ export class LinuxTcpDestinationProbe {
     const target = `${result.host}:${result.port}`;
     switch (result.outcome) {
       case 'connected':
-        return { status: 'reachable', latencyMs: result.latencyMs, service: target };
+        return {
+          status: 'reachable',
+          latencyMs: result.latencyMs,
+          service: target,
+          ...(result.throughputBps === undefined ? {} : { throughputBps: result.throughputBps }),
+        };
       case 'refused':
         return {
           status: 'degraded',

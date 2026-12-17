@@ -205,12 +205,35 @@ export const createProgram = (): Command => {
     const enrollmentError = status.enrollment?.error ?? null;
     const valid =
       status.configured === true && configurationErrors.length === 0 && enrollmentError === null;
+    const gateways = status.selection?.gateways ?? [];
+    const missing: string[] = [];
+    if (status.requested !== true) {
+      missing.push(
+        'gateway selection is not requested: set IRP_GATEWAY_SELECTION_ENABLED=1 and IRP_GATEWAY_ENROLLMENT_FILE=<absolute path> in /etc/irp/irp.env, plus IRP_GATEWAY_DESTINATION_HOST/PORT',
+      );
+    }
+    if (enrollmentError !== null) {
+      missing.push(
+        `enrollment file problem: ${enrollmentError} (see /etc/irp/gateways.json.example)`,
+      );
+    }
+    if (status.configured === true && gateways.length === 0) {
+      missing.push(
+        'no enrolled gateways are registered: create the enrollment file from /etc/irp/gateways.json.example (only trusted+enabled entries are selectable)',
+      );
+    }
+    if (status.requested === true && !valid) {
+      missing.push(
+        'a provisioned client WireGuard key is required (irp-provision-wireguard-key; the unit imports credential irp-wireguard-key by default — per-gateway keys need a systemd drop-in with extra ImportCredential= lines)',
+      );
+    }
     printJson({
       valid,
       requested: status.requested ?? false,
       configured: status.configured ?? false,
       configurationErrors,
       enrollmentError,
+      missing,
       unaddressableSources: status.selection?.unaddressableSources ?? {},
       gateways: (status.selection?.gateways ?? []).map((gateway) => ({
         gatewayId: gateway['gatewayId'],

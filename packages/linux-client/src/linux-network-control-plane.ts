@@ -52,6 +52,7 @@ import {
   readLinuxGatewayEnrollmentFile,
   type LinuxEnrolledGatewayIntegration,
 } from './linux-gateway-enrollment.js';
+import { LinuxGatewayFeedIngester, type GatewayFeedConfig } from './linux-gateway-feed.js';
 import type {
   CanonicalNetworkControlPlane,
   CanonicalTunnelControlPlane,
@@ -153,6 +154,8 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly capacityEvidenceFile?: string;
     readonly entitlementFile?: string;
     readonly capacityMaxEvidenceAgeMs?: number;
+    /** Bounded transfer measured through the tunnel during destination verification. */
+    readonly destinationTransferBytes?: number;
     /**
      * Enrolled gateways: either a prebuilt integration, or a host-held enrollment
      * file this composition reads (startup snapshot, re-read on every synchronize).
@@ -160,6 +163,8 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly enrolled?: LinuxEnrolledGatewayIntegration;
     readonly enrollmentFile?: string;
     readonly enrollmentDependencies?: LinuxWireGuardIntegrationDependencies;
+    /** Authenticated gateway feed ingested into the enrollment file (requires enrollmentFile after startup snapshot). */
+    readonly gatewayFeed?: GatewayFeedConfig;
   };
 }
 
@@ -174,6 +179,8 @@ export interface LinuxNetworkControlPlane {
   readonly wireGuard?: LinuxWireGuardIntegration;
   /** The enrolled-gateway integration, when gateways come from enrollment. */
   readonly enrolledGateways?: LinuxEnrolledGatewayIntegration;
+  /** The authenticated gateway-feed ingester, when a feed is configured. */
+  readonly gatewayFeedIngester?: LinuxGatewayFeedIngester;
   /** Uplink failover, when configured. */
   readonly uplinkFailover?: LinuxUplinkFailover;
   /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
@@ -278,13 +285,26 @@ export function createLinuxNetworkControlPlane(
 
   if (options.gatewaySelection?.enrolled && options.gatewaySelection?.enrollmentFile)
     throw new Error('gateway enrollment must be supplied either prebuilt or as a file, not both');
+  const feedIngester =
+    options.gatewaySelection?.gatewayFeed && options.gatewaySelection?.enrollmentFile
+      ? new LinuxGatewayFeedIngester(
+          options.gatewaySelection.enrollmentFile,
+          options.gatewaySelection.gatewayFeed,
+        )
+      : undefined;
+  if (options.gatewaySelection?.gatewayFeed && !options.gatewaySelection?.enrollmentFile)
+    throw new Error('gateway feed requires an enrollment file to ingest into');
   const enrolledGateways: LinuxEnrolledGatewayIntegration | undefined =
     options.gatewaySelection?.enrolled ??
     (options.gatewaySelection?.enrollmentFile
       ? createLinuxEnrolledGatewayIntegration(
           readLinuxGatewayEnrollmentFile(options.gatewaySelection.enrollmentFile),
           options.gatewaySelection.enrollmentDependencies ?? {},
-          new FileLinuxGatewayEnrollmentSource(options.gatewaySelection.enrollmentFile),
+          new FileLinuxGatewayEnrollmentSource(
+            options.gatewaySelection.enrollmentFile,
+            feedIngester ? () => feedIngester.maybeRefresh() : undefined,
+          ),
+          feedIngester,
         )
       : undefined);
   const wireGuard = options.wireGuard ?? options.gatewaySelection?.tunnel;
@@ -401,6 +421,9 @@ export function createLinuxNetworkControlPlane(
           ...(options.gatewaySelection.capacityMaxEvidenceAgeMs === undefined
             ? {}
             : { capacityMaxEvidenceAgeMs: options.gatewaySelection.capacityMaxEvidenceAgeMs }),
+          ...(options.gatewaySelection.destinationTransferBytes === undefined
+            ? {}
+            : { destinationTransferBytes: options.gatewaySelection.destinationTransferBytes }),
           routing,
           ...(netns ? { netns } : {}),
           ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),
@@ -521,6 +544,7 @@ export function createLinuxNetworkControlPlane(
     principal: NETWORK_ROUTE_PRINCIPAL,
     ...(wireGuard ? { wireGuard } : {}),
     ...(enrolledGateways ? { enrolledGateways } : {}),
+    ...(feedIngester ? { gatewayFeedIngester: feedIngester } : {}),
     ...(uplinkFailover ? { uplinkFailover } : {}),
     ...(gatewayPlane ? { gatewayPlane } : {}),
     mptcp,

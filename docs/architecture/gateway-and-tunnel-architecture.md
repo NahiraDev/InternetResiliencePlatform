@@ -211,7 +211,7 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 
 In gateway mode only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel. Uplink failover is a separate, mutually exclusive mode that does change the default route.
 
-Other limits: the pre-selection probe is transport evidence only; a destination that stays unreachable is retried every cycle; a short destination outage after commit causes teardown and re-establishment; a gateway mutation that cannot be proven undone is reported as failed and the runtime stays failed until restart; if the runtime's own check fails just after commit, the cycle is `degraded`, the committed gateway stays, and a later cycle replaces it if the destination is still unreachable.
+Other limits: the pre-selection probe is transport evidence only (underlay route plus a bound ICMP ping measuring endpoint latency/loss when `ping` is present; ICMP loss scores a gateway down but never excludes it, since the UDP handshake is proven only at establishment); a destination that stays unreachable is retried every cycle; a short destination outage after commit causes teardown and re-establishment; a gateway mutation that cannot be proven undone is reported as failed and the runtime stays failed until restart; if the runtime's own check fails just after commit, the cycle is `degraded`, the committed gateway stays, and a later cycle replaces it if the destination is still unreachable.
 
 ### Test evidence (2026-11-30, Ubuntu 24.04 container, root)
 

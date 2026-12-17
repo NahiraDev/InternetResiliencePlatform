@@ -772,6 +772,7 @@ export {
 export * from './linux-uplink-failover.js';
 export * from './linux-gateway-selection.js';
 export * from './linux-gateway-enrollment.js';
+export * from './linux-gateway-feed.js';
 export * from './linux-host-detection.js';
 export * from './linux-entitlement.js';
 
