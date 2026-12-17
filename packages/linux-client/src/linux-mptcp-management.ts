@@ -176,8 +176,6 @@ export class LinuxMptcpManager {
   ) => Promise<CommandResult>;
   private readonly sysctlReader: ((name: string) => Promise<string>) | undefined;
   private irpOwned = false;
-  private discoveredEndpoints: readonly { address: string; interfaceName: string | undefined; flags: readonly string[] }[] = [];
-  private discoveredSubflows: readonly { address: string; port: number; interfaceName: string | undefined }[] = [];
   private subflowDiscoverySupported: boolean = true;
 
   constructor(options?: {
@@ -350,7 +348,6 @@ export class LinuxMptcpManager {
         interfaceName: typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
         flags: Array.isArray(r.flags) ? r.flags.filter((f): f is string => typeof f === 'string') : [],
       }));
-      this.discoveredEndpoints = endpoints;
       return endpoints;
     } catch (error) {
       throw new Error(`failed to parse MPTCP endpoint output: ${error instanceof Error ? error.message : 'unknown error'}`);
@@ -374,7 +371,6 @@ export class LinuxMptcpManager {
         port: typeof r.port === 'number' ? r.port : typeof r.port === 'string' ? Number(r.port) : 0,
         interfaceName: typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
       }));
-      this.discoveredSubflows = subflows;
       this.subflowDiscoverySupported = true;
       return subflows;
     } catch (error) {
@@ -524,44 +520,58 @@ export class LinuxMptcpManager {
     };
   }
 
-  /** Restore MPTCP state from a snapshot and verify rollback succeeded. */
-  async restoreSnapshot(snapshot: MptcpMutationSnapshot): Promise<{ ok: boolean; verified: boolean; errors: readonly string[] }> {
+  /**
+   * Restore MPTCP state from a pre-mutation snapshot, then verify the restored state
+   * by re-discovering it and comparing against the snapshot. Never throws for a failed
+   * restore: the outcome is returned so callers can escalate honestly.
+   */
+  async restoreSnapshot(
+    snapshot: MptcpMutationSnapshot,
+  ): Promise<{ ok: boolean; verified: boolean; errors: readonly string[]; warnings: readonly string[] }> {
     const errors: string[] = [];
+    const warnings: string[] = [];
 
-    // Verify subflow discovery is supported before restoring subflows.
+    // Undo subflows created after the snapshot. Only possible when this host can
+    // enumerate subflows at all; otherwise the state is reported as unverifiable.
     if (this.subflowDiscoverySupported) {
-      const currentSubflows = await this.discoverSubflows();
+      let currentSubflows: readonly { address: string; port: number }[];
+      try {
+        currentSubflows = await this.discoverSubflows();
+      } catch (error) {
+        currentSubflows = [];
+        errors.push(`subflow discovery failed during rollback: ${errorMessage(error)}`);
+      }
       const snapshotSubflows = new Set(snapshot.subflows);
-
-      // Remove any subflows not in the snapshot.
       for (const subflow of currentSubflows) {
         const key = `${subflow.address}:${subflow.port}`;
-        if (!snapshotSubflows.has(key)) {
-          try {
-            const args = ['mptcp', 'subflow', 'del', subflow.address, 'port', String(subflow.port)];
-            await this.runIp(args);
-          } catch (error) {
-            errors.push(`failed to remove subflow ${key}: ${errorMessage(error)}`);
-          }
+        if (snapshotSubflows.has(key)) continue;
+        const result = await this.runIp(['mptcp', 'subflow', 'del', subflow.address, 'port', String(subflow.port)]);
+        if (result.exitCode !== 0) {
+          errors.push(`failed to remove subflow ${key}: ${result.stderr || `exit ${result.exitCode}`}`);
         }
       }
+    } else {
+      warnings.push('subflow discovery is unsupported on this host; subflow state was not verified during rollback');
     }
 
-    // Remove any endpoints not in the snapshot.
-    const currentEndpoints = await this.discoverEndpoints();
+    // Undo endpoints created after the snapshot.
+    let currentEndpoints: readonly { address: string }[];
+    try {
+      currentEndpoints = await this.discoverEndpoints();
+    } catch (error) {
+      currentEndpoints = [];
+      errors.push(`endpoint discovery failed during rollback: ${errorMessage(error)}`);
+    }
     const snapshotEndpoints = new Set(snapshot.endpoints);
     for (const endpoint of currentEndpoints) {
-      if (!snapshotEndpoints.has(endpoint.address)) {
-        try {
-          const args = ['mptcp', 'endpoint', 'del', endpoint.address];
-          await this.runIp(args);
-        } catch (error) {
-          errors.push(`failed to remove endpoint ${endpoint.address}: ${errorMessage(error)}`);
-        }
+      if (snapshotEndpoints.has(endpoint.address)) continue;
+      const result = await this.runIp(['mptcp', 'endpoint', 'del', endpoint.address]);
+      if (result.exitCode !== 0) {
+        errors.push(`failed to remove endpoint ${endpoint.address}: ${result.stderr || `exit ${result.exitCode}`}`);
       }
     }
 
-    // Restore sysctl values.
+    // Restore sysctl values captured before the mutation.
     for (const [name, value] of Object.entries(snapshot.sysctls)) {
       try {
         await this.writeSysctl(name, value);
@@ -570,9 +580,50 @@ export class LinuxMptcpManager {
       }
     }
 
-    // Verify the state matches the snapshot.
+    // Verify the restored state matches the snapshot by re-discovering it.
+    try {
+      const restoredEndpoints = (await this.discoverEndpoints()).map((e) => e.address).sort();
+      const expectedEndpoints = [...snapshot.endpoints].sort();
+      const endpointsMatch =
+        restoredEndpoints.length === expectedEndpoints.length &&
+        restoredEndpoints.every((address, index) => address === expectedEndpoints[index]);
+      if (!endpointsMatch) {
+        errors.push(
+          `endpoint state after rollback (${restoredEndpoints.join(', ') || 'none'}) does not match the pre-mutation snapshot (${expectedEndpoints.join(', ') || 'none'})`,
+        );
+      }
+    } catch (error) {
+      errors.push(`endpoint verification failed after rollback: ${errorMessage(error)}`);
+    }
+
+    if (this.subflowDiscoverySupported) {
+      try {
+        const restoredSubflows = (await this.discoverSubflows())
+          .map((s) => `${s.address}:${s.port}`)
+          .sort();
+        const expectedSubflows = [...snapshot.subflows].sort();
+        const subflowsMatch =
+          restoredSubflows.length === expectedSubflows.length &&
+          restoredSubflows.every((subflow, index) => subflow === expectedSubflows[index]);
+        if (!subflowsMatch) {
+          errors.push(
+            `subflow state after rollback (${restoredSubflows.join(', ') || 'none'}) does not match the pre-mutation snapshot (${expectedSubflows.join(', ') || 'none'})`,
+          );
+        }
+      } catch (error) {
+        errors.push(`subflow verification failed after rollback: ${errorMessage(error)}`);
+      }
+    }
+
+    for (const [name, value] of Object.entries(snapshot.sysctls)) {
+      const current = await this.readSysctl(name);
+      if (current !== undefined && current !== value) {
+        errors.push(`sysctl ${name} is '${current}' after rollback, expected '${value}'`);
+      }
+    }
+
     const verified = errors.length === 0;
-    return { ok: verified, verified, errors };
+    return { ok: verified, verified, errors, warnings };
   }
 
   /** Observation provider for the runtime: reports MPTCP capability and path state. */
@@ -649,15 +700,18 @@ export class LinuxMptcpManager {
           createdAt: collectedAt,
           correlationId: context.correlationId,
           source: 'linux-mptcp-management',
-          metadata: { subflowCount: subflows.length },
+          metadata: {
+            subflowCount: subflows.length,
+            discovery: this.subflowDiscoverySupported ? 'supported' : 'unsupported',
+          },
           category: 'network',
           metric: 'mptcp_subflow_count',
           value: subflows.length,
           timestamp: collectedAt,
           freshnessMs: 0,
           confidence: 0.95,
-          severity: 'info',
-          status: 'healthy',
+          severity: this.subflowDiscoverySupported ? 'info' : 'warning',
+          status: this.subflowDiscoverySupported ? 'healthy' : 'degraded',
         });
       } catch (error) {
         observations.push({
