@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "e1b8b63a8d5b4727335d6a9974a52bff8ca81302d7e3989661aa40916fb84909",
+  "generatedAt": "219375ea0e2bae221e18ac7ce54e5add178fc71780b385b5d3b586a77862ccc9",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
@@ -90,6 +90,10 @@
     },
     {
       "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.ts"
+    },
+    {
+      "marker": "postcondition-check",
       "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts"
     },
     {
@@ -148,7 +152,7 @@
   "summary": {
     "entrypoints": 2,
     "mutationSites": 6,
-    "verificationSites": 25,
+    "verificationSites": 26,
     "everyEntrypointComposesCanonically": true,
     "noDirectRuntimeConstruction": true
   }

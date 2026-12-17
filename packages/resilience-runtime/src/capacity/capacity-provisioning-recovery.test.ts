@@ -310,7 +310,7 @@ describe('CapacityProvisioningService idempotency and tenant/plan ambiguity', ()
         durationDays: 1,
         correlationId: 'corr-interrupted',
       }),
-    ).rejects.toThrow(/interrupted session .* RESERVED/);
+    ).rejects.toThrow(/no plan-issued entitlement exists/);
   });
 
   it('reports ambiguity instead of choosing an arbitrary non-terminal session', async () => {
@@ -336,7 +336,7 @@ describe('CapacityProvisioningService idempotency and tenant/plan ambiguity', ()
     } as unknown as CapacityProvisioningDependencies);
 
     await expect(service.getSessionByTenantAndPlan('tenant-1', 'plan-1')).rejects.toThrow(
-      /match 2 non-terminal sessions/,
+      /multiple active provisioning sessions/,
     );
   });
 });
