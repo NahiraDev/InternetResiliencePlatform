@@ -287,11 +287,16 @@ describe('CapacityProvisioningService interrupted-session reconciliation', () =>
 describe('CapacityProvisioningService idempotency and tenant/plan ambiguity', () => {
   it('rejects a retry whose correlation id belongs to an interrupted session', async () => {
     const sessionStore = new InMemoryProvisioningSessionStore();
-    await sessionStore.put(session({ state: 'RESERVED', correlationId: 'corr-interrupted' }));
+    const reserved = session({ state: 'RESERVED', correlationId: 'corr-interrupted' });
+    await sessionStore.put(reserved);
+    const entitlementStore = new InMemoryEntitlementStore();
+    await entitlementStore.put(reserved.entitlement!);
+    const allocationStore = new InMemoryAllocationStore();
+    await allocationStore.put(reserved.allocation!);
     const service = new CapacityProvisioningService({
       sessionStore,
-      entitlementStore: new InMemoryEntitlementStore(),
-      allocationStore: new InMemoryAllocationStore(),
+      entitlementStore,
+      allocationStore,
       usageLedgerStore: new InMemoryUsageLedgerStore(),
       adapters: new Map(),
       establishTunnel: async () => ({ success: false, tunnelId: '' }),
@@ -302,6 +307,7 @@ describe('CapacityProvisioningService idempotency and tenant/plan ambiguity', ()
       generateFencingToken: () => 'fence-1',
     } as unknown as CapacityProvisioningDependencies);
 
+    // The interrupted RESERVED session is reconciled (rolled back) before the retry is rejected.
     await expect(
       service.provision({
         tenantId: 'tenant-1',
@@ -310,7 +316,16 @@ describe('CapacityProvisioningService idempotency and tenant/plan ambiguity', ()
         durationDays: 1,
         correlationId: 'corr-interrupted',
       }),
-    ).rejects.toThrow(/no plan-issued entitlement exists/);
+    ).rejects.toThrow();
+
+    // The original session is terminal with a successful rollback — not left non-terminal.
+    const stored = await sessionStore.get(reserved.sessionId);
+    expect(stored?.state).toBe('RELEASED');
+    expect(stored?.rollbackResult?.success).toBe(true);
+
+    // The allocation was released, not leaked.
+    const allocation = await allocationStore.get(reserved.allocation!.allocationId);
+    expect(allocation?.status).toBe('released');
   });
 
   it('reports ambiguity instead of choosing an arbitrary non-terminal session', async () => {

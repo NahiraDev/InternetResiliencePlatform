@@ -2548,7 +2548,14 @@ export class InMemoryUsageLedgerStore implements UsageLedgerStore {
   }
 
   async getTotalUsage(allocationId: string): Promise<{ bytesIn: number; bytesOut: number }> {
-    return { ...(this.allocations.get(allocationId)?.total ?? { bytesIn: 0, bytesOut: 0 }) };
+    const entries = this.ledger.get(allocationId) ?? [];
+    return entries.reduce(
+      (acc, entry) => ({
+        bytesIn: acc.bytesIn + entry.bytesIn,
+        bytesOut: acc.bytesOut + entry.bytesOut,
+      }),
+      { bytesIn: 0, bytesOut: 0 },
+    );
   }
 
   async getMeteredUsageForEntitlement(entitlementId: string): Promise<number> {
