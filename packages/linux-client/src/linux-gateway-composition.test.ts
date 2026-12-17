@@ -68,6 +68,7 @@ describe('Linux gateway composition', () => {
     expect(composed.controlPlane.tunnel?.configured).toBe(true);
     expect(composed.observationProviders.map((p) => p.id)).toEqual([
       'linux-mptcp',
+      'linux-mptcp-management',
       'linux-gateway-egress',
     ]);
     expect(composed.mptcp.id).toBe('linux-mptcp');

@@ -33,6 +33,8 @@ import {
 import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
 import { LinuxUplinkFailover, type LinuxUplinkFailoverOptions } from './linux-uplink-failover.js';
 import { LinuxUplinkFailoverIPv6, type LinuxUplinkFailoverIPv6Options } from './linux-uplink-failover-ipv6.js';
+import { LinuxMptcpManager } from './linux-mptcp-management.js';
+import { createMptcpContract } from './linux-mptcp-contract.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import {
   createLinuxGatewaySelectionPlane,
@@ -191,6 +193,10 @@ export interface LinuxNetworkControlPlane {
   readonly gatewayFeedIngester?: LinuxGatewayFeedIngester;
   /** Uplink failover, when configured. */
   readonly uplinkFailover?: LinuxUplinkFailover;
+  /** IPv6 uplink failover, when configured. */
+  readonly uplinkFailoverIPv6?: LinuxUplinkFailoverIPv6;
+  /** MPTCP manager for active MPTCP endpoint/subflow/sysctl management. */
+  readonly mptcpManager: LinuxMptcpManager;
   /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
   readonly gatewayPlane?: GatewayRegistrySelectionPlane;
   /** Read-only MPTCP kernel and endpoint diagnostics for the host network namespace. */
@@ -273,6 +279,15 @@ export function createLinuxNetworkControlPlane(
       : {}),
   });
   kernel.registerContract(routingContract);
+
+  // 1b. Register the MPTCP management contract on the kernel. All MPTCP mutations
+  // (endpoint/subflow/sysctl) go through the privileged mutation boundary via this
+  // contract; the manager enforces ownership and conflict detection.
+  const mptcpManager = new LinuxMptcpManager(
+    netns !== undefined ? { netns } : {},
+  );
+  const { contract: mptcpContract } = createMptcpContract({ manager: mptcpManager });
+  kernel.registerContract(mptcpContract);
 
   // 2. Create the routing engine with the kernel (if live mutation enabled)
   //    and a real Linux route discovery provider.
@@ -489,7 +504,7 @@ export function createLinuxNetworkControlPlane(
 
   // One owner of the tunnel lifecycle: the gateway when it exists, otherwise the handshake observer.
   const observationProviders: ObservationProvider[] =
-    (options.registerMptcp ?? process.platform === 'linux') ? [mptcp] : [];
+    (options.registerMptcp ?? process.platform === 'linux') ? [mptcp, mptcpManager.observationProvider] : [];
   if (uplinkFailover) observationProviders.push(uplinkFailover.observationProvider);
   if (uplinkFailoverIPv6) observationProviders.push(uplinkFailoverIPv6.observationProvider);
   const gatewayDestination = options.gatewaySelection?.destination;
@@ -587,6 +602,7 @@ export function createLinuxNetworkControlPlane(
     ...(uplinkFailoverIPv6 ? { uplinkFailoverIPv6 } : {}),
     ...(gatewayPlane ? { gatewayPlane } : {}),
     mptcp,
+    mptcpManager,
     observationProviders,
     recover,
   };

@@ -777,7 +777,8 @@ export * from './linux-gateway-feed.js';
 export * from './linux-host-detection.js';
 export * from './linux-entitlement.js';
 
-export * from './linux-observation-provider.js';
+export * from './linux-mptcp-management.js';
+export * from './linux-mptcp-contract.js';
 export * from './linux-wireguard.js';
 export * from './linux-provisioning.js';
 export * from './linux-host-authorization.js';
