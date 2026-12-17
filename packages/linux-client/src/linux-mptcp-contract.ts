@@ -18,6 +18,7 @@ import {
   type LinuxMptcpSubflowConfig,
   type LinuxMptcpSysctl,
   type MptcpMutationResult,
+  type MptcpMutationSnapshot,
 } from './linux-mptcp-management.js';
 
 export interface MptcpContractOptions {
@@ -111,6 +112,29 @@ export function createMptcpContract(
         execute: async () => {
           const subflows = await manager.discoverSubflows();
           return { subflows };
+        },
+      },
+      mptcpRestoreSnapshot: {
+        capability: 'network.mptcp',
+        execute: async (input: unknown) => {
+          const snapshot = input as MptcpMutationSnapshot;
+          if (
+            typeof snapshot !== 'object' ||
+            snapshot === null ||
+            !Array.isArray(snapshot.endpoints) ||
+            !Array.isArray(snapshot.subflows) ||
+            typeof snapshot.sysctls !== 'object' ||
+            snapshot.sysctls === null
+          ) {
+            throw new Error('restore requires a full MPTCP mutation snapshot');
+          }
+          const result = await manager.restoreSnapshot(snapshot);
+          if (!result.verified) {
+            throw new Error(
+              `MPTCP rollback verification failed: ${result.errors.join('; ') || 'state did not match snapshot'}`,
+            );
+          }
+          return { restored: true, verified: result.verified };
         },
       },
     },

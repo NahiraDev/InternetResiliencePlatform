@@ -730,7 +730,7 @@ export class LinuxUplinkFailoverIPv6 {
     if (!this.isIPv6DefaultDestination(destination)) return undefined;
     // Read the current kernel routes and probe through the selected IPv6 uplink rather than
     // letting the kernel pick whatever default route happens to win. Otherwise a route change
-    // that failed to install the intended path could still "verify" through the old upload.
+    // that failed to install the intended path could still "verify" through the old uplink.
     const discovery = await this.readDefaultsState();
     if (!discovery.ok) {
       return {
@@ -740,10 +740,6 @@ export class LinuxUplinkFailoverIPv6 {
     }
     this.defaults = discovery.routes;
     this.updateActiveRoute(this.defaults);
-    this.assess(this.defaults);
-    if (this.blocker) {
-      return { status: 'unknown', reason: this.blocker };
-    }
     const active = this.activeUplink();
     if (!active) {
       return {
