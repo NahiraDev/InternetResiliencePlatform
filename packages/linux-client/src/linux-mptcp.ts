@@ -67,7 +67,8 @@ const asRecord = (value: unknown): RecordValue | undefined =>
     : undefined;
 
 const readNumber = (value: unknown): number | undefined => {
-  const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+  const parsed =
+    typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 };
 
@@ -86,7 +87,8 @@ const errorCode = (error: unknown): string | undefined =>
 
 function parseCollection(output: string): RecordValue[] {
   const parsed: unknown = JSON.parse(output);
-  if (Array.isArray(parsed)) return parsed.map(asRecord).filter((item): item is RecordValue => !!item);
+  if (Array.isArray(parsed))
+    return parsed.map(asRecord).filter((item): item is RecordValue => !!item);
   const record = asRecord(parsed);
   if (!record) return [];
   for (const key of ['endpoint', 'endpoints', 'limits']) {
@@ -137,12 +139,14 @@ export class LinuxMptcpObservationProvider implements ObservationProvider {
   private readonly platform: NodeJS.Platform;
   private pending: Promise<LinuxMptcpStatus> | undefined;
 
-  constructor(options: {
-    readonly timeoutMs?: number;
-    readonly commandRunner?: LinuxMptcpCommandRunner;
-    readonly sysctlReader?: (name: string) => Promise<string>;
-    readonly platform?: NodeJS.Platform;
-  } = {}) {
+  constructor(
+    options: {
+      readonly timeoutMs?: number;
+      readonly commandRunner?: LinuxMptcpCommandRunner;
+      readonly sysctlReader?: (name: string) => Promise<string>;
+      readonly platform?: NodeJS.Platform;
+    } = {},
+  ) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     if (!Number.isInteger(this.timeoutMs) || this.timeoutMs < 100 || this.timeoutMs > 30_000)
       throw new RangeError('MPTCP observation timeout must be between 100 and 30000 ms');
@@ -232,8 +236,7 @@ export class LinuxMptcpObservationProvider implements ObservationProvider {
     if (status.scheduler) add('scheduler', status.scheduler, 'healthy');
     if (status.endpointDiscoveryAvailable)
       add('endpoint_count', status.endpoints.length, 'healthy');
-    if (status.subflowsLimit !== undefined)
-      add('subflows_limit', status.subflowsLimit, 'healthy');
+    if (status.subflowsLimit !== undefined) add('subflows_limit', status.subflowsLimit, 'healthy');
     if (status.addAddressLimit !== undefined)
       add('add_addr_limit', status.addAddressLimit, 'healthy');
 
@@ -273,8 +276,7 @@ export class LinuxMptcpObservationProvider implements ObservationProvider {
       try {
         return (await this.sysctlReader(name)).trim();
       } catch (error) {
-        if (errorCode(error) !== 'ENOENT')
-          errors.push(`sysctl ${name}: ${errorMessage(error)}`);
+        if (errorCode(error) !== 'ENOENT') errors.push(`sysctl ${name}: ${errorMessage(error)}`);
         return undefined;
       }
     };
@@ -295,7 +297,10 @@ export class LinuxMptcpObservationProvider implements ObservationProvider {
       readOptional('available_schedulers'),
     ]);
 
-    const supported = enabledRaw !== undefined || pathManagerRaw !== undefined || legacyPathManagerRaw !== undefined;
+    const supported =
+      enabledRaw !== undefined ||
+      pathManagerRaw !== undefined ||
+      legacyPathManagerRaw !== undefined;
     const enabled = enabledRaw === undefined ? null : enabledRaw === '1';
     const pathManager =
       pathManagerRaw ||

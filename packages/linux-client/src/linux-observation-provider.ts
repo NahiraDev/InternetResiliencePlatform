@@ -174,7 +174,8 @@ export class LinuxObservationProvider implements ObservationProvider {
   ) {
     this.stormGuard = options.stormGuard ?? new NetworkEventStormGuard();
     this.observationDedup =
-      options.observationDedup ?? new ObservationDedupCache(options.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS);
+      options.observationDedup ??
+      new ObservationDedupCache(options.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS);
   }
   stormStatus() {
     return this.stormGuard.status();
@@ -279,7 +280,8 @@ export class LinuxObservationProvider implements ObservationProvider {
         errors.push(`storm shed observation ${observation.id}`);
         return false;
       }
-      return this.observationDedup.admit(this.observationDedupKey(observation), Date.now()).admitted;
+      return this.observationDedup.admit(this.observationDedupKey(observation), Date.now())
+        .admitted;
     });
     // The last admitted set is retained so a cycle that sheds everything under
     // storm pressure still reports the most recent real evidence.
@@ -292,4 +294,3 @@ export class LinuxObservationProvider implements ObservationProvider {
     };
   }
 }
-
