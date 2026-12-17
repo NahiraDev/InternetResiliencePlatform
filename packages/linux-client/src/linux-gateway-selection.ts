@@ -23,6 +23,11 @@ import {
   DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
   LinuxUplinkFailover,
 } from './linux-uplink-failover.js';
+import {
+  IPV6_UPLINK_FAILBACK_MIN_DWELL_MS,
+  IPV6_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+  LinuxUplinkFailoverIPv6,
+} from './linux-uplink-failover-ipv6.js';
 import { isIP } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import type { ConnectivityManager } from '@irp/connectivity';
@@ -504,6 +509,97 @@ export function readLinuxUplinkFailoverEnvironment(
   };
 }
 
+export interface LinuxUplinkFailoverIPv6Environment {
+  readonly uplinks: readonly string[];
+  readonly probeHost: string;
+  readonly probePort: number;
+  readonly probeTimeoutMs?: number;
+  readonly reservedMetric?: number;
+  readonly failureThreshold?: number;
+  readonly failback?: {
+    readonly successThreshold: number;
+    readonly minDwellMs: number;
+  };
+}
+
+/**
+ * Reads IPv6 uplink failover configuration. Every input is explicit: the operator enables the
+ * feature, names the uplink interfaces in order of preference and names the IPv6 target and port
+ * that each uplink must be able to reach. Nothing is guessed from the routing table.
+ */
+export function readLinuxUplinkFailoverIPv6Environment(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): LinuxUplinkFailoverIPv6Environment | undefined {
+  if (!TRUE_VALUES.has((env.IRP_UPLINK_FAILOVER_IPV6_ENABLED ?? '').trim().toLowerCase()))
+    return undefined;
+  const uplinks = (env.IRP_UPLINK_FAILOVER_IPV6_INTERFACES ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const probeHost = (env.IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST ?? '').trim();
+  const probePort = positiveInteger(
+    'IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT',
+    env.IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT,
+    65_535,
+  );
+  const missing = [
+    ...(uplinks.length >= 2 ? [] : ['IRP_UPLINK_FAILOVER_IPV6_INTERFACES (at least two interfaces)']),
+    ...(probeHost ? [] : ['IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST']),
+    ...(probePort ? [] : ['IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT']),
+  ];
+  if (missing.length) throw new Error(`IPv6 uplink failover: requires ${missing.join(', ')}`);
+  const timeout = positiveInteger(
+    'IRP_UPLINK_FAILOVER_IPV6_PROBE_TIMEOUT_MS',
+    env.IRP_UPLINK_FAILOVER_IPV6_PROBE_TIMEOUT_MS,
+    30_000,
+  );
+  const metric = positiveInteger(
+    'IRP_UPLINK_FAILOVER_IPV6_RESERVED_METRIC',
+    env.IRP_UPLINK_FAILOVER_IPV6_RESERVED_METRIC,
+    1_000_000,
+  );
+  const threshold = positiveInteger(
+    'IRP_UPLINK_FAILOVER_IPV6_FAILURE_THRESHOLD',
+    env.IRP_UPLINK_FAILOVER_IPV6_FAILURE_THRESHOLD,
+    10,
+  );
+  const failbackEnabled = TRUE_VALUES.has(
+    (env.IRP_UPLINK_FAILBACK_IPV6_ENABLED ?? '').trim().toLowerCase(),
+  );
+  const failback = failbackEnabled
+    ? {
+        successThreshold:
+          positiveInteger(
+            'IRP_UPLINK_FAILBACK_IPV6_SUCCESS_THRESHOLD',
+            env.IRP_UPLINK_FAILBACK_IPV6_SUCCESS_THRESHOLD,
+            10,
+          ) ?? IPV6_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
+        minDwellMs:
+          nonNegativeInteger(
+            'IRP_UPLINK_FAILBACK_IPV6_MIN_DWELL_MS',
+            env.IRP_UPLINK_FAILBACK_IPV6_MIN_DWELL_MS,
+            86_400_000,
+          ) ?? IPV6_UPLINK_FAILBACK_MIN_DWELL_MS,
+      }
+    : undefined;
+  // Validate the complete operator configuration with the implementation's own bounds.
+  new LinuxUplinkFailoverIPv6({
+    uplinks,
+    probeHost,
+    probePort: probePort!,
+    ...(failback ? { failback } : {}),
+  });
+  return {
+    uplinks,
+    probeHost,
+    probePort: probePort!,
+    ...(timeout !== undefined ? { probeTimeoutMs: timeout } : {}),
+    ...(metric !== undefined ? { reservedMetric: metric } : {}),
+    ...(threshold !== undefined ? { failureThreshold: threshold } : {}),
+    ...(failback ? { failback } : {}),
+  };
+}
+
 export interface LinuxNetworkingEnvironment {
   readonly wireGuard?: LinuxWireGuardIntegration;
   /** Present only when gateway selection was enabled and every input it needs is valid. */
@@ -527,6 +623,12 @@ export interface LinuxNetworkingEnvironment {
   readonly gatewaySelectionRequested?: boolean;
   /** Present only when uplink failover was enabled and every input it needs is valid. */
   readonly uplinkFailover?: LinuxUplinkFailoverEnvironment;
+  /** Present only when IPv6 uplink failover was enabled and every input it needs is valid. */
+  readonly uplinkFailoverIPv6?: LinuxUplinkFailoverIPv6Environment;
+  /** The operator asked for uplink failover, whether or not it could be configured. */
+  readonly uplinkFailoverRequested?: boolean;
+  /** The operator asked for IPv6 uplink failover, whether or not it could be configured. */
+  readonly uplinkFailoverIPv6Requested?: boolean;
   /** Why something the operator asked for is not configured. Never contains key material. */
   readonly errors: readonly string[];
 }
@@ -622,11 +724,26 @@ export function readLinuxNetworkingEnvironment(
   } catch (error) {
     errors.push(message(error));
   }
+  let uplinkFailoverIPv6: LinuxUplinkFailoverIPv6Environment | undefined;
+  try {
+    uplinkFailoverIPv6 = readLinuxUplinkFailoverIPv6Environment(env);
+    if (uplinkFailoverIPv6 && gatewaySelectionRequested) {
+      uplinkFailoverIPv6 = undefined;
+      errors.push(
+        'IPv6 uplink failover: cannot be enabled together with gateway selection; both manage routes',
+      );
+    }
+  } catch (error) {
+    errors.push(message(error));
+  }
   const failbackRequested = TRUE_VALUES.has(
     (env.IRP_UPLINK_FAILBACK_ENABLED ?? '').trim().toLowerCase(),
   );
   const uplinkFailoverRequested = TRUE_VALUES.has(
     (env.IRP_UPLINK_FAILOVER_ENABLED ?? '').trim().toLowerCase(),
+  );
+  const uplinkFailoverIPv6Requested = TRUE_VALUES.has(
+    (env.IRP_UPLINK_FAILOVER_IPV6_ENABLED ?? '').trim().toLowerCase(),
   );
   if (failbackRequested && !uplinkFailoverRequested) {
     errors.push('uplink failback: requires IRP_UPLINK_FAILOVER_ENABLED=1');
@@ -635,7 +752,10 @@ export function readLinuxNetworkingEnvironment(
     ...(wireGuard ? { wireGuard } : {}),
     ...(gatewaySelection ? { gatewaySelection } : {}),
     ...(uplinkFailover ? { uplinkFailover } : {}),
+    ...(uplinkFailoverIPv6 ? { uplinkFailoverIPv6 } : {}),
     gatewaySelectionRequested,
+    uplinkFailoverRequested,
+    uplinkFailoverIPv6Requested,
     errors,
   };
 }
