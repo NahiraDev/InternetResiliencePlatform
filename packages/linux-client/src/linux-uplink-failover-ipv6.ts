@@ -22,6 +22,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type {
   CanonicalDestinationOutcome,
@@ -136,7 +137,6 @@ interface KernelIPv6DefaultRoute {
 
 function isIPv6Literal(host: string): boolean {
   // Node's isIP returns 6 for IPv6 addresses.
-  const { isIP } = require('node:net');
   return isIP(host) === 6;
 }
 
@@ -352,7 +352,11 @@ export class LinuxUplinkFailoverIPv6 {
     return this.states.get(interfaceName);
   }
 
-  private async readDefaults(): Promise<readonly KernelIPv6DefaultRoute[]> {
+  private async readDefaultsState(): Promise<{
+    readonly ok: boolean;
+    readonly routes: readonly KernelIPv6DefaultRoute[];
+    readonly error?: string;
+  }> {
     const args = [
       ...(this.options.netns ? ['-n', this.options.netns] : []),
       '-j',
@@ -365,31 +369,62 @@ export class LinuxUplinkFailoverIPv6 {
     ];
     let stdout = '';
     let exitCode = 0;
+    let stderr = '';
     if (this.options.ipRunner) {
-      ({ stdout, exitCode } = await this.options.ipRunner(args));
+      try {
+        ({ stdout, exitCode } = await this.options.ipRunner(args));
+      } catch (error) {
+        return {
+          ok: false,
+          routes: [],
+          error: error instanceof Error ? error.message : 'ip route show failed',
+        };
+      }
     } else {
       try {
-        ({ stdout } = await execFileAsync('ip', args, {
+        ({ stdout, stderr } = await execFileAsync('ip', args, {
           timeout: 5_000,
           maxBuffer: 1024 * 1024,
         }));
-      } catch {
+      } catch (error) {
+        const failure = error as { stdout?: string; stderr?: string; message?: string };
+        stdout = failure.stdout ?? '';
+        stderr = failure.stderr ?? failure.message ?? 'ip route show failed';
         exitCode = 1;
       }
     }
-    if (exitCode !== 0) return [];
+    if (exitCode !== 0) {
+      return {
+        ok: false,
+        routes: [],
+        error: stderr.trim() || `ip route show exited ${String(exitCode)}`,
+      };
+    }
     try {
       const parsed: unknown = JSON.parse(stdout || '[]');
-      if (!Array.isArray(parsed)) return [];
-      return (parsed as Record<string, unknown>[]).map((entry) => ({
-        ...(typeof entry['dev'] === 'string' ? { dev: entry['dev'] } : {}),
-        ...(typeof entry['gateway'] === 'string' ? { gateway: entry['gateway'] } : {}),
-        metric: typeof entry['metric'] === 'number' ? entry['metric'] : 0,
-        ...(entry['protocol'] !== undefined ? { protocol: String(entry['protocol']) } : {}),
-      }));
-    } catch {
-      return [];
+      if (!Array.isArray(parsed)) {
+        return { ok: false, routes: [], error: 'unexpected ip route show JSON shape' };
+      }
+      return {
+        ok: true,
+        routes: (parsed as Record<string, unknown>[]).map((entry) => ({
+          ...(typeof entry['dev'] === 'string' ? { dev: entry['dev'] } : {}),
+          ...(typeof entry['gateway'] === 'string' ? { gateway: entry['gateway'] } : {}),
+          metric: typeof entry['metric'] === 'number' ? entry['metric'] : 0,
+          ...(entry['protocol'] !== undefined ? { protocol: String(entry['protocol']) } : {}),
+        })),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        routes: [],
+        error: `invalid ip route show JSON: ${error instanceof Error ? error.message : 'parse error'}`,
+      };
     }
+  }
+
+  private async readDefaults(): Promise<readonly KernelIPv6DefaultRoute[]> {
+    return (await this.readDefaultsState()).routes;
   }
 
   private isOwned(route: KernelIPv6DefaultRoute): boolean {
@@ -437,7 +472,10 @@ export class LinuxUplinkFailoverIPv6 {
     } else if (activeUplink === preferredUplink) {
       eligible = false;
       reason = 'the preferred uplink is already active';
-    } else if (measurement?.reachable !== true) {
+    } else if (
+      measurement?.reachable !== true ||
+      this.now() - this.measuredAt >= IPV6_MEASUREMENT_TTL_MS
+    ) {
       eligible = false;
       reason = 'the preferred uplink has not passed a fresh reachability probe';
     } else if ((measurement.consecutiveSuccesses ?? 0) < this.failbackSuccessThreshold) {
@@ -557,8 +595,7 @@ export class LinuxUplinkFailoverIPv6 {
 
   private isIPv6DefaultDestination(destination: RoutingDestination): boolean {
     return (
-      destination.kind === 'default' &&
-      destination.family === 'ipv6' ||
+      (destination.kind === 'default' && destination.family === 'ipv6') ||
       (destination.kind === 'cidr' && destination.value === '::/0')
     );
   }
@@ -691,18 +728,37 @@ export class LinuxUplinkFailoverIPv6 {
     destination: RoutingDestination,
   ): Promise<CanonicalDestinationOutcome | undefined> => {
     if (!this.isIPv6DefaultDestination(destination)) return undefined;
-    const result = await new LinuxTcpDestinationProbe({
-      port: this.options.probePort,
-      timeoutMs: this.options.probeTimeoutMs ?? IPV6_FAILOVER_PROBE_TIMEOUT_MS,
-      ...(this.options.netns ? { netns: this.options.netns } : {}),
-    }).probe(this.options.probeHost);
+    // Read the current kernel routes and probe through the selected IPv6 uplink rather than
+    // letting the kernel pick whatever default route happens to win. Otherwise a route change
+    // that failed to install the intended path could still "verify" through the old upload.
+    const discovery = await this.readDefaultsState();
+    if (!discovery.ok) {
+      return {
+        status: 'unknown',
+        reason: `could not read IPv6 default routes: ${discovery.error ?? 'unknown error'}`,
+      };
+    }
+    this.defaults = discovery.routes;
+    this.updateActiveRoute(this.defaults);
+    this.assess(this.defaults);
+    if (this.blocker) {
+      return { status: 'unknown', reason: this.blocker };
+    }
+    const active = this.activeUplink();
+    if (!active) {
+      return {
+        status: 'failed',
+        reason: 'no managed IPv6 uplink has an active default route',
+      };
+    }
+    const result = await this.probeOne(active);
     const reachable = result.outcome === 'connected' || result.outcome === 'refused';
     return {
       status: reachable ? 'reachable' : result.outcome === 'unavailable' ? 'unknown' : 'failed',
       latencyMs: result.latencyMs,
       reason: reachable
-        ? 'IPv6 default route reaches the probe target'
-        : `probe ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
+        ? `IPv6 default route via ${active} reaches the probe target`
+        : `probe via ${active} ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
     };
   };
 }

@@ -122,11 +122,20 @@ export const BOUND_TCP_PROBE_SCRIPT = [
   '}',
   '$SIG{ALRM} = sub { finish("timeout", "ETIMEDOUT") };',
   'alarm(int($timeout_ms / 1000) + 1);',
-  'socket(my $s, PF_INET, SOCK_STREAM, 0) or finish("error", "SOCKET");',
+  'my $s;',
+  'my $sockaddr;',
+  'if (index($host, ":") >= 0) {',
+  '  socket($s, Socket::PF_INET6, Socket::SOCK_STREAM, 0) or finish("error", "SOCKET");',
+  '  my $addr6 = Socket::inet_pton(Socket::AF_INET6, $host) or finish("error", "BADADDR");',
+  '  $sockaddr = Socket::pack_sockaddr_in6($port, $addr6);',
+  '} else {',
+  '  socket($s, Socket::PF_INET, Socket::SOCK_STREAM, 0) or finish("error", "SOCKET");',
+  '  my $addr = Socket::inet_aton($host) or finish("error", "BADADDR");',
+  '  $sockaddr = Socket::pack_sockaddr_in($port, $addr);',
+  '}',
   'my $opt = eval { Socket::SO_BINDTODEVICE() } // 25;',
-  'setsockopt($s, SOL_SOCKET, $opt, $dev) or finish("error", $!{EPERM} ? "EPERM" : $!{ENODEV} ? "ENODEV" : "BINDTODEVICE");',
-  'my $addr = inet_aton($host) or finish("error", "BADADDR");',
-  'if (connect($s, pack_sockaddr_in($port, $addr))) { finish("connected", ""); }',
+  'setsockopt($s, Socket::SOL_SOCKET, $opt, $dev) or finish("error", $!{EPERM} ? "EPERM" : $!{ENODEV} ? "ENODEV" : "BINDTODEVICE");',
+  'if (connect($s, $sockaddr)) { finish("connected", ""); }',
   'finish("refused", "ECONNREFUSED") if $!{ECONNREFUSED};',
   'finish("unreachable", $!{ENETUNREACH} ? "ENETUNREACH" : $!{EHOSTUNREACH} ? "EHOSTUNREACH" : "ENETDOWN") if $!{ENETUNREACH} || $!{EHOSTUNREACH} || $!{ENETDOWN};',
   'finish("error", "UNKNOWN");',
@@ -217,7 +226,8 @@ export interface LinuxDestinationProbeOptions {
   readonly nodeBinary?: string;
   /**
    * Make every connection leave through this interface (`SO_BINDTODEVICE`), whatever the routing
-   * table says. The result then describes that uplink alone. IPv4 destinations only.
+   * table says. The result then describes that uplink alone. IPv4 and IPv6 destinations are
+   * supported.
    */
   readonly interfaceName?: string;
   /** Path of the Perl binary used for an interface-bound probe. Default `perl`. */
@@ -309,15 +319,6 @@ export class LinuxTcpDestinationProbe {
         code: 'UNSUPPORTED_TRANSFER',
         detail:
           'throughput transfer is measured by the route-bound probe only; the interface-bound probe is connect-only',
-      };
-    }
-    if (bound !== undefined && isIP(host) !== 4) {
-      return {
-        ...base,
-        outcome: 'unavailable',
-        latencyMs: 0,
-        code: 'INVALID_HOST',
-        detail: `'${host}' is not an IPv4 literal; an interface-bound probe supports IPv4 only`,
       };
     }
     const binary = bound !== undefined ? (this.options.perlBinary ?? 'perl') : this.nodeBinary;

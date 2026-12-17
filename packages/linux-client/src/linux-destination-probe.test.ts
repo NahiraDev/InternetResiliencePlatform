@@ -316,12 +316,21 @@ describe('interface-bound probe', () => {
     expect(runner.calls[0]?.args.slice(0, 4)).toEqual(['netns', 'exec', 'lab', 'perl']);
   });
 
-  it('refuses IPv6 and hostnames instead of silently probing another path', async () => {
+  it('passes IPv6 literals to the bound probe and refuses hostnames', async () => {
     const runner = new ScriptedRunner({ stdout: line('connected') });
     const probe = new LinuxTcpDestinationProbe({ port: 80, interfaceName: 'eth1', runner });
-    expect((await probe.probe('2001:db8::1')).code).toBe('INVALID_HOST');
+    const ipv6 = await probe.probe('2001:db8::1');
+    expect(ipv6.outcome).toBe('connected');
     expect((await probe.probe('example.com')).code).toBe('INVALID_HOST');
-    expect(runner.calls).toHaveLength(0);
+    expect(runner.calls).toHaveLength(1);
+    expect(runner.calls[0]?.args).toEqual([
+      '-e',
+      BOUND_TCP_PROBE_SCRIPT,
+      '2001:db8::1',
+      '80',
+      '2000',
+      'eth1',
+    ]);
   });
 
   it('rejects interface names that could be read as options or paths', () => {
