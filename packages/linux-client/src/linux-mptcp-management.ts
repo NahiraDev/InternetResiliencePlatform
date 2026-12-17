@@ -24,7 +24,6 @@
  */
 
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { readFile, writeFile } from 'node:fs/promises';
 import type {
   Observation,
@@ -33,7 +32,6 @@ import type {
   RuntimeContext,
 } from '@irp/resilience-runtime';
 
-const execFileAsync = promisify(execFile);
 const IP_BINARY = 'ip';
 const SYSCTL_ROOT = '/proc/sys/net/mptcp';
 const DEFAULT_TIMEOUT_MS = 2_500;
@@ -43,9 +41,6 @@ type CommandResult = {
   readonly stderr: string;
   readonly exitCode: number;
 };
-
-const IPV6_LITERAL =
-  /^(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}$|^(?:[0-9a-fA-F]{1,4}:){1,7}:$|^(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}$|^(?:[0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}$|^(?:[0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}$|^(?:[0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}$|^(?:[0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}$|^[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})$|^::((:[0-9a-fA-F]{1,4}){1,7}|:)$|^fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}$|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])$/;
 
 export interface LinuxMptcpEndpointConfig {
   readonly address: string;
@@ -85,6 +80,7 @@ export interface MptcpOwnership {
   readonly networkManagerOwned: boolean;
   readonly mptcpdOwned: boolean;
   readonly blocker?: string | undefined;
+  readonly errors: readonly string[];
 }
 
 type RecordValue = Record<string, unknown>;
@@ -109,10 +105,6 @@ function parseCollection(output: string): RecordValue[] {
       return nested.map(asRecord).filter((item): item is RecordValue => !!item);
   }
   return [record];
-}
-
-function readStrings(value: string | undefined): string[] {
-  return value?.trim() ? value.trim().split(/\s+/).filter(Boolean) : [];
 }
 
 export class LinuxMptcpManager {
@@ -187,6 +179,7 @@ export class LinuxMptcpManager {
         networkManagerOwned: false,
         mptcpdOwned: false,
         blocker: 'MPTCP kernel support is not available on this host',
+        errors: [],
       };
     }
 
@@ -244,6 +237,7 @@ export class LinuxMptcpManager {
       networkManagerOwned,
       mptcpdOwned,
       blocker,
+      errors,
     };
   }
 
@@ -426,7 +420,6 @@ export class LinuxMptcpManager {
       };
     }
 
-    const previous = await this.readSysctl(config.name);
     try {
       await this.writeSysctl(config.name, config.value);
     } catch (error) {
