@@ -770,13 +770,19 @@ export {
   type HttpsProbeResult,
 } from './linux-https-destination-probe.js';
 export * from './linux-uplink-failover.js';
+export * from './linux-uplink-failover-ipv6.js';
 export * from './linux-gateway-selection.js';
 export * from './linux-gateway-enrollment.js';
 export * from './linux-gateway-feed.js';
 export * from './linux-host-detection.js';
 export * from './linux-entitlement.js';
 
-export * from './linux-observation-provider.js';
+export * from './linux-mesh-neighbor.js';
+export * from './linux-babel-observer.js';
+export * from './linux-mptcp-management.js';
+export * from './linux-mptcp-contract.js';
+export * from './linux-starlink-reverse-egress.js';
+export * from './linux-neighbor-link.js';
 export * from './linux-wireguard.js';
 export * from './linux-provisioning.js';
 export * from './linux-host-authorization.js';

@@ -180,6 +180,22 @@ export class RuntimeDaemonHost {
                 },
               }
             : {}),
+          ...(this.networking.uplinkFailoverIPv6
+            ? {
+                uplinkFailoverIPv6: {
+                  ...this.networking.uplinkFailoverIPv6,
+                  startProbing: true,
+                  // Synchronous availability answer: the transition stays pending in the
+                  // failover owner until this scheduler exists and accepts the wake.
+                  onActiveUplinkDown: () => {
+                    const scheduler = this.scheduler;
+                    if (!scheduler) return false;
+                    void scheduler.wake();
+                    return true;
+                  },
+                },
+              }
+            : {}),
           canonicalExtensions: this.canonicalExtensions,
         })
       : undefined;

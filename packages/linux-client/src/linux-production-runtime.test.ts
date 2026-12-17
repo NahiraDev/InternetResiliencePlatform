@@ -101,7 +101,7 @@ describe('LinuxProductionRuntime wiring', () => {
   });
 
 
-  it('composes existing DNS, tunnel, gateway and destination-verification ports into the canonical runtime', () => {
+  it('composes existing DNS, tunnel, gateway and destination-verification ports into the canonical runtime', async () => {
     const tunnelPlane = {
       configured: true,
       connect: async () => ({ tunnelId: 'tunnel-1', providerId: 'wireguard', connectionId: 'connection-1' }),
@@ -134,7 +134,12 @@ describe('LinuxProductionRuntime wiring', () => {
     expect(runtime.controlPlane.controlPlane.dns).toBe(dnsPlane);
     expect(runtime.controlPlane.controlPlane.tunnel).toBe(tunnelPlane);
     expect(runtime.controlPlane.controlPlane.gatewaySelection).toBe(gatewayPlane);
-    expect(runtime.controlPlane.controlPlane.verifyDestination).toBe(verifyDestination);
+    // No uplink failover configured: verifyDestination delegates to the provided verifier.
+    const outcome = await runtime.controlPlane.controlPlane.verifyDestination!(
+      { kind: 'ip', value: '203.0.113.10', family: 'ipv4' },
+      {} as never,
+    );
+    expect(outcome).toEqual({ status: 'reachable' });
     expect(runtime.controlPlane.controlPlane.destination).toEqual(parseDestination('203.0.113.10'));
     expect(runtime.runtime.capabilities().some(d => d.adapterId === 'canonical-tunnel-control-plane')).toBe(true);
   });

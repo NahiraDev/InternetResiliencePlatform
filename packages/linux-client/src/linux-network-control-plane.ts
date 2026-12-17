@@ -32,6 +32,9 @@ import {
 } from './linux-route-discovery.js';
 import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
 import { LinuxUplinkFailover, type LinuxUplinkFailoverOptions } from './linux-uplink-failover.js';
+import { LinuxUplinkFailoverIPv6, type LinuxUplinkFailoverIPv6Options } from './linux-uplink-failover-ipv6.js';
+import { LinuxMptcpManager } from './linux-mptcp-management.js';
+import { createMptcpContract } from './linux-mptcp-contract.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import {
   createLinuxGatewaySelectionPlane,
@@ -131,6 +134,13 @@ export interface LinuxNetworkControlPlaneOptions {
    */
   readonly uplinkFailover?: Omit<LinuxUplinkFailoverOptions, 'netns'>;
   /**
+   * Local IPv6 uplink failover between existing IPv6 uplinks: moves the host's IPv6 default route
+   * from an uplink that stopped reaching the probe target to one that still does. Independent of
+   * IPv4 failover — each address family manages its own default route through its own reserved
+   * metric and kernel protocol tag. Mutually exclusive with gateway selection.
+   */
+  readonly uplinkFailoverIPv6?: Omit<LinuxUplinkFailoverIPv6Options, 'netns'>;
+  /**
    * The configured tunnel. Its control plane, route discovery, interface monitor and handshake
    * observation are all wired from this one object.
    */
@@ -183,6 +193,10 @@ export interface LinuxNetworkControlPlane {
   readonly gatewayFeedIngester?: LinuxGatewayFeedIngester;
   /** Uplink failover, when configured. */
   readonly uplinkFailover?: LinuxUplinkFailover;
+  /** IPv6 uplink failover, when configured. */
+  readonly uplinkFailoverIPv6?: LinuxUplinkFailoverIPv6;
+  /** MPTCP manager for active MPTCP endpoint/subflow/sysctl management. */
+  readonly mptcpManager: LinuxMptcpManager;
   /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
   readonly gatewayPlane?: GatewayRegistrySelectionPlane;
   /** Read-only MPTCP kernel and endpoint diagnostics for the host network namespace. */
@@ -266,6 +280,15 @@ export function createLinuxNetworkControlPlane(
   });
   kernel.registerContract(routingContract);
 
+  // 1b. Register the MPTCP management contract on the kernel. All MPTCP mutations
+  // (endpoint/subflow/sysctl) go through the privileged mutation boundary via this
+  // contract; the manager enforces ownership and conflict detection.
+  const mptcpManager = new LinuxMptcpManager(
+    netns !== undefined ? { netns } : {},
+  );
+  const { contract: mptcpContract } = createMptcpContract({ manager: mptcpManager });
+  kernel.registerContract(mptcpContract);
+
   // 2. Create the routing engine with the kernel (if live mutation enabled)
   //    and a real Linux route discovery provider.
   const routing = new RoutingEngine({
@@ -281,6 +304,15 @@ export function createLinuxNetworkControlPlane(
   }
   const uplinkFailover = options.uplinkFailover
     ? new LinuxUplinkFailover({ ...options.uplinkFailover, ...(netns ? { netns } : {}) })
+    : undefined;
+
+  if (options.uplinkFailoverIPv6 && (options.gatewaySelection || options.enableGatewaySelection)) {
+    throw new Error(
+      'IPv6 uplink failover and gateway selection both manage routes and cannot be enabled together',
+    );
+  }
+  const uplinkFailoverIPv6 = options.uplinkFailoverIPv6
+    ? new LinuxUplinkFailoverIPv6({ ...options.uplinkFailoverIPv6, ...(netns ? { netns } : {}) })
     : undefined;
 
   if (options.gatewaySelection?.enrolled && options.gatewaySelection?.enrollmentFile)
@@ -320,13 +352,23 @@ export function createLinuxNetworkControlPlane(
     new LinuxRouteDiscoveryProvider({
       ...(netns ? { netns } : {}),
       ...(interfaceMonitors.length ? { interfaceMonitors } : {}),
-      ...(uplinkFailover ? { excludeRoute: uplinkFailover.excludesFromGeneralDiscovery } : {}),
+      ...((uplinkFailover || uplinkFailoverIPv6) ? {
+        excludeRoute: (route) =>
+          (uplinkFailover?.excludesFromGeneralDiscovery?.(route) ?? false) ||
+          (uplinkFailoverIPv6?.excludesFromGeneralDiscovery?.(route) ?? false),
+      } : {}),
     });
   routing.registerProvider(discoveryProvider);
   if (uplinkFailover) {
     routing.registerProvider(uplinkFailover.routeProvider);
     if (options.uplinkFailover?.failback) {
       routing.registerPolicy(uplinkFailover.failbackPolicyProvider);
+    }
+  }
+  if (uplinkFailoverIPv6) {
+    routing.registerProvider(uplinkFailoverIPv6.routeProvider);
+    if (options.uplinkFailoverIPv6?.failback) {
+      routing.registerPolicy(uplinkFailoverIPv6.failbackPolicyProvider);
     }
   }
   for (const provider of [
@@ -387,13 +429,23 @@ export function createLinuxNetworkControlPlane(
       : undefined);
   // The default route is verified against the uplink probe target; every other destination keeps
   // the verifier it already had, and without one it still fails closed.
-  const verifyDestination: CanonicalNetworkControlPlane['verifyDestination'] = uplinkFailover
-    ? async (destination, context) =>
-        (await uplinkFailover.verifyDefaultRoute(destination)) ??
-        (generalVerifyDestination
-          ? generalVerifyDestination(destination, context)
-          : { status: 'unknown' as const, reason: 'no destination verifier is configured' })
-    : generalVerifyDestination;
+  const verifyDestination: CanonicalNetworkControlPlane['verifyDestination'] = async (
+    destination,
+    context,
+  ) => {
+    // IPv6 default route verification takes precedence for IPv6 destinations.
+    if (uplinkFailoverIPv6) {
+      const ipv6Result = await uplinkFailoverIPv6.verifyDefaultRoute(destination);
+      if (ipv6Result) return ipv6Result;
+    }
+    if (uplinkFailover) {
+      const ipv4Result = await uplinkFailover.verifyDefaultRoute(destination);
+      if (ipv4Result) return ipv4Result;
+    }
+    return generalVerifyDestination
+      ? generalVerifyDestination(destination, context)
+      : { status: 'unknown' as const, reason: 'no destination verifier is configured' };
+  };
   if (options.enableGatewaySelection === true && !options.gatewaySelection) {
     throw new Error(
       'enableGatewaySelection requires a gatewaySelection configuration with a real tunnel, ' +
@@ -447,13 +499,14 @@ export function createLinuxNetworkControlPlane(
     routing,
     ...(tunnel ? { tunnel } : {}),
     ...(gatewaySelection ? { gatewaySelection } : {}),
-    ...(verifyDestination ? { verifyDestination } : {}),
+    verifyDestination,
   };
 
   // One owner of the tunnel lifecycle: the gateway when it exists, otherwise the handshake observer.
   const observationProviders: ObservationProvider[] =
-    (options.registerMptcp ?? process.platform === 'linux') ? [mptcp] : [];
+    (options.registerMptcp ?? process.platform === 'linux') ? [mptcp, mptcpManager.observationProvider] : [];
   if (uplinkFailover) observationProviders.push(uplinkFailover.observationProvider);
+  if (uplinkFailoverIPv6) observationProviders.push(uplinkFailoverIPv6.observationProvider);
   const gatewayDestination = options.gatewaySelection?.destination;
   if (gatewayPlane && gatewayDestination) {
     const probeDestination = createLinuxDestinationVerifier({
@@ -546,8 +599,10 @@ export function createLinuxNetworkControlPlane(
     ...(enrolledGateways ? { enrolledGateways } : {}),
     ...(feedIngester ? { gatewayFeedIngester: feedIngester } : {}),
     ...(uplinkFailover ? { uplinkFailover } : {}),
+    ...(uplinkFailoverIPv6 ? { uplinkFailoverIPv6 } : {}),
     ...(gatewayPlane ? { gatewayPlane } : {}),
     mptcp,
+    mptcpManager,
     observationProviders,
     recover,
   };
