@@ -94,11 +94,6 @@ export interface CanonicalTunnelControlPlane {
     providerId: string;
     connectionId: string;
   }>;
-  /**
-   * Takes ownership of an existing host tunnel left by an earlier process. Read-only proof of
-   * the persisted configuration is mandatory; absent means there is nothing to adopt.
-   */
-  readonly adopt?: (configuration?: TunnelConfiguration) => Promise<{ tunnelId: string }>;
   readonly verify: (tunnelId: string) => Promise<boolean>;
   readonly rollback: () => Promise<boolean>;
   /**

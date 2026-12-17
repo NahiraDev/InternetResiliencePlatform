@@ -359,8 +359,9 @@ export class RuntimeDaemonHost {
       runtimeId: 'daemon-capacity',
       netns: undefined,
       mutationBoundary: this.composition.runtime.mutationBoundary,
-      // Live mode requires durable session, allocation, entitlement and usage-ledger state.
-      // The integration fails closed when any of those cannot be created or read.
+      // Production live mode requires durable session, allocation, entitlement and usage-ledger
+      // stores. The integration validates each durable store before provisioning can start and
+      // fails startup closed when one is missing or unreadable.
       requireDurableStores: this.authorization.effectiveMode === 'live',
     });
     // Register the capacity-provisioning adapter in the canonical adapter registry so
@@ -817,8 +818,8 @@ export class RuntimeDaemonHost {
     await this.recoverInterruptedState();
 
     // Capacity sessions are reconciled after route/gateway recovery so the capacity tunnel
-    // adoption can detect a gateway ownership conflict instead of sharing a tunnel. This only
-    // runs in live mode because it re-installs routes and resumes real metering.
+    // adoption can detect a gateway ownership conflict instead of sharing a tunnel. This
+    // only runs in live mode because it re-installs routes and resumes real metering.
     if (this.authorization.liveActive) {
       try {
         const reports = await withOperationTimeout(
