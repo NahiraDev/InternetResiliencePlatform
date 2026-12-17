@@ -22,7 +22,17 @@
  */
 
 import { createPublicKey } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { get as httpsGet } from 'node:https';
 import {
   GatewaySecurityVerifier,
@@ -86,6 +96,8 @@ export interface GatewayFeedRefreshResult {
   readonly verified: number;
   readonly enrolled: number;
   readonly updated: number;
+  /** Entries whose previous operator trust was reset because the signed identity changed. */
+  readonly trustReset: number;
   readonly removed: number;
   readonly skippedNoUnderlay: number;
   readonly rejected: readonly { readonly gatewayId?: string; readonly reason: string }[];
@@ -380,9 +392,7 @@ export class LinuxGatewayFeedIngester {
 
     const rejected: { gatewayId?: string; reason: string }[] = [];
     const verified: GatewayFeedOffer[] = [];
-    const offeredIds = new Set<string>();
     for (const offer of offers) {
-      offeredIds.add(offer.gatewayId);
       try {
         const core = gatewayOfferCore(offer);
         const bytes = new TextEncoder().encode(canonicalSecurityPayload(core));
@@ -414,6 +424,7 @@ export class LinuxGatewayFeedIngester {
     const byId = new Map(existing.gateways.map((gateway) => [gateway.gatewayId, gateway]));
     let enrolled = 0;
     let updated = 0;
+    let trustReset = 0;
     let skippedNoUnderlay = 0;
     for (const offer of verified) {
       const current = byId.get(offer.gatewayId);
@@ -432,12 +443,27 @@ export class LinuxGatewayFeedIngester {
         ...(offer.region !== undefined ? { region: offer.region } : {}),
       };
       if (current) {
-        // Operator-owned fields (trusted, underlay, credential) survive refreshes.
+        // Operator-owned fields (underlay, credential) survive refreshes. Trust is
+        // preserved ONLY while the signed identity is unchanged: endpoint, peer key,
+        // owner/provider, interface, address or allowed destinations changing hands
+        // voids the previous approval — the entry returns to untrusted and the
+        // operator must explicitly re-approve the new identity.
+        const identityChanged =
+          current.endpointHost !== offer.endpointHost ||
+          current.endpointPort !== offer.endpointPort ||
+          current.peerPublicKey !== offer.peerPublicKey ||
+          current.ownerId !== offer.ownerId ||
+          (current.providerId ?? current.ownerId) !== (offer.providerId ?? offer.ownerId) ||
+          current.interfaceName !== offer.interfaceName ||
+          current.addressCidr !== offer.addressCidr ||
+          [...current.allowedIPs].sort().join('\n') !== [...offer.allowedIPs].sort().join('\n');
+        const trusted = identityChanged ? false : current.trusted;
+        if (identityChanged && current.trusted) trustReset += 1;
         byId.set(offer.gatewayId, {
           ...base,
           credentialRef: current.credentialRef,
           underlaySourceId: current.underlaySourceId,
-          trusted: current.trusted,
+          trusted,
         });
         updated += 1;
       } else if (this.config.defaultUnderlaySourceId) {
@@ -453,11 +479,15 @@ export class LinuxGatewayFeedIngester {
       }
     }
 
-    // Revocation: previously feed-enrolled gateways absent from this feed are removed.
+    // Revocation: previously feed-enrolled gateways that are not verified in this
+    // feed — delisted, expired, or now failing verification — are removed. A fetch
+    // failure never reaches here (refresh throws first), so transient network
+    // errors cannot destroy valid enrollment.
+    const verifiedIds = new Set(verified.map((offer) => offer.gatewayId));
     const previousIds = this.readPreviousFeedIds();
     let removed = 0;
     for (const gatewayId of previousIds) {
-      if (!offeredIds.has(gatewayId) && byId.delete(gatewayId)) removed += 1;
+      if (!verifiedIds.has(gatewayId) && byId.delete(gatewayId)) removed += 1;
     }
 
     const merged: LinuxGatewayEnrollment = { gateways: [...byId.values()] };
@@ -479,11 +509,22 @@ export class LinuxGatewayFeedIngester {
         : '';
       if (mergedJson !== currentJson) {
         const tmp = `${this.enrollmentPath}.tmp-${process.pid}`;
-        writeFileSync(tmp, mergedJson, { mode: 0o640 });
+        const fd = openSync(tmp, 'w', 0o640);
+        try {
+          writeSync(fd, mergedJson);
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
         renameSync(tmp, this.enrollmentPath);
       }
     }
-    writeFileSync(this.statePath(), `${JSON.stringify({ gatewayIds: [...offeredIds] })}\n`, {
+    // Sidecar last: a crash before this write leaves the previous generation's id
+    // set, which the next refresh reconciles idempotently (removals of already-
+    // removed ids are no-ops). The residual window — crash between the enrollment
+    // rename and this write, followed immediately by delisting the newest entry —
+    // can leave that entry enrolled until manual removal; documented limitation.
+    writeFileSync(this.statePath(), `${JSON.stringify({ gatewayIds: [...verifiedIds] })}\n`, {
       mode: 0o640,
     });
 
@@ -491,6 +532,7 @@ export class LinuxGatewayFeedIngester {
       verified: verified.length,
       enrolled,
       updated,
+      trustReset,
       removed,
       skippedNoUnderlay,
       rejected,
