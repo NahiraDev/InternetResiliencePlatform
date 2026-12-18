@@ -31,6 +31,7 @@ import { RuntimeActionVerifier } from '../verification/verification.js';
 import { SafetyRollbackRecoveryKernel } from '../safety/safety-kernel.js';
 import { RuntimeActionValidator } from '../validation/validation.js';
 import { RuntimePolicyArbitrator } from '../policy/policy.js';
+import { intentMutates } from '../intent/arbitration.js';
 import type { RuntimeAdapterRegistry } from '../adapter-registry.js';
 import {
   type ActorIdentity,
@@ -444,12 +445,17 @@ export class PrivilegedMutationBoundary {
         transactionId,
         actionId: plan.selectedAction.id,
       });
-      await this.ports.events.emit('runtime.mutation.applying', {
-        correlationId: context.correlationId,
-        transactionId,
-        mutationId: request.mutationId,
-        aiAdvisoryOnly: request.ai !== undefined,
-      });
+      // A read/advise action (noop, health_reprobe) is not a mutation: the boundary's
+      // safety/verification gates still run for the live cycle, but it must not announce
+      // that a mutation is being applied when nothing is changed.
+      if (intentMutates(plan.selectedAction.intent)) {
+        await this.ports.events.emit('runtime.mutation.applying', {
+          correlationId: context.correlationId,
+          transactionId,
+          mutationId: request.mutationId,
+          aiAdvisoryOnly: request.ai !== undefined,
+        });
+      }
       let execution: ActionExecution;
       try {
         execution = await this.ports.executor.execute(plan, context);
@@ -811,8 +817,7 @@ export function createPrivilegedMutationBoundary(ports: {
         // Read/advise-class actions (noop, health_reprobe) mutate nothing: a skipped
         // verification of an advisory execution confirms exactly that. A skipped
         // verification of a mutation still fails closed.
-        const isAdvisory =
-          plan.selectedAction.intent === 'noop' || plan.selectedAction.intent === 'health_reprobe';
+        const isAdvisory = !intentMutates(plan.selectedAction.intent);
         const isVerified =
           result.status === 'success' || (isAdvisory && result.status === 'skipped');
         return { verified: isVerified, reasons: isVerified ? [] : ['verification-failed'] };

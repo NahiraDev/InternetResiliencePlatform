@@ -12,11 +12,13 @@ module, in-tree since Linux 5.6) must be available on the host.
 
 | Part | Account | Notes |
 |---|---|---|
-| `irp-daemon.service` | `irp` (not root) | `CAP_NET_ADMIN` only, `NoNewPrivileges`, `ProtectSystem=strict` |
+| `irp-daemon.service` | `irp` (not root) | `CAP_NET_ADMIN` (route mutation) + `CAP_NET_RAW` (marked gateway underlay ICMP probe only), `NoNewPrivileges`, `ProtectSystem=strict` |
 | Private key | file owned by root, `0600`, in `/etc/credstore/` | delivered by systemd into a private ramfs (`$CREDENTIALS_DIRECTORY`); the `irp` user never reads `/etc/credstore` |
 | `/etc/irp/irp.env` | `root:irp 0640` | operator config, no secrets; **never overwritten on upgrade** |
 
 The private key is never placed in the environment, on a command line, in logs, or in reports.
+
+Gateway health measurement uses a marked raw-socket ICMP echo probe from the daemon (`CAP_NET_RAW`), and the nftables kill switch exempts only packets carrying that mark so recovery probes work while unmarked application traffic stays blocked. An ordinary host firewall or upstream path that drops ICMP echo from the daemon to the gateway endpoint will still report the gateway as unhealthy even if WireGuard UDP would pass; IRP does not modify host firewall rules outside its own kill switch. IRP does not disable the kill switch on health recovery or clean up a stale table on startup; operator recovery is documented in [Recovery and rollback](../operations/recovery.md).
 
 ## Procedure
 

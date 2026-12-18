@@ -1,4 +1,5 @@
 import { deepFreeze, nextId, nowIso } from '../domain/ids.js';
+import { intentMutates } from '../intent/arbitration.js';
 import type { ActionExecution, ActionPlan, RuntimeContext } from '../domain/types.js';
 import {
   RuntimeAdapterRegistry,
@@ -40,7 +41,7 @@ export class CoordinatedActionExecutor {
     // re-observes, which every cycle already does in its observation phase. Neither may be
     // routed to a mutation adapter: in live mode that adapter check failed the cycle and the
     // runtime stayed blocked while there was nothing to mutate.
-    if (plan.selectedAction.intent === 'noop' || plan.selectedAction.intent === 'health_reprobe') {
+    if (!intentMutates(plan.selectedAction.intent)) {
       const reprobe = plan.selectedAction.intent === 'health_reprobe';
       return deepFreeze({
         id: nextId('execution'),
