@@ -23,7 +23,7 @@ Keep these evidence classes separate:
 3. **Network-namespace E2E/soak:** tests route and tunnel behavior in disposable namespaces. The packaged daemon soak deliberately refuses to run outside an isolated network namespace.
 4. **Physical device:** still pending. Only this runbook's real-device evidence can close the device-level release gate.
 
-For main SHA `4a8253230ca468d7b8e306676003c94e26bf3f30`, the required `CI` jobs ([run 49323045807](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/49323045807)) and the `Linux Daemon Package` workflow ([run 49323045546](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/49323045546)) completed successfully on 2026-12-14, including the packaged namespace soak. Its report records 6/6 verified failovers (max 53.169 s), 158 samples, zero scheduler failures and 12/12 opt-in failback checks with zero violations; the evidence is still isolated namespace evidence, not physical hardware. Re-check the linked GitHub Actions runs for any newer main before starting a device session.
+The latest exact-SHA branch evidence is for `fix/linux-gateway-e2e-and-failback-soak` head `9070e87eac9b4dc779f68ad0730b6076c5eb1bb3`: `CI` ([run 50362260878](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/50362260878)) and `Linux Daemon Package` ([run 50362267434](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/50362267434)) passed all jobs on 2026-12-18, including the packaged namespace soak (9/9 failovers, max 5033 ms, 137 samples, 0 scheduler failures, 12/12 opt-in failback checks, 0 violations). Main `2e66b96d` had failed the two Linux jobs; the branch is not merged and these remain isolated namespace/container evidence, not physical hardware. Re-check the linked GitHub Actions runs for any newer head before starting a device session.
 
 ## Safety and test-host requirements
 
@@ -69,6 +69,7 @@ Acceptance:
 - package installs from the artifact, not a source checkout;
 - `irp-daemon.service` is enabled and starts;
 - process runs as `irp`, not root;
+- `systemctl show irp-daemon -p CapabilityBoundingSet -p AmbientCapabilities` reports `CAP_NET_ADMIN CAP_NET_RAW` and no `CAP_SYS_ADMIN` (`CAP_NET_RAW` is used only for the marked gateway underlay ICMP probe);
 - status is reachable and reports safe/observe-only mode;
 - no route or DNS mutation occurs merely because the package was installed;
 - no secrets or tunnel credentials are silently generated or enabled by default.

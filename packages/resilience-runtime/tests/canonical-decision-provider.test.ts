@@ -341,6 +341,37 @@ describe('CanonicalDecisionProvider', () => {
     expect(plan.selectedAction.intent).toBe('route_change');
   });
 
+  it('keeps health re-probes when policy forbids the concrete mutation', async () => {
+    // Simulation/safe cycles and observe-only host trust strip mutation intents from
+    // allowedActions. Dropping the re-probe then would leave only a plan policy must
+    // block; the re-probe is the honest remaining action.
+    const provider = new CanonicalDecisionProvider(undefined, {
+      pathEvidence: {
+        evaluate: async () => ({
+          destination: '0.0.0.0/0',
+          recommendation: 'switch',
+          selectedPathId: 'path:secondary',
+          candidatePaths: [],
+          diverseAlternativeCount: 0,
+          confidence: 0.8,
+          expectedBenefit: 0.8,
+          risk: 0.2,
+          explanation: ['routing engine selected an eligible path'],
+        }),
+      },
+    });
+    const base = context(batch({ quality_score: 80 }));
+    const restricted: RuntimeContext = {
+      ...base,
+      policySnapshot: {
+        ...base.policySnapshot,
+        policy: { ...base.policySnapshot.policy, allowedActions: ['health_reprobe', 'noop'] },
+      },
+    };
+    const result = await provider.decide([noiseIncident()], restricted);
+    expect(result.some((candidate) => candidate.intent === 'health_reprobe')).toBe(true);
+  });
+
   it('keeps health re-probes when no concrete remedy candidate exists', async () => {
     const provider = new CanonicalDecisionProvider();
     const result = await provider.decide(
