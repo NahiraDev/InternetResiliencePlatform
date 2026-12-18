@@ -125,11 +125,7 @@ const buildObservation = (
   };
 };
 
-const cycleContext = (
-  scenario: ScenarioDefinition,
-  allowedActions: readonly ActionIntent[],
-  cycleIndex: number,
-) => ({
+const cycleContext = (scenario: ScenarioDefinition, allowedActions: readonly ActionIntent[]) => ({
   mode: 'simulation' as const,
   securityContext: { trusted: true },
   capabilitySnapshot: createCapabilitySnapshot(
@@ -170,7 +166,7 @@ export const runScenario = async (scenario: ScenarioDefinition): Promise<Scenari
   );
   const records: DecisionRecord[] = [];
   for (let index = 0; index < observations.length; index++) {
-    const context = cycleContext(scenario, scenario.allowedActions, index);
+    const context = cycleContext(scenario, scenario.allowedActions);
     records.push(
       await runtime.cycle({
         ...context,
