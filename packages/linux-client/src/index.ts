@@ -278,6 +278,7 @@ export interface LinuxProductionRuntimeOptions {
   readonly wireGuard?: import('./linux-wireguard.js').LinuxWireGuardIntegration;
   readonly gatewaySelection?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['gatewaySelection'];
   readonly uplinkFailover?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['uplinkFailover'];
+  readonly uplinkFailoverIPv6?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['uplinkFailoverIPv6'];
   readonly observationProviders?: readonly ObservationProvider[];
   readonly enableGatewaySelection?: boolean;
   readonly scheduler?: Partial<
@@ -396,6 +397,22 @@ export class LinuxProductionRuntime {
             },
           }
         : {}),
+      ...(options.uplinkFailoverIPv6
+        ? {
+            uplinkFailoverIPv6: {
+              ...options.uplinkFailoverIPv6,
+              startProbing: true,
+              // Synchronous availability answer: the transition stays pending in the
+              // failover owner until autonomy creates the scheduler and accepts the wake.
+              onActiveUplinkDown: () => {
+                const scheduler = this.scheduler;
+                if (!scheduler) return false;
+                void scheduler.wake();
+                return true;
+              },
+            },
+          }
+        : {}),
     });
     this.observer = new LinuxObservationProvider(this.controlPlane.connectivity);
     this.composition =
@@ -471,6 +488,7 @@ export class LinuxProductionRuntime {
       // scheduler existed stays pending in the failover owner and re-fires next tick.
     } else if (!enabled && this.autonomousMode) {
       this.controlPlane.uplinkFailover?.stopProbing();
+      this.controlPlane.uplinkFailoverIPv6?.stopProbing();
       this.scheduler?.stop();
       if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
         throw new Error('Linux runtime scheduler did not become idle before autonomy was disabled');
@@ -482,6 +500,7 @@ export class LinuxProductionRuntime {
 
   async stop(): Promise<void> {
     this.controlPlane.uplinkFailover?.stopProbing();
+    this.controlPlane.uplinkFailoverIPv6?.stopProbing();
     this.scheduler?.stop();
     if (this.scheduler && !(await this.scheduler.whenIdle(20_000))) {
       throw new Error('Linux runtime scheduler did not become idle before shutdown');
@@ -721,6 +740,7 @@ export async function runLinuxClient(
         wireGuard: undefined,
         gatewaySelection: undefined,
         uplinkFailover: undefined,
+        uplinkFailoverIPv6: undefined,
       }
     : readLinuxNetworkingEnvironment(process.env);
   // This client fails closed on a requested capability it cannot configure.
@@ -745,6 +765,7 @@ export async function runLinuxClient(
     ...(networking.wireGuard ? { wireGuard: networking.wireGuard } : {}),
     ...(networking.gatewaySelection ? { gatewaySelection: networking.gatewaySelection } : {}),
     ...(networking.uplinkFailover ? { uplinkFailover: networking.uplinkFailover } : {}),
+    ...(networking.uplinkFailoverIPv6 ? { uplinkFailoverIPv6: networking.uplinkFailoverIPv6 } : {}),
     enableLiveRouteMutation: hostAuthorization.liveActive,
     executionMode,
     ...(stateDirectory ? { stateDirectory } : {}),
@@ -779,7 +800,6 @@ export * from './linux-entitlement.js';
 
 export * from './linux-mesh-neighbor.js';
 export * from './linux-babel-observer.js';
-export * from './linux-mptcp-management.js';
 export * from './linux-mptcp-contract.js';
 export * from './linux-starlink-reverse-egress.js';
 export * from './linux-neighbor-link.js';

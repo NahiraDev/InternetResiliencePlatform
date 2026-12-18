@@ -96,7 +96,7 @@ This is **namespace evidence, not hardware**. The harness refuses to run outside
 - Real authorized egress source and one-click provisioning (#463): no real provider, entitlement or byte metering exists; not claimed.
 - API durability #410: PostgreSQL-backed repositories and integration-test coverage exist in source; the `Validate repository` job, including real-PostgreSQL migration/drift validation, passed on exact SHA `73ce566`. Reconcile #410's tracker against its acceptance criteria without duplicating implementation. Production hosted-API database provisioning and operational evidence remain separate under #411, require owner approval, and do not block the Linux daemon package itself.
 - Real-host verification of DNS mutation under `User=irp` (PR #584 ships the narrow Polkit rule and proves it in the Debian 13 systemd container; it has not been run on a physical host).
-- IPv6 for local uplink failover; active MPTCP; `arm64`.
+- IPv6 local uplink failover is implemented and wired to the same runtime path (unit/wiring tests only) with optional IPv6 failback; it has no namespace E2E, packaged soak or physical-host evidence yet, so it is not claimed as release-verified. Active MPTCP and `arm64` remain unimplemented.
 - Production certification.
 
 ## Producing the release candidate (owner action)

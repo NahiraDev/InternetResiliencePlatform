@@ -32,11 +32,11 @@ import {
 } from './linux-route-discovery.js';
 import { LinuxHostConnectivityProvider } from './linux-host-connectivity-provider.js';
 import { LinuxUplinkFailover, type LinuxUplinkFailoverOptions } from './linux-uplink-failover.js';
-import { LinuxUplinkFailoverIPv6, type LinuxUplinkFailoverIPv6Options } from './linux-uplink-failover-ipv6.js';
 import {
-  LinuxMptcpManager,
-  createMptcpCommandRunner,
-} from './linux-mptcp-management.js';
+  LinuxUplinkFailoverIPv6,
+  type LinuxUplinkFailoverIPv6Options,
+} from './linux-uplink-failover-ipv6.js';
+import { LinuxMptcpManager, createMptcpCommandRunner } from './linux-mptcp-management.js';
 import { createMptcpContract } from './linux-mptcp-contract.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
 import {
@@ -198,8 +198,6 @@ export interface LinuxNetworkControlPlane {
   readonly uplinkFailover?: LinuxUplinkFailover;
   /** IPv6 uplink failover, when configured. */
   readonly uplinkFailoverIPv6?: LinuxUplinkFailoverIPv6;
-  /** MPTCP manager for active MPTCP endpoint/subflow/sysctl management. */
-  readonly mptcpManager: LinuxMptcpManager;
   /** The gateway plane composed here; the same object as `controlPlane.gatewaySelection`. */
   readonly gatewayPlane?: GatewayRegistrySelectionPlane;
   /** Read-only MPTCP kernel and endpoint diagnostics for the host network namespace. */
@@ -356,11 +354,13 @@ export function createLinuxNetworkControlPlane(
     new LinuxRouteDiscoveryProvider({
       ...(netns ? { netns } : {}),
       ...(interfaceMonitors.length ? { interfaceMonitors } : {}),
-      ...((uplinkFailover || uplinkFailoverIPv6) ? {
-        excludeRoute: (route) =>
-          (uplinkFailover?.excludesFromGeneralDiscovery?.(route) ?? false) ||
-          (uplinkFailoverIPv6?.excludesFromGeneralDiscovery?.(route) ?? false),
-      } : {}),
+      ...(uplinkFailover || uplinkFailoverIPv6
+        ? {
+            excludeRoute: (route) =>
+              (uplinkFailover?.excludesFromGeneralDiscovery?.(route) ?? false) ||
+              (uplinkFailoverIPv6?.excludesFromGeneralDiscovery?.(route) ?? false),
+          }
+        : {}),
     });
   routing.registerProvider(discoveryProvider);
   if (uplinkFailover) {
@@ -508,7 +508,9 @@ export function createLinuxNetworkControlPlane(
 
   // One owner of the tunnel lifecycle: the gateway when it exists, otherwise the handshake observer.
   const observationProviders: ObservationProvider[] =
-    (options.registerMptcp ?? process.platform === 'linux') ? [mptcp, mptcpManager.observationProvider] : [];
+    (options.registerMptcp ?? process.platform === 'linux')
+      ? [mptcp, mptcpManager.observationProvider]
+      : [];
   if (uplinkFailover) observationProviders.push(uplinkFailover.observationProvider);
   if (uplinkFailoverIPv6) observationProviders.push(uplinkFailoverIPv6.observationProvider);
   const gatewayDestination = options.gatewaySelection?.destination;
@@ -606,7 +608,6 @@ export function createLinuxNetworkControlPlane(
     ...(uplinkFailoverIPv6 ? { uplinkFailoverIPv6 } : {}),
     ...(gatewayPlane ? { gatewayPlane } : {}),
     mptcp,
-    mptcpManager,
     observationProviders,
     recover,
   };

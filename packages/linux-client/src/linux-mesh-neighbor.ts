@@ -14,8 +14,8 @@
  * - Works with zero neighbors: reports an empty list rather than fabricating data.
  */
 
-// import { execFile } from 'node:child_process'; // Unused
-// import { promisify } from 'node:util'; // Unused
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type {
   Observation,
   ObservationProvider,
@@ -23,7 +23,7 @@ import type {
   RuntimeContext,
 } from '@irp/resilience-runtime';
 
-// const execFileAsync = promisify(execFile); // Unused
+const execFileAsync = promisify(execFile);
 const IP_BINARY = 'ip';
 const BRIDGE_BINARY = 'bridge';
 const DEFAULT_TIMEOUT_MS = 2_500;
@@ -34,15 +34,44 @@ type CommandResult = {
   readonly exitCode: number;
 };
 
+type CommandRunner = (
+  binary: string,
+  args: readonly string[],
+  options: { timeoutMs: number },
+) => Promise<CommandResult>;
+
+/** Read-only runner over fixed argv (no shell); missing binaries map to exit 127. */
+const defaultCommandRunner: CommandRunner = async (binary, args, options) => {
+  try {
+    const result = await execFileAsync(binary, [...args], {
+      timeout: options.timeoutMs,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    return { stdout: result.stdout, stderr: result.stderr, exitCode: 0 };
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & {
+      stdout?: string;
+      stderr?: string;
+      code?: number | string;
+    };
+    if (failure.code === 'ENOENT') {
+      return { stdout: '', stderr: failure.message ?? `${binary} not found`, exitCode: 127 };
+    }
+    return {
+      stdout: failure.stdout ?? '',
+      stderr: failure.stderr ?? failure.message ?? 'command failed',
+      exitCode: typeof failure.code === 'number' ? failure.code : 1,
+    };
+  }
+};
+
 type RecordValue = Record<string, unknown>;
 
 const asRecord = (value: unknown): RecordValue | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as RecordValue)
     : undefined;
-
-// const readStrings = (value: string | undefined): string[] =>
-  //   value?.trim() ? value.trim().split(/\s+/).filter(Boolean) : []; // Unused
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -75,28 +104,18 @@ export interface MeshTopologyObservation {
 export class LinuxMeshNeighborObserver {
   private readonly timeoutMs: number;
   private readonly netns: string | undefined;
-  private readonly commandRunner: (
-    binary: string,
-    args: readonly string[],
-    options: { timeoutMs: number },
-  ) => Promise<CommandResult>;
+  private readonly commandRunner: CommandRunner;
 
-  constructor(options: {
-    readonly timeoutMs?: number;
-    readonly netns?: string;
-    readonly commandRunner?: (
-      binary: string,
-      args: readonly string[],
-      options: { timeoutMs: number },
-    ) => Promise<CommandResult>;
-  } = {}) {
+  constructor(
+    options: {
+      readonly timeoutMs?: number;
+      readonly netns?: string;
+      readonly commandRunner?: CommandRunner;
+    } = {},
+  ) {
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.netns = options?.netns;
-    this.commandRunner =
-      options?.commandRunner ??
-      (async (_binary, _args, _commandOptions) => {
-        return { stdout: '', stderr: 'no command runner configured', exitCode: 1 };
-      });
+    this.commandRunner = options?.commandRunner ?? defaultCommandRunner;
   }
 
   /** Observation provider for the runtime: reports mesh neighbor state. */
@@ -246,8 +265,8 @@ export class LinuxMeshNeighborObserver {
           }
         }
       } else if (result.exitCode !== 1) {
-          errors.push(`bridge fdb show: exit ${result.exitCode}`);
-        }
+        errors.push(`bridge fdb show: exit ${result.exitCode}`);
+      }
     } catch (error) {
       const code = (error as NodeJS.ErrnoException & { code?: string }).code;
       // bridge command not installed is not an error.
@@ -310,8 +329,8 @@ export class MeshEnrollmentRegistry {
 
   /** Enroll a neighbor with explicit consent. */
   enroll(enrollment: MeshNeighborEnrollment): void {
-    if (!enrollment.enabled && !enrollment.consentedAt) {
-      throw new Error('enrollment requires consent or enabled flag');
+    if (!enrollment.consentedAt) {
+      throw new Error('enrollment requires explicit consent');
     }
     this.enrollments.set(enrollment.nodeId, { ...enrollment });
   }
@@ -367,10 +386,7 @@ export class MeshEnrollmentRegistry {
         enrollment,
       };
     }
-    if (
-      enrollment.quarantineUntil &&
-      Date.parse(enrollment.quarantineUntil) > Date.now()
-    ) {
+    if (enrollment.quarantineUntil && Date.parse(enrollment.quarantineUntil) > Date.now()) {
       return {
         eligible: false,
         reason: `neighbor quarantined until ${enrollment.quarantineUntil}`,

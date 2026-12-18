@@ -106,25 +106,33 @@ The shipped service runs as `User=irp`; DNS write under that identity is limited
 
 This is the only section that mutates the host default route. It is optional until the operator has confirmed console recovery, independent uplinks, the exact probe destination and explicit authorization.
 
-The current implementation is limited to the IPv4 default route in the main table. It does not implement IPv6 or per-destination split routing. The feature is off by default. Configuration requires at least two real interface names and an IPv4 TCP probe endpoint independently reachable through each uplink. The documented controls are:
+The current implementation manages the IPv4 and/or IPv6 default route in the main table; the two families are independent and may each be enabled alone or both together. It does not implement policy routing or per-destination split routing. Each family is off by default and requires at least two real interface names and a TCP probe endpoint (IPv4 or IPv6 literal) independently reachable through each uplink of that family. The documented IPv4 controls are:
 
 - `IRP_UPLINK_FAILOVER_ENABLED=1`
 - `IRP_UPLINK_FAILOVER_INTERFACES=<preferred>,<secondary>`
 - `IRP_UPLINK_FAILOVER_PROBE_HOST=<IPv4-address>`
 - `IRP_UPLINK_FAILOVER_PROBE_PORT=<TCP-port>`
 - optional `IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD` (default 2)
-- `IRP_RUNTIME_MODE=live` and `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, plus effective `CAP_NET_ADMIN`
-- `IRP_GATEWAY_SELECTION_ENABLED` must remain disabled; uplink failover and gateway selection both manage routes and cannot be enabled together
+
+The independent IPv6 controls are:
+
+- `IRP_UPLINK_FAILOVER_IPV6_ENABLED=1`
+- `IRP_UPLINK_FAILOVER_IPV6_INTERFACES=<preferred>,<secondary>`
+- `IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST=<IPv6-address>`
+- `IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT=<TCP-port>`
+- optional `IRP_UPLINK_FAILOVER_IPV6_FAILURE_THRESHOLD` (default 2)
+
+Both families require `IRP_RUNTIME_MODE=live` and `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, plus effective `CAP_NET_ADMIN`. `IRP_GATEWAY_SELECTION_ENABLED` must remain disabled; uplink failover and gateway selection both manage routes and cannot be enabled together.
 
 Only after reviewing the original routes and the recovery plan:
 
-1. Enable the above settings in the approved test configuration and restart the service.
-2. Verify status reports live authorization and the intended two interfaces; do not proceed if any blocker remains.
-3. With the preferred uplink's physical link still up, interrupt only its upstream path to the configured probe and confirm the IPv4 default route moves to the secondary path and the post-change destination probe succeeds.
-4. Restore the preferred upstream and record behavior with failback disabled (the default): the route must not move back automatically.
-5. In a separate run, explicitly test controlled failback with `IRP_UPLINK_FAILBACK_ENABLED=1`, success threshold 3 and dwell 120000 ms. Confirm the route does not return until both the repeated-probe gate and dwell gate pass.
+1. Enable the above settings for the chosen family (IPv4, IPv6 or both) in the approved test configuration and restart the service.
+2. Verify status reports live authorization and the intended two interfaces for each enabled family; do not proceed if any blocker remains.
+3. With the preferred uplink's physical link still up, interrupt only its upstream path to the configured probe and confirm that family's default route moves to the secondary path and the post-change destination probe succeeds. Repeat separately for each enabled family: testing IPv4 does not prove IPv6 (or vice versa).
+4. Restore the preferred upstream and record behavior with that family's failback disabled (the default): the route must not move back automatically.
+5. In a separate run, explicitly test controlled failback with `IRP_UPLINK_FAILBACK_ENABLED=1` (or `IRP_UPLINK_FAILBACK_IPV6_ENABLED=1`), success threshold 3 and dwell 120000 ms. Confirm the route for that family does not return until both the repeated-probe gate and dwell gate pass.
 6. Test physical link-down separately. The kernel may already move traffic when a link disappears; this is not evidence that IRP's upstream-health failover ran.
-7. Confirm no foreign default route is removed/modified, only one IRP-owned route exists, and operator status/revert works.
+7. Confirm no foreign default route in either family is removed/modified, only one IRP-owned route exists per enabled family, and status reports the owned routes accurately. Local uplink failover has no operator revert command; after stopping the daemon, remove an IRP-owned route manually as described in [Uplink failover](../operations/linux-uplink-failover.md).
 8. Restore the original configuration and confirm final route and DNS state.
 
 Stop immediately and use local console recovery if route state differs from the expected transaction or connectivity cannot be independently verified. Do not test NetworkManager/systemd-networkd interactions on a host where losing connectivity would strand the operator.

@@ -16,6 +16,7 @@ const fakeIO = (
     daemonActive?: boolean;
     routes?: unknown[];
     links?: unknown[];
+    routesIPv6?: unknown[];
     health?: unknown;
     dnsOk?: boolean;
   } = {},
@@ -50,11 +51,17 @@ const fakeIO = (
         stdout: JSON.stringify([
           {
             ifname: 'eth0',
-            addr_info: [{ family: 'inet', local: '192.168.1.10' }],
+            addr_info: [
+              { family: 'inet', local: '192.168.1.10' },
+              { family: 'inet6', local: '2001:db8:1::10' },
+            ],
           },
           {
             ifname: 'wlan0',
-            addr_info: [{ family: 'inet', local: '192.168.2.10' }],
+            addr_info: [
+              { family: 'inet', local: '192.168.2.10' },
+              { family: 'inet6', local: '2001:db8:2::10' },
+            ],
           },
         ]),
       };
@@ -66,6 +73,8 @@ const fakeIO = (
           ],
         ),
       };
+    if (key === 'ip -j -6 route show default')
+      return { stdout: JSON.stringify(overrides.routesIPv6 ?? []) };
     if (key.startsWith('resolvectl dns '))
       return { stdout: `Link 2 (${args[1]}): 192.168.1.1 1.1.1.1` };
     if (key === 'systemctl is-active NetworkManager.service') throw new Error('inactive');
@@ -236,6 +245,91 @@ describe('enableDirectMode', () => {
     expect(withoutProbe.files.get('/etc/irp/irp.env')).not.toContain(
       'IRP_UPLINK_FAILOVER_ENABLED=1',
     );
+  });
+});
+
+describe('IPv6 Direct Mode failover', () => {
+  it('configures IPv6 failover only with two independent IPv6 uplinks and an IPv6 probe', async () => {
+    const routes = [
+      { dst: 'default', dev: 'eth0', gateway: '192.168.1.1', metric: 100 },
+      { dst: 'default', dev: 'wlan0', gateway: '192.168.2.1', metric: 600 },
+    ];
+    const routesIPv6 = [
+      { dst: 'default', dev: 'eth0', gateway: 'fe80::1', metric: 100 },
+      { dst: 'default', dev: 'wlan0', gateway: 'fe80::2', metric: 600 },
+    ];
+    const links = [
+      { ifname: 'eth0', flags: ['BROADCAST'], operstate: 'UP' },
+      { ifname: 'wlan0', flags: ['BROADCAST'], operstate: 'UP' },
+    ];
+    const configured = fakeIO({ routes, routesIPv6, links });
+    const report = await enableDirectMode(configured.io, {
+      probeHostIPv6: '2001:db8:ffff::1',
+      probePortIPv6: 443,
+    });
+    expect(report.state).toBe('healthy');
+    expect(report.managed?.failoverIPv6).toEqual({
+      enabled: true,
+      interfaces: ['eth0', 'wlan0'],
+    });
+    expect(report.managed?.failover.enabled).toBe(false);
+    const env = configured.files.get('/etc/irp/irp.env')!;
+    expect(env).toContain('IRP_UPLINK_FAILOVER_IPV6_ENABLED=1');
+    expect(env).toContain('IRP_UPLINK_FAILOVER_IPV6_INTERFACES=eth0,wlan0');
+    expect(env).toContain('IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST=2001:db8:ffff::1');
+    expect(env).toContain('IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT=443');
+    expect(env).not.toContain('IRP_UPLINK_FAILOVER_ENABLED=1');
+
+    const notConfigured = fakeIO({ routes, routesIPv6, links });
+    const noteOnly = await enableDirectMode(notConfigured.io);
+    expect(noteOnly.state).toBe('healthy');
+    expect(noteOnly.managed?.failoverIPv6.enabled).toBe(false);
+    expect(noteOnly.reasons.join(' ')).toContain('--probe-host-ipv6');
+    expect(notConfigured.files.get('/etc/irp/irp.env')).not.toContain(
+      'IRP_UPLINK_FAILOVER_IPV6_ENABLED=1',
+    );
+  });
+
+  it('configures only IPv6 failover when IPv4 has a single upstream', async () => {
+    const configured = fakeIO({
+      routesIPv6: [
+        { dst: 'default', dev: 'eth0', gateway: 'fe80::1', metric: 100 },
+        { dst: 'default', dev: 'wlan0', gateway: 'fe80::2', metric: 600 },
+      ],
+      links: [
+        { ifname: 'eth0', flags: ['BROADCAST'], operstate: 'UP' },
+        { ifname: 'wlan0', flags: ['BROADCAST'], operstate: 'UP' },
+      ],
+    });
+    const report = await enableDirectMode(configured.io, {
+      probeHostIPv6: '2001:db8:ffff::1',
+      probePortIPv6: 443,
+    });
+    expect(report.managed?.failover).toEqual({ enabled: false, interfaces: [] });
+    expect(report.managed?.failoverIPv6).toEqual({
+      enabled: true,
+      interfaces: ['eth0', 'wlan0'],
+    });
+    expect(report.reasons.join(' ')).not.toContain('single upstream');
+  });
+
+  it('accepts an IPv6-only upstream host without an IPv4 default route', async () => {
+    const configured = fakeIO({
+      links: [{ ifname: 'eth0', flags: ['BROADCAST'], operstate: 'UP' }],
+      routesIPv6: [{ dst: 'default', dev: 'eth0', gateway: 'fe80::1', metric: 100 }],
+    });
+    const report = await enableDirectMode(configured.io);
+    expect(report.state).toBe('healthy');
+    expect(report.preflight.defaultRoutesIPv6).toHaveLength(1);
+    expect(report.reasons.join(' ')).toContain('single upstream');
+  });
+
+  it('treats the host as no-upstream when neither address family has a default route', async () => {
+    const harness = fakeIO({ routes: [], routesIPv6: [] });
+    const report = await enableDirectMode(harness.io);
+    expect(report.state).toBe('no-upstream');
+    expect(report.managed).toBeNull();
+    expect(harness.files.get('/etc/irp/irp.env')).toContain('IRP_RUNTIME_MODE=safe');
   });
 });
 

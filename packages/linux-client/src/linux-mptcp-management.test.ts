@@ -32,7 +32,11 @@ function buildManager(options: {
     if (name in sysctlResults) return sysctlResults[name]!;
     throw new Error(`ENOENT: no such file or directory, open '${name}'`);
   };
-  const manager = new LinuxMptcpManager({ commandRunner: runner, sysctlReader, ...(options.sysctlWriter ? { sysctlWriter: options.sysctlWriter } : {}) });
+  const manager = new LinuxMptcpManager({
+    commandRunner: runner,
+    sysctlReader,
+    ...(options.sysctlWriter ? { sysctlWriter: options.sysctlWriter } : {}),
+  });
   return { manager, commandResults, sysctlResults };
 }
 
@@ -154,9 +158,7 @@ describe('LinuxMptcpManager', () => {
     const { manager } = buildManager({
       commandResults: {
         '-j mptcp endpoint show': {
-          stdout: JSON.stringify([
-            { addr: '10.0.0.1', dev: 'eth0', flags: ['active'] },
-          ]),
+          stdout: JSON.stringify([{ addr: '10.0.0.1', dev: 'eth0', flags: ['active'] }]),
           stderr: '',
           exitCode: 0,
         },
@@ -175,9 +177,7 @@ describe('LinuxMptcpManager', () => {
     const { manager } = buildManager({
       commandResults: {
         '-j mptcp subflow show': {
-          stdout: JSON.stringify([
-            { addr: '10.0.0.1', port: 51820, dev: 'eth0' },
-          ]),
+          stdout: JSON.stringify([{ addr: '10.0.0.1', port: 51820, dev: 'eth0' }]),
           stderr: '',
           exitCode: 0,
         },
@@ -360,7 +360,11 @@ describe('LinuxMptcpManager', () => {
     const { manager } = buildManager({
       commandResults: {
         '-j mptcp endpoint show': { stdout: '[]', stderr: '', exitCode: 0 },
-        '-j mptcp subflow show': { stdout: '', stderr: "Command 'subflow' is unknown", exitCode: 255 },
+        '-j mptcp subflow show': {
+          stdout: '',
+          stderr: "Command 'subflow' is unknown",
+          exitCode: 255,
+        },
       },
       sysctlResults: { enabled: '1' },
     });
@@ -401,5 +405,135 @@ describe('LinuxMptcpManager', () => {
     } as unknown as LinuxMptcpEndpointConfig);
     expect(result.ok).toBe(false);
     expect(result.error).toContain('IP literal');
+  });
+});
+
+describe('LinuxMptcpManager mutation safety', () => {
+  it('captures the pre-mutation snapshot before changing endpoints', async () => {
+    const commands: string[] = [];
+    let endpointState = ['10.0.0.1'];
+    const sysctls: Record<string, string> = {
+      enabled: '1',
+      path_manager: 'kernel',
+      scheduler: 'default',
+    };
+    const manager = new LinuxMptcpManager({
+      commandRunner: async (_binary, args) => {
+        const key = args.join(' ');
+        commands.push(key);
+        if (key === '-j mptcp endpoint show') {
+          return {
+            stdout: JSON.stringify(endpointState.map((addr) => ({ addr }))),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (key === '-j mptcp subflow show') {
+          return { stdout: '[]', stderr: '', exitCode: 0 };
+        }
+        if (key === '-x mptcpd') return { stdout: '', stderr: '', exitCode: 1 };
+        if (key === 'mptcp endpoint add 10.0.0.2 dev eth1') {
+          endpointState = [...endpointState, '10.0.0.2'];
+          return { stdout: '', stderr: '', exitCode: 0 };
+        }
+        return { stdout: '', stderr: 'unexpected command', exitCode: 1 };
+      },
+      sysctlReader: async (name) => {
+        if (name in sysctls) return sysctls[name]!;
+        throw new Error('ENOENT');
+      },
+    });
+    const result = await manager.addEndpoint({ address: '10.0.0.2', interfaceName: 'eth1' });
+    expect(result.ok).toBe(true);
+    expect(result.snapshot?.endpoints).toEqual(['10.0.0.1']);
+    const mutationIndex = commands.indexOf('mptcp endpoint add 10.0.0.2 dev eth1');
+    expect(mutationIndex).toBeGreaterThan(-1);
+    // Both discovery reads of the snapshot precede the mutating command.
+    const lastSnapshotRead = commands.lastIndexOf('-j mptcp subflow show');
+    expect(lastSnapshotRead).toBeLessThan(mutationIndex);
+  });
+
+  it('captures the pre-mutation snapshot before changing sysctls', async () => {
+    const writes: string[] = [];
+    const sysctls: Record<string, string> = {
+      enabled: '1',
+      path_manager: 'kernel',
+      scheduler: 'default',
+    };
+    const manager = new LinuxMptcpManager({
+      commandRunner: async (_binary, args) => {
+        const key = args.join(' ');
+        if (key === '-j mptcp endpoint show') return { stdout: '[]', stderr: '', exitCode: 0 };
+        if (key === '-j mptcp subflow show') return { stdout: '[]', stderr: '', exitCode: 0 };
+        if (key === '-x mptcpd') return { stdout: '', stderr: '', exitCode: 1 };
+        return { stdout: '', stderr: 'unexpected command', exitCode: 1 };
+      },
+      sysctlReader: async (name) => {
+        if (name in sysctls) return sysctls[name]!;
+        throw new Error('ENOENT');
+      },
+      sysctlWriter: async (name, value) => {
+        writes.push(`${name}=${value.trim()}`);
+        sysctls[name] = value.trim();
+      },
+    });
+    const result = await manager.setSysctl({ name: 'scheduler', value: 'redundant' });
+    expect(result.ok).toBe(true);
+    expect(result.snapshot?.sysctls.scheduler).toBe('default');
+    expect(writes).toEqual(['scheduler=redundant']);
+  });
+
+  it('refuses to mutate when the pre-mutation snapshot cannot be captured', async () => {
+    const commands: string[] = [];
+    const writes: string[] = [];
+    const manager = new LinuxMptcpManager({
+      commandRunner: async (_binary, args) => {
+        const key = args.join(' ');
+        commands.push(key);
+        if (key === '-j mptcp endpoint show') {
+          return { stdout: '', stderr: 'permission denied', exitCode: 1 };
+        }
+        if (key === '-x mptcpd') return { stdout: '', stderr: '', exitCode: 1 };
+        return { stdout: '', stderr: '', exitCode: 0 };
+      },
+      sysctlReader: async (name) => {
+        if (name === 'enabled') return '1';
+        if (name === 'path_manager') return 'kernel';
+        throw new Error('ENOENT');
+      },
+      sysctlWriter: async (name) => {
+        writes.push(name);
+      },
+    });
+    const endpointResult = await manager.addEndpoint({ address: '10.0.0.2' });
+    expect(endpointResult.ok).toBe(false);
+    expect(endpointResult.error).toContain('snapshot');
+    const subflowResult = await manager.addSubflow({ address: '10.0.0.2', port: 443 });
+    expect(subflowResult.ok).toBe(false);
+    const sysctlResult = await manager.setSysctl({ name: 'scheduler', value: 'redundant' });
+    expect(sysctlResult.ok).toBe(false);
+    expect(commands.some((command) => command.startsWith('mptcp endpoint add'))).toBe(false);
+    expect(commands.some((command) => command.startsWith('mptcp subflow add'))).toBe(false);
+    expect(writes).toEqual([]);
+  });
+
+  it('rejects invalid subflow ports before touching the host', async () => {
+    const commands: string[] = [];
+    const manager = new LinuxMptcpManager({
+      commandRunner: async (_binary, args) => {
+        commands.push(args.join(' '));
+        return { stdout: '', stderr: '', exitCode: 1 };
+      },
+      sysctlReader: async (name) =>
+        name === 'enabled'
+          ? '1'
+          : name === 'path_manager'
+            ? 'kernel'
+            : Promise.reject(new Error('ENOENT')),
+    });
+    const result = await manager.addSubflow({ address: '10.0.0.2', port: 0 });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain('port');
+    expect(commands.some((c) => c.startsWith('mptcp subflow add'))).toBe(false);
   });
 });

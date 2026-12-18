@@ -15,6 +15,7 @@
 ## What the system will not do automatically
 
 - It will never mutate routes or DNS unless you set both `IRP_RUNTIME_MODE=live` and `IRP_ENABLE_LIVE_ROUTE_MUTATION=true` in `/etc/irp/irp.env` and restart the service.
+- It will not enable IPv4 or IPv6 local uplink failover unless you explicitly configure it, either with the Direct Mode probe flags above or the `IRP_UPLINK_FAILOVER_*` / `IRP_UPLINK_FAILOVER_IPV6_*` keys in [Local uplink failover](linux-uplink-failover.md).
 - Even then, live route mutation is granted only when the process is on Linux, holds `CAP_NET_ADMIN`, and `ip` is on PATH.
 - **DNS write under `User=irp` is narrow.** Besides the live opt-ins, it additionally requires `resolvectl`, `polkitd` and the exact root-owned IRP Polkit rule that the Debian package installs (root, `euid === 0`, is also supported). When any of these is missing the daemon reports it as a blocker and does not pretend the capability exists. The narrow rule has been verified in the disposable Debian 13 systemd container; physical-host verification is still open (#323).
 - There is no second control plane. All mutation goes through `@irp/resilience-runtime` and `PrivilegedMutationBoundary`.
@@ -55,17 +56,22 @@ Without systemd: `IRP_STATE_DIR=$HOME/.irp IRP_CONTROL_SOCKET=$HOME/.irp/irp.soc
 
 ## Direct Mode: one-action activation (recommended)
 
-Direct Mode manages your **existing** physical connection(s) — no VPN, proxy, tunnel, remote gateway or external provider is installed, started or required. One explicit action performs a read-only preflight (distro/kernel, root, systemd unit, physical interfaces, default routes, route manager, per-link DNS, a real resolver lookup), takes a verbatim backup of `/etc/irp/irp.env`, writes only the Direct Mode keys (`IRP_RUNTIME_MODE=live`, `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, `IRP_RUNTIME_ENABLED=1`), enables/starts the service, and verifies through the daemon's own health that it is genuinely live-authorized and managing:
+Direct Mode manages your **existing** physical connection(s) — no VPN, proxy, tunnel, remote gateway or external provider is installed, started or required. One explicit action performs a read-only preflight (distro/kernel, root, systemd unit, physical interfaces, IPv4 and IPv6 default routes, route manager, per-link DNS, a real resolver lookup), takes a verbatim backup of `/etc/irp/irp.env`, writes only the Direct Mode keys (`IRP_RUNTIME_MODE=live`, `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, `IRP_RUNTIME_ENABLED=1`) plus the optional family failover keys when two independent uplinks and explicit probes are supplied, enables/starts the service, and verifies through the daemon's own health that it is genuinely live-authorized and managing:
 
 ```bash
 sudo irp enable --direct
-# Two genuinely independent uplinks? Also configure the failover probe (IPv4 literal
-# reachable via both uplinks) in the same action:
+# Two genuinely independent uplinks? Also configure the failover probe (an IP literal
+# of that family reachable via both uplinks). IPv4 and IPv6 are configured separately:
 sudo irp enable --direct --probe-host <ipv4> --probe-port <port>
+sudo irp enable --direct --probe-host-ipv6 <ipv6> --probe-port-ipv6 <port>
+# Both families have two independent uplinks? Pass both pairs in one action:
+sudo irp enable --direct \
+  --probe-host <ipv4> --probe-port <port> \
+  --probe-host-ipv6 <ipv6> --probe-port-ipv6 <port>
 sudo irp status
 ```
 
-The result is printed as JSON with `state` one of `healthy`, `degraded`, `blocked` or `no-upstream`, plus the exact reasons. Exit code is non-zero unless `healthy`. With one physical connection there is no failover to claim — the daemon monitors it and recovers what it safely can; with two, a dedicated 1-second interface-bound probe loop detects a dead active uplink and wakes the scheduler immediately instead of waiting for the 30-second cycle, and the route change still goes through the canonical verified transaction. Session continuity across a failover is **not** guaranteed: existing TCP/UDP flows through the old default route are interrupted by the route change; new connections use the new uplink.
+The result is printed as JSON with `state` one of `healthy`, `degraded`, `blocked` or `no-upstream`, plus the exact reasons. Exit code is non-zero unless `healthy`. If the preflight finds two independent uplinks of a family but the matching probe flags were not supplied, it reports a note and leaves that family's failover off rather than guessing a probe target. With one physical connection (or a single upstream in each family) there is no failover to claim — the daemon monitors it and recovers what it safely can; with two uplinks in a configured family, a dedicated 1-second interface-bound probe loop detects a dead active uplink and wakes the scheduler immediately instead of waiting for the 30-second cycle, and the route change still goes through the canonical verified transaction. See [Local uplink failover](linux-uplink-failover.md) for every failover/failback variable and the current evidence limits. Session continuity across a failover is **not** guaranteed: existing TCP/UDP flows through the old default route are interrupted by the route change; new connections use the new uplink.
 
 Undo at any time (restores the pre-activation configuration lines verbatim — whatever they were before activation — and restarts the service in that configuration if it is running):
 
@@ -115,7 +121,7 @@ This confirms the honest status surface is working.
 | `IRP_ENABLE_LIVE_ROUTE_MUTATION` | unset   | Must be exactly `true` for live route mutation.                                       |
 | `IRP_RUNTIME_ENABLED`            | `1`     | Run the periodic 30 s cycle.                                                          |
 
-After editing, `sudo systemctl restart irp-daemon`.
+Optional local IPv4 and IPv6 failover/failback keys are documented in [Local uplink failover](linux-uplink-failover.md). Direct Mode writes the family failover keys only when two independent uplinks of that family and matching literal probes are supplied; `irp disable --direct` restores the pre-activation configuration verbatim. After editing `/etc/irp/irp.env`, `sudo systemctl restart irp-daemon`.
 
 ## What the system will and will not do
 
@@ -177,6 +183,7 @@ The MPTCP observer does not change sysctls or endpoint entries. It deliberately 
 
 ## Current limitations (do not ignore)
 
+- Local uplink failover/failback has isolated network-namespace evidence for IPv4 only. IPv6 failover is implemented and wired through the same runtime path, with unit and wiring tests only; it has no namespace, packaged-soak or physical-host evidence yet. Neither family has physical-hardware acceptance (#323).
 - Linux MPTCP is currently observed, not automatically configured or enforced for all applications.
 - DNS write under `User=irp` is limited to the narrow packaged Polkit rule and is container-verified only; physical-host verification remains open (#323).
 - The packaged-daemon soak, including opt-in controlled failback, passed on main SHA `4a825323` in isolated network namespaces (6/6 failovers, 12/12 failback checks, 158 samples, zero violations); no physical-host or hardware soak has been recorded yet (#323).

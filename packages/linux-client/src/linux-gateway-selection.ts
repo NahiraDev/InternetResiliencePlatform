@@ -543,7 +543,9 @@ export function readLinuxUplinkFailoverIPv6Environment(
     65_535,
   );
   const missing = [
-    ...(uplinks.length >= 2 ? [] : ['IRP_UPLINK_FAILOVER_IPV6_INTERFACES (at least two interfaces)']),
+    ...(uplinks.length >= 2
+      ? []
+      : ['IRP_UPLINK_FAILOVER_IPV6_INTERFACES (at least two interfaces)']),
     ...(probeHost ? [] : ['IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST']),
     ...(probePort ? [] : ['IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT']),
   ];
@@ -747,6 +749,12 @@ export function readLinuxNetworkingEnvironment(
   );
   if (failbackRequested && !uplinkFailoverRequested) {
     errors.push('uplink failback: requires IRP_UPLINK_FAILOVER_ENABLED=1');
+  }
+  const failbackIPv6Requested = TRUE_VALUES.has(
+    (env.IRP_UPLINK_FAILBACK_IPV6_ENABLED ?? '').trim().toLowerCase(),
+  );
+  if (failbackIPv6Requested && !uplinkFailoverIPv6Requested) {
+    errors.push('IPv6 uplink failback: requires IRP_UPLINK_FAILOVER_IPV6_ENABLED=1');
   }
   return {
     ...(wireGuard ? { wireGuard } : {}),
