@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { authorizeHost, hasExactIrpDnsPolkitRule, readEffectiveCapabilities, type HostFacts } from './host-authorization.js';
+import {
+  authorizeHost,
+  hasExactIrpDnsPolkitRule,
+  readEffectiveCapabilities,
+  type HostFacts,
+} from './host-authorization.js';
 
 const facts = (over: Partial<HostFacts> = {}): HostFacts => ({
   platform: 'linux',
@@ -26,8 +31,22 @@ describe('authorizeHost', () => {
     const a = authorizeHost(live, facts());
     expect(a.liveActive).toBe(true);
     expect(a.effectiveMode).toBe('live');
-    expect(a.trust.capabilities).toEqual(['network.observe', 'route.write', 'connectivity.failover', 'dns.write']);
-    expect(a.trust.allowedActions).toEqual(expect.arrayContaining(['route_change', 'connectivity_failover', 'dns_switch']));
+    expect(a.trust.capabilities).toEqual([
+      'network.observe',
+      'route.write',
+      'connectivity.failover',
+      'tunnel.write',
+      'network.route',
+      'dns.write',
+    ]);
+    expect(a.trust.allowedActions).toEqual(
+      expect.arrayContaining([
+        'route_change',
+        'connectivity_failover',
+        'dns_switch',
+        'tunnel_switch',
+      ]),
+    );
     expect(a.blockers).toEqual([]);
   });
 
@@ -106,7 +125,13 @@ describe('hasExactIrpDnsPolkitRule', () => {
       '});',
     ].join(String.fromCharCode(10));
     expect(hasExactIrpDnsPolkitRule(rule)).toBe(true);
-    expect(hasExactIrpDnsPolkitRule(rule + String.fromCharCode(10) + 'polkit.addRule(function () { return polkit.Result.YES; });')).toBe(false);
+    expect(
+      hasExactIrpDnsPolkitRule(
+        rule +
+          String.fromCharCode(10) +
+          'polkit.addRule(function () { return polkit.Result.YES; });',
+      ),
+    ).toBe(false);
   });
 });
 
@@ -125,7 +150,8 @@ describe('isAccountUid', () => {
 
 describe('readEffectiveCapabilities', () => {
   it('parses CapEff from /proc status text', () => {
-    const text = 'Name:\tnode\nCapInh:\t0000000000000000\nCapEff:\t0000000000001000\nCapBnd:\t000001ffffffffff\n';
+    const text =
+      'Name:\tnode\nCapInh:\t0000000000000000\nCapEff:\t0000000000001000\nCapBnd:\t000001ffffffffff\n';
     expect(readEffectiveCapabilities(text)).toBe(0x1000n);
     expect((readEffectiveCapabilities(text)! & (1n << 12n)) !== 0n).toBe(true);
   });
@@ -145,9 +171,19 @@ describe('onPath', () => {
 
 describe('classifyAdapters', () => {
   const adapters = [
-    { adapterId: 'net', subsystem: 'routing', capabilities: ['network.observe', 'route.write'], supportsLive: true },
+    {
+      adapterId: 'net',
+      subsystem: 'routing',
+      capabilities: ['network.observe', 'route.write'],
+      supportsLive: true,
+    },
     { adapterId: 'dns', subsystem: 'dns', capabilities: ['dns.write'], supportsLive: true },
-    { adapterId: 'obs', subsystem: 'kernel', capabilities: ['network.observe'], supportsLive: false },
+    {
+      adapterId: 'obs',
+      subsystem: 'kernel',
+      capabilities: ['network.observe'],
+      supportsLive: false,
+    },
   ];
   it('does not treat supportsLive as operational when the host has not authorized it', async () => {
     const { classifyAdapters } = await import('./host-authorization.js');
@@ -158,8 +194,16 @@ describe('classifyAdapters', () => {
   it('marks adapters live only when every privileged capability is granted', async () => {
     const { classifyAdapters } = await import('./host-authorization.js');
     const nonRoot = classifyAdapters(adapters, authorizeHost(live, facts({ euid: 995 })));
-    expect(nonRoot.map((a) => a.effective)).toEqual(['live-authorized', 'host-blocked', 'safe-only']);
+    expect(nonRoot.map((a) => a.effective)).toEqual([
+      'live-authorized',
+      'host-blocked',
+      'safe-only',
+    ]);
     const root = classifyAdapters(adapters, authorizeHost(live, facts()));
-    expect(root.map((a) => a.effective)).toEqual(['live-authorized', 'live-authorized', 'safe-only']);
+    expect(root.map((a) => a.effective)).toEqual([
+      'live-authorized',
+      'live-authorized',
+      'safe-only',
+    ]);
   });
 });

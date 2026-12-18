@@ -11,7 +11,11 @@
 import type { Buffer } from 'node:buffer';
 
 export type FfiNapiModule = {
-  Library: (library: string, methods: Record<string, [string, string[]]>) => unknown;
+  Library: (library: unknown, methods: Record<string, [string, string[]]>) => unknown;
+  DynamicLibrary: {
+    new (path: string, mode?: number): unknown;
+    readonly FLAGS: { readonly RTLD_NOW: number };
+  };
   types: {
     readonly void: unknown;
     readonly int: unknown;

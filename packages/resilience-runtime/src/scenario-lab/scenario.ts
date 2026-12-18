@@ -59,6 +59,19 @@ const SCENARIO_EPOCH_MS = Date.parse('2026-01-01T00:00:00.000Z');
  */
 const SCENARIO_DEADLINE_MS = 10 * 60_000;
 
+/**
+ * Telemetry-freshness window for the scenario lab.
+ *
+ * Scenario observations carry seed-derived timestamps pinned to a fixed epoch so
+ * two runs of the same definition are byte-comparable. Those timestamps age with
+ * wall-clock time, so a production-sized freshness window would mark every
+ * scenario observation stale some time after the epoch and silently block every
+ * mutating cycle. The lab replays a deterministic, captured stream: its
+ * observations are fresh by construction, and the window only has to stay above
+ * the age of the pinned epoch for any foreseeable run.
+ */
+const SCENARIO_TELEMETRY_FRESHNESS_MS = 100 * 365 * 24 * 60 * 60 * 1000;
+
 const buildObservation = (
   scenario: ScenarioDefinition,
   stepIndex: number,
@@ -112,11 +125,7 @@ const buildObservation = (
   };
 };
 
-const cycleContext = (
-  scenario: ScenarioDefinition,
-  allowedActions: readonly ActionIntent[],
-  cycleIndex: number,
-) => ({
+const cycleContext = (scenario: ScenarioDefinition, allowedActions: readonly ActionIntent[]) => ({
   mode: 'simulation' as const,
   securityContext: { trusted: true },
   capabilitySnapshot: createCapabilitySnapshot(
@@ -128,13 +137,16 @@ const cycleContext = (
     allowedActions: [...allowedActions],
     deniedActions: [],
     simulationOnly: false,
+    telemetryFreshnessMs: SCENARIO_TELEMETRY_FRESHNESS_MS,
   }),
-  // A scenario-derived deadline. Without it the runtime defaults to
-  // `now + 5s`, so a run that happened to be slower than five seconds produced a
-  // different decision than an identical faster run.
-  deadline: new Date(
-    SCENARIO_EPOCH_MS + (cycleIndex + 1) * 60_000 + SCENARIO_DEADLINE_MS,
-  ).toISOString(),
+  // A scenario-derived deadline, anchored at cycle start. Without it the runtime
+  // defaults to `now + 5s`, so a run that happened to be slower than five seconds
+  // produced a different decision than an identical faster run. Anchoring at `now`
+  // (instead of the fixed scenario epoch) keeps the bound real without letting
+  // wall-clock time move past the epoch and expire every cycle's deadline. The
+  // deadline value is not part of the compared record projection, so cross-run
+  // determinism is kept.
+  deadline: new Date(Date.now() + SCENARIO_DEADLINE_MS).toISOString(),
 });
 
 /** Runs a scenario deterministically through the canonical runtime. */
@@ -154,7 +166,7 @@ export const runScenario = async (scenario: ScenarioDefinition): Promise<Scenari
   );
   const records: DecisionRecord[] = [];
   for (let index = 0; index < observations.length; index++) {
-    const context = cycleContext(scenario, scenario.allowedActions, index);
+    const context = cycleContext(scenario, scenario.allowedActions);
     records.push(
       await runtime.cycle({
         ...context,

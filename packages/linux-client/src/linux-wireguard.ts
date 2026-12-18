@@ -11,10 +11,20 @@ import {
 } from '@irp/tunnel/wireguard';
 import { LinuxWireGuardRouteDiscoveryProvider } from './linux-wireguard-route-discovery.js';
 
-const WIREGUARD_KEY_PATTERN = /^[A-Za-z0-9+/]{43}=$/;
-const CREDENTIAL_REFERENCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const INTERFACE_NAME_PATTERN = /^[A-Za-z0-9_.-]{1,15}$/;
+export const WIREGUARD_KEY_PATTERN = /^[A-Za-z0-9+/]{43}=$/;
+export const CREDENTIAL_REFERENCE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export const INTERFACE_NAME_PATTERN = /^[A-Za-z0-9_.-]{1,15}$/;
 const DOMAIN_LABEL_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+
+/** Validates a WireGuard endpoint host (IP literal or DNS hostname). Shared with gateway enrollment. */
+export function validateWireGuardEndpointHost(host: string): string {
+  return validateEndpointHost(host);
+}
+
+/** Validates one CIDR entry. Shared with gateway enrollment. */
+export function validateWireGuardCidr(value: string, name: string): string {
+  return validateCidr(value, name);
+}
 
 export interface LinuxWireGuardConfiguration {
   readonly interfaceName: string;
@@ -43,10 +53,7 @@ export interface LinuxWireGuardIntegrationDependencies {
   readonly commandRunner?: CommandRunner;
 }
 
-const required = (
-  env: Readonly<Record<string, string | undefined>>,
-  name: string,
-): string => {
+const required = (env: Readonly<Record<string, string | undefined>>, name: string): string => {
   const value = env[name]?.trim();
   if (!value) throw new Error(`${name} is required when IRP_TUNNEL_ENABLED=1`);
   return value;
@@ -67,7 +74,10 @@ const validateEndpointHost = (host: string): string => {
   }
   if (isIP(host) !== 0) return host;
   const labels = host.endsWith('.') ? host.slice(0, -1).split('.') : host.split('.');
-  if (labels.length === 0 || labels.some((label) => label.length > 63 || !DOMAIN_LABEL_PATTERN.test(label))) {
+  if (
+    labels.length === 0 ||
+    labels.some((label) => label.length > 63 || !DOMAIN_LABEL_PATTERN.test(label))
+  ) {
     throw new Error('IRP_WIREGUARD_ENDPOINT_HOST must be an IP literal or DNS hostname');
   }
   return host;
@@ -91,7 +101,10 @@ export function parseLinuxWireGuardConfiguration(
   env: Readonly<Record<string, string | undefined>>,
 ): LinuxWireGuardConfiguration {
   const endpointHost = validateEndpointHost(required(env, 'IRP_WIREGUARD_ENDPOINT_HOST'));
-  const endpointPort = parsePort(required(env, 'IRP_WIREGUARD_ENDPOINT_PORT'), 'IRP_WIREGUARD_ENDPOINT_PORT');
+  const endpointPort = parsePort(
+    required(env, 'IRP_WIREGUARD_ENDPOINT_PORT'),
+    'IRP_WIREGUARD_ENDPOINT_PORT',
+  );
   const peerPublicKey = required(env, 'IRP_WIREGUARD_PEER_PUBLIC_KEY');
   if (!WIREGUARD_KEY_PATTERN.test(peerPublicKey)) {
     throw new Error('IRP_WIREGUARD_PEER_PUBLIC_KEY must be a valid WireGuard public key');
@@ -104,25 +117,38 @@ export function parseLinuxWireGuardConfiguration(
 
   const interfaceName = env.IRP_WIREGUARD_INTERFACE_NAME?.trim() || 'irpwg0';
   if (!INTERFACE_NAME_PATTERN.test(interfaceName)) {
-    throw new Error('IRP_WIREGUARD_INTERFACE_NAME must be a Linux interface name of at most 15 characters');
+    throw new Error(
+      'IRP_WIREGUARD_INTERFACE_NAME must be a Linux interface name of at most 15 characters',
+    );
   }
 
-  const addressCidr = validateCidr(required(env, 'IRP_WIREGUARD_ADDRESS_CIDR'), 'IRP_WIREGUARD_ADDRESS_CIDR');
+  const addressCidr = validateCidr(
+    required(env, 'IRP_WIREGUARD_ADDRESS_CIDR'),
+    'IRP_WIREGUARD_ADDRESS_CIDR',
+  );
   const allowedIPs = required(env, 'IRP_WIREGUARD_ALLOWED_IPS')
     .split(',')
     .map((value) => validateCidr(value.trim(), 'IRP_WIREGUARD_ALLOWED_IPS'));
-  if (allowedIPs.length === 0 || allowedIPs.length > 64 || new Set(allowedIPs).size !== allowedIPs.length) {
+  if (
+    allowedIPs.length === 0 ||
+    allowedIPs.length > 64 ||
+    new Set(allowedIPs).size !== allowedIPs.length
+  ) {
     throw new Error('IRP_WIREGUARD_ALLOWED_IPS must contain between 1 and 64 unique CIDR entries');
   }
   if (allowedIPs.includes('0.0.0.0/0') || allowedIPs.includes('::/0')) {
-    throw new Error('Default-route AllowedIPs require the separate full-tunnel route/egress integration');
+    throw new Error(
+      'Default-route AllowedIPs require the separate full-tunnel route/egress integration',
+    );
   }
 
   // This integration increment deliberately exposes split-tunnel peer configuration only.
   // Full-tunnel host routing waits for the separate route/egress integration.
   const routingMode = env.IRP_WIREGUARD_ROUTING_MODE?.trim() || 'splitTunnel';
   if (routingMode !== 'splitTunnel') {
-    throw new Error('IRP_WIREGUARD_ROUTING_MODE supports splitTunnel only; fullTunnel requires the separate route/egress integration');
+    throw new Error(
+      'IRP_WIREGUARD_ROUTING_MODE supports splitTunnel only; fullTunnel requires the separate route/egress integration',
+    );
   }
 
   const autoConnectRaw = env.IRP_WIREGUARD_AUTOCONNECT?.trim() || '0';
@@ -140,6 +166,46 @@ export function parseLinuxWireGuardConfiguration(
     throw new Error('IRP_WIREGUARD_KEEPALIVE_SECONDS must be an integer between 0 and 65535');
   }
 
+  return buildLinuxWireGuardConfiguration({
+    endpointHost,
+    endpointPort,
+    peerPublicKey,
+    credentialRef,
+    interfaceName,
+    addressCidr,
+    allowedIPs,
+    keepaliveSeconds,
+    autoConnect,
+  });
+}
+
+/**
+ * Builds the validated WireGuard configuration from already-validated fields.
+ * Shared by the environment reader above and gateway enrollment, so both paths
+ * produce byte-identical tunnel configurations.
+ */
+export function buildLinuxWireGuardConfiguration(input: {
+  readonly endpointHost: string;
+  readonly endpointPort: number;
+  readonly peerPublicKey: string;
+  readonly credentialRef: string;
+  readonly interfaceName: string;
+  readonly addressCidr: string;
+  readonly allowedIPs: readonly string[];
+  readonly keepaliveSeconds: number;
+  readonly autoConnect: boolean;
+}): LinuxWireGuardConfiguration {
+  const {
+    endpointHost,
+    endpointPort,
+    peerPublicKey,
+    credentialRef,
+    interfaceName,
+    addressCidr,
+    allowedIPs,
+    keepaliveSeconds,
+    autoConnect,
+  } = input;
   const keepaliveMs = keepaliveSeconds * 1_000;
   const tunnel: TunnelConfiguration = {
     endpoint: {
@@ -161,8 +227,16 @@ export function parseLinuxWireGuardConfiguration(
     credentialRef,
     securityProfile: 'strict',
     capabilities: [
-      'ipv4', 'ipv6', 'udp', 'splitRouting', 'systemWide',
-      'authentication', 'keepalive', 'reconnect', 'healthCheck', 'killSwitch',
+      'ipv4',
+      'ipv6',
+      'udp',
+      'splitRouting',
+      'systemWide',
+      'authentication',
+      'keepalive',
+      'reconnect',
+      'healthCheck',
+      'killSwitch',
     ],
     keepalive: { enabled: keepaliveSeconds > 0, intervalMs: keepaliveMs, timeoutMs: 5_000 },
     mtu: { validationStatus: 'unknown' },
@@ -194,7 +268,9 @@ export class SystemdWireGuardCredentialStore implements WireGuardCredentialStore
   constructor(credentialsDirectory = process.env.CREDENTIALS_DIRECTORY) {
     const directory = credentialsDirectory?.trim();
     if (!directory) {
-      throw new Error('WireGuard is enabled but CREDENTIALS_DIRECTORY is unavailable; configure systemd LoadCredential');
+      throw new Error(
+        'WireGuard is enabled but CREDENTIALS_DIRECTORY is unavailable; configure systemd LoadCredential',
+      );
     }
     this.credentialsDirectory = directory;
   }
@@ -221,7 +297,9 @@ export class SystemdWireGuardCredentialStore implements WireGuardCredentialStore
       return privateKey;
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('WireGuard credential')) throw error;
-      throw new Error('WireGuard credential "' + credentialRef + '" is unavailable or unsafe', { cause: error });
+      throw new Error('WireGuard credential "' + credentialRef + '" is unavailable or unsafe', {
+        cause: error,
+      });
     } finally {
       await handle?.close().catch(() => undefined);
     }
@@ -241,7 +319,9 @@ export function createLinuxWireGuardIntegrationFromEnvironment(
   const configuration = parseLinuxWireGuardConfiguration(env);
   const credentialStore =
     dependencies.credentialStore ??
-    new SystemdWireGuardCredentialStore(dependencies.credentialsDirectory ?? env.CREDENTIALS_DIRECTORY);
+    new SystemdWireGuardCredentialStore(
+      dependencies.credentialsDirectory ?? env.CREDENTIALS_DIRECTORY,
+    );
   const provider = new WireGuardProvider({
     credentialStore,
     ...(dependencies.commandRunner ? { commandRunner: dependencies.commandRunner } : {}),

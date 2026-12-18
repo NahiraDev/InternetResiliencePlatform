@@ -1,18 +1,31 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "f2f0da0a02c3621b37e7c93785d6fe98cda7e2d4785d0004f3da2307cd12e131",
   "vitestIncludeGlobs": [
     "packages/resilience-runtime/tests/**/*.test.ts",
-    "packages/resilience-runtime/tests/**/*.integration.test.ts"
+    "packages/resilience-runtime/tests/**/*.integration.test.ts",
+    "packages/resilience-runtime/src/**/*.test.ts"
   ],
   "orphanTests": [
     "packages/resilience-runtime/src/adapters/adapters.test.ts",
     "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-recovery.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
+    "packages/resilience-runtime/src/capacity/file-capacity-stores.test.ts",
     "packages/resilience-runtime/src/incidents/incidents.test.ts"
   ],
   "orphanModules": [
     "packages/resilience-runtime/src/adapters/adapters.test.ts",
     "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-recovery.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts",
+    "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
+    "packages/resilience-runtime/src/capacity/file-capacity-stores.test.ts",
     "packages/resilience-runtime/src/incidents/incidents.test.ts",
     "packages/resilience-runtime/src/platform/index.ts",
     "packages/resilience-runtime/src/resilience/index.ts",
@@ -53,11 +66,6 @@
       "symbol": "autopilotTransitions",
       "kind": "const",
       "declaredIn": "packages/resilience-runtime/src/autopilot/autopilot.ts"
-    },
-    {
-      "symbol": "CapacityProvisioningService",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
     },
     {
       "symbol": "CAUSAL_LAYERS",
@@ -235,26 +243,6 @@
       "declaredIn": "packages/resilience-runtime/src/governance/immutable-history.ts"
     },
     {
-      "symbol": "InMemoryAllocationStore",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
-    },
-    {
-      "symbol": "InMemoryEntitlementStore",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
-    },
-    {
-      "symbol": "InMemoryProvisioningSessionStore",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
-    },
-    {
-      "symbol": "InMemoryUsageLedgerStore",
-      "kind": "class",
-      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
-    },
-    {
       "symbol": "lastWriterWins",
       "kind": "const",
       "declaredIn": "packages/resilience-runtime/src/scale/consistency.ts"
@@ -273,6 +261,11 @@
       "symbol": "observationFromAssurance",
       "kind": "const",
       "declaredIn": "packages/resilience-runtime/src/telemetry-plane/closed-loop-assurance.ts"
+    },
+    {
+      "symbol": "planMutates",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/validation/validation.ts"
     },
     {
       "symbol": "PolicyDeniedError",
@@ -305,6 +298,11 @@
       "declaredIn": "packages/resilience-runtime/src/security/secrets.ts"
     },
     {
+      "symbol": "SYSTEM_CONTROL_SOCKET_PATH",
+      "kind": "const",
+      "declaredIn": "packages/resilience-runtime/src/control-channel.ts"
+    },
+    {
       "symbol": "TRAFFIC_CLASSES",
       "kind": "const",
       "declaredIn": "packages/resilience-runtime/src/traffic/classification.ts"
@@ -313,6 +311,11 @@
       "symbol": "TwinChangeError",
       "kind": "class",
       "declaredIn": "packages/resilience-runtime/src/intelligence/digital-twin.ts"
+    },
+    {
+      "symbol": "UsageAccountingGapError",
+      "kind": "class",
+      "declaredIn": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts"
     },
     {
       "symbol": "validateRule",
@@ -462,6 +465,13 @@
       "declaredIn": [
         "packages/core/src/index.ts",
         "packages/events/src/index.ts"
+      ]
+    },
+    {
+      "name": "ExecFileProbeCommandRunner",
+      "declaredIn": [
+        "packages/linux-client/src/linux-destination-probe.ts",
+        "packages/linux-client/src/linux-https-destination-probe.ts"
       ]
     },
     {
@@ -904,6 +914,13 @@
       ]
     },
     {
+      "name": "normalizeAndValidateCaCertificate",
+      "declaredIn": [
+        "packages/database/src/ca-certificate.d.mts",
+        "packages/database/src/ca-certificate.mjs"
+      ]
+    },
+    {
       "name": "nowIso",
       "declaredIn": [
         "packages/resilience-runtime/src/domain/ids.ts",
@@ -958,6 +975,13 @@
       "declaredIn": [
         "packages/macos-client/src/native/privilege.ts",
         "packages/windows-client/src/native/privilege.ts"
+      ]
+    },
+    {
+      "name": "ProbeCommandResult",
+      "declaredIn": [
+        "packages/linux-client/src/linux-destination-probe.ts",
+        "packages/linux-client/src/linux-https-destination-probe.ts"
       ]
     },
     {
@@ -1082,10 +1106,10 @@
   ],
   "persistenceModels": [],
   "summary": {
-    "orphanTests": 3,
-    "orphanModules": 6,
-    "orphanExports": 60,
-    "duplicateContracts": 107,
+    "orphanTests": 9,
+    "orphanModules": 12,
+    "orphanExports": 58,
+    "duplicateContracts": 110,
     "unreferencedPersistenceModels": 0
   }
 }

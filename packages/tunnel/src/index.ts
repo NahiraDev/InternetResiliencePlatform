@@ -246,6 +246,19 @@ export interface TunnelProvider {
   discardOrphan?(): Promise<boolean>;
   /** Whether the managed interface name is free, carries this configuration, or something else. */
   inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
+  /**
+   * Identifies the actual interface bound to one tunnel by the provider itself. Unlike
+   * `inspectInterface`, which only reports an ownership status, this names the exact
+   * interface the provider established for `tunnelId`. Providers that cannot establish
+   * per-tunnel interface identity must omit this so callers fail closed.
+   */
+  inspectInterfaceIdentity?(tunnelId: string): Promise<TunnelInterfaceIdentity | undefined>;
+}
+/** The provider-established interface identity for one tunnel. */
+export interface TunnelInterfaceIdentity {
+  readonly tunnelId: string;
+  readonly interfaceName: string;
+  readonly status: 'absent' | 'owned' | 'foreign';
 }
 export interface PlatformTunnelAdapter {
   readonly platform: 'linux' | 'windows' | 'macos' | 'unknown';
@@ -686,7 +699,9 @@ export class TunnelManager implements RecoveryTunnelActions {
     this.metrics?.record('tunnel_reconnect_total', 1);
     await this.publish('tunnel.reconnect.requested', tunnelId, {});
     const t = this.mustTunnel(tunnelId);
-    const hasConnection = [...this.connections.values()].some((connection) => connection.tunnelId === tunnelId);
+    const hasConnection = [...this.connections.values()].some(
+      (connection) => connection.tunnelId === tunnelId,
+    );
     if (t.state === 'connected' || t.state === 'degraded' || hasConnection)
       await this.disconnectTunnel(tunnelId);
     return this.connect(tunnelId);

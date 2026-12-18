@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "f2f0da0a02c3621b37e7c93785d6fe98cda7e2d4785d0004f3da2307cd12e131",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
       "composesCanonicalRuntime": true,
       "constructsRuntimeDirectly": false,
-      "reachesSafetyKernel": false,
+      "reachesSafetyKernel": true,
       "reachesVerification": true
     },
     {
@@ -46,11 +46,23 @@
   "verificationSites": [
     {
       "marker": "destination-verification",
+      "path": "apps/daemon/src/capacity-daemon-integration.test.ts"
+    },
+    {
+      "marker": "destination-verification",
+      "path": "apps/daemon/src/capacity-daemon-integration.ts"
+    },
+    {
+      "marker": "destination-verification",
       "path": "apps/daemon/src/index.ts"
     },
     {
       "marker": "destination-verification",
       "path": "packages/resilience-runtime/src/canonical-network-adapter.ts"
+    },
+    {
+      "marker": "destination-verification",
+      "path": "packages/resilience-runtime/src/capacity/capacity-runtime-integration.ts"
     },
     {
       "marker": "destination-verification",
@@ -66,11 +78,23 @@
     },
     {
       "marker": "postcondition-check",
+      "path": "apps/daemon/src/capacity-daemon-integration.test.ts"
+    },
+    {
+      "marker": "postcondition-check",
       "path": "packages/resilience-runtime/src/adapter-registry.ts"
     },
     {
       "marker": "postcondition-check",
       "path": "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts"
     },
     {
       "marker": "postcondition-check",
@@ -128,7 +152,7 @@
   "summary": {
     "entrypoints": 2,
     "mutationSites": 6,
-    "verificationSites": 20,
+    "verificationSites": 26,
     "everyEntrypointComposesCanonically": true,
     "noDirectRuntimeConstruction": true
   }
