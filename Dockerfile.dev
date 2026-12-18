@@ -2,8 +2,9 @@
 FROM node:26-slim
 ENV PNPM_HOME=/pnpm PATH=/pnpm/bin:/pnpm:$PATH NODE_ENV=development IRP_CONFIG_DIR=/app/config
 WORKDIR /app
+# pnpm install builds workspace native optional dependencies (ffi-napi/ref-napi) from source.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends openssl ca-certificates dumb-init \
+  && apt-get install -y --no-install-recommends openssl ca-certificates dumb-init python3 make g++ \
   && rm -rf /var/lib/apt/lists/* \
   && npm install --global --prefix /pnpm --no-audit --no-fund pnpm@11.21.0
 EXPOSE 8080

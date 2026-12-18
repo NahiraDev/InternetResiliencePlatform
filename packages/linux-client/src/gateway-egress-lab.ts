@@ -177,14 +177,18 @@ const SECOND_UPLINK = {
 /** The endpoint address used with two uplinks: on neither uplink's own subnet. */
 const REMOTE_ENDPOINT = '203.0.113.10';
 
-/** Listener that records the remote address of every accepted connection. */
+/**
+ * Listener that records the remote address of every accepted connection and echoes
+ * data back, so throughput probes can measure a real round trip through the tunnel.
+ * Connect-only probes still work: they close their side, which ends the echo.
+ */
 const LISTENER_SCRIPT = [
   "const net = require('node:net');",
   "const fs = require('node:fs');",
   'const [host, port, record] = process.argv.slice(1);',
   'const server = net.createServer((socket) => {',
   "  try { fs.appendFileSync(record, String(socket.remoteAddress) + '\\n'); } catch { /* ignore */ }",
-  '  socket.end();',
+  "  socket.on('data', (chunk) => { try { socket.write(chunk); } catch { /* ignore */ } });",
   '});',
   "server.listen(Number(port), host, () => process.stdout.write('ready\\n'));",
   "process.on('SIGTERM', () => server.close(() => process.exit(0)));",
@@ -195,7 +199,10 @@ const run = async (
   args: readonly string[],
   timeoutMs = 10_000,
 ): Promise<{ stdout: string; stderr: string }> => {
-  const result = await execFileAsync(file, [...args], { timeout: timeoutMs, maxBuffer: 1024 * 1024 });
+  const result = await execFileAsync(file, [...args], {
+    timeout: timeoutMs,
+    maxBuffer: 1024 * 1024,
+  });
   return { stdout: result.stdout, stderr: result.stderr };
 };
 
@@ -257,7 +264,12 @@ export async function detectGatewayEgressLabSupport(
 
   for (const [binary, versionArgs] of [
     ['ip', ['-V']],
-    ...(tunnel ? ([['wg', ['--version']]] as const) : ([['nft', ['--version']], ['perl', ['-e', '1']]] as const)),
+    ...(tunnel
+      ? ([['wg', ['--version']]] as const)
+      : ([
+          ['nft', ['--version']],
+          ['perl', ['-e', '1']],
+        ] as const)),
     ['nsenter', ['--version']],
   ] as const) {
     try {
@@ -274,9 +286,7 @@ export async function detectGatewayEgressLabSupport(
     if ((caps & (1n << CAP_NET_ADMIN_BIT)) === 0n)
       reasons.push('the process lacks CAP_NET_ADMIN (needed to create the tunnel and the route)');
     if ((caps & (1n << CAP_SYS_ADMIN_BIT)) === 0n)
-      reasons.push(
-        'the process lacks CAP_SYS_ADMIN (needed to create the peer network namespace)',
-      );
+      reasons.push('the process lacks CAP_SYS_ADMIN (needed to create the peer network namespace)');
   }
 
   if (reasons.length === 0 && tunnel) {
@@ -339,7 +349,16 @@ export async function createGatewayEgressLab(
     listener = undefined;
     // A userspace WireGuard device would otherwise outlive the peer namespace's process.
     if (peerProcess?.pid)
-      await quietly('nsenter', ['-t', String(peerProcess.pid), '-n', 'ip', 'link', 'del', 'dev', peerTunnelInterface]);
+      await quietly('nsenter', [
+        '-t',
+        String(peerProcess.pid),
+        '-n',
+        'ip',
+        'link',
+        'del',
+        'dev',
+        peerTunnelInterface,
+      ]);
     if (peerProcess && peerProcess.exitCode === null && peerProcess.signalCode === null)
       peerProcess.kill('SIGKILL');
     peerProcess = undefined;
@@ -391,11 +410,33 @@ export async function createGatewayEgressLab(
 
     const uplinks: GatewayEgressUplink[] = [];
     if (options.dualUplink) {
-      await run('ip', ['link', 'add', SECOND_UPLINK.client, 'type', 'veth', 'peer', 'name', SECOND_UPLINK.peer]);
+      await run('ip', [
+        'link',
+        'add',
+        SECOND_UPLINK.client,
+        'type',
+        'veth',
+        'peer',
+        'name',
+        SECOND_UPLINK.peer,
+      ]);
       await run('ip', ['link', 'set', SECOND_UPLINK.peer, 'netns', String(peerProcess.pid)]);
-      await run('ip', ['addr', 'add', `${SECOND_UPLINK.clientAddress}/24`, 'dev', SECOND_UPLINK.client]);
+      await run('ip', [
+        'addr',
+        'add',
+        `${SECOND_UPLINK.clientAddress}/24`,
+        'dev',
+        SECOND_UPLINK.client,
+      ]);
       await run('ip', ['link', 'set', SECOND_UPLINK.client, 'up']);
-      await peer(['ip', 'addr', 'add', `${SECOND_UPLINK.peerAddress}/24`, 'dev', SECOND_UPLINK.peer]);
+      await peer([
+        'ip',
+        'addr',
+        'add',
+        `${SECOND_UPLINK.peerAddress}/24`,
+        'dev',
+        SECOND_UPLINK.peer,
+      ]);
       await peer(['ip', 'link', 'set', SECOND_UPLINK.peer, 'up']);
       await peer(['ip', 'addr', 'add', `${REMOTE_ENDPOINT}/32`, 'dev', 'lo']);
       uplinks.push(
@@ -403,14 +444,42 @@ export async function createGatewayEgressLab(
         { interfaceName: SECOND_UPLINK.client, nextHop: SECOND_UPLINK.peerAddress, metric: 200 },
       );
       for (const uplink of uplinks)
-        await run('ip', ['route', 'add', 'default', 'via', uplink.nextHop, 'dev', uplink.interfaceName, 'metric', String(uplink.metric)]);
+        await run('ip', [
+          'route',
+          'add',
+          'default',
+          'via',
+          uplink.nextHop,
+          'dev',
+          uplink.interfaceName,
+          'metric',
+          String(uplink.metric),
+        ]);
     }
     const peerInterfaceFor = (name: string) =>
       name === SECOND_UPLINK.client ? SECOND_UPLINK.peer : peerUnderlayInterface;
     const failUpstream = async (interfaceName: string): Promise<void> => {
       await peer(['nft', 'add', 'table', 'inet', 'irplab']);
-      await peer(['nft', 'add', 'chain', 'inet', 'irplab', 'input', '{ type filter hook input priority 0 ; }']);
-      await peer(['nft', 'add', 'rule', 'inet', 'irplab', 'input', 'iifname', peerInterfaceFor(interfaceName), 'drop']);
+      await peer([
+        'nft',
+        'add',
+        'chain',
+        'inet',
+        'irplab',
+        'input',
+        '{ type filter hook input priority 0 ; }',
+      ]);
+      await peer([
+        'nft',
+        'add',
+        'rule',
+        'inet',
+        'irplab',
+        'input',
+        'iifname',
+        peerInterfaceFor(interfaceName),
+        'drop',
+      ]);
     };
     const restoreUpstream = async (): Promise<void> => {
       await peer(['nft', 'delete', 'table', 'inet', 'irplab']);
@@ -418,60 +487,83 @@ export async function createGatewayEgressLab(
     // As with one uplink, the destination must be reachable through the tunnel only.
     if (options.dualUplink && !options.uplinksOnly) {
       await peer(['nft', 'add', 'table', 'inet', 'irpscope']);
-      await peer(['nft', 'add', 'chain', 'inet', 'irpscope', 'input', '{ type filter hook input priority 0 ; }']);
+      await peer([
+        'nft',
+        'add',
+        'chain',
+        'inet',
+        'irpscope',
+        'input',
+        '{ type filter hook input priority 0 ; }',
+      ]);
       for (const uplink of uplinks)
-        await peer(['nft', 'add', 'rule', 'inet', 'irpscope', 'input', 'iifname', peerInterfaceFor(uplink.interfaceName), 'ip', 'daddr', destination, 'drop']);
+        await peer([
+          'nft',
+          'add',
+          'rule',
+          'inet',
+          'irpscope',
+          'input',
+          'iifname',
+          peerInterfaceFor(uplink.interfaceName),
+          'ip',
+          'daddr',
+          destination,
+          'drop',
+        ]);
     }
 
     let peerPublicKey = '';
     let clientPrivateKey: string | undefined;
     if (!options.uplinksOnly) {
-    // WireGuard key material: real keys, generated by the real tool.
-    clientPrivateKey = options.clientPublicKey ? undefined : (await run('wg', ['genkey'])).stdout.trim();
-    const clientPublicKey =
-      options.clientPublicKey ?? (await runWithInput('wg', ['pubkey'], `${clientPrivateKey}\n`)).trim();
-    const peerPrivateKey = (await run('wg', ['genkey'])).stdout.trim();
-    peerPublicKey = (await runWithInput('wg', ['pubkey'], `${peerPrivateKey}\n`)).trim();
+      // WireGuard key material: real keys, generated by the real tool.
+      clientPrivateKey = options.clientPublicKey
+        ? undefined
+        : (await run('wg', ['genkey'])).stdout.trim();
+      const clientPublicKey =
+        options.clientPublicKey ??
+        (await runWithInput('wg', ['pubkey'], `${clientPrivateKey}\n`)).trim();
+      const peerPrivateKey = (await run('wg', ['genkey'])).stdout.trim();
+      peerPublicKey = (await runWithInput('wg', ['pubkey'], `${peerPrivateKey}\n`)).trim();
 
-    // The gateway peer: a real WireGuard interface that accepts the client's tunnel address.
-    // The client interface itself is owned by the production provider and is therefore not
-    // created here — the provider creates it, configures it and removes it again.
-    await peer(['ip', 'link', 'add', peerTunnelInterface, 'type', 'wireguard']);
-    // The key goes in on stdin: it never touches the disk, and does not depend on the permissions or
-    // security-module rules of a temporary path (a GitHub runner refused `wg` reading a root-owned
-    // 0600 file in /tmp with "fopen: Permission denied").
-    if (!peerProcess?.pid) throw new Error('the peer namespace is not running');
-    await runWithInput(
-      'nsenter',
-      [
-        '-t',
-        String(peerProcess.pid),
-        '-n',
-        // Node hands the child a socket as stdin and `wg` cannot open a socket as a key file
-        // (ENXIO), so a real pipe is made inside the namespace.
-        'sh',
-        '-c',
-        'IFS= read -r key; printf "%s\\n" "$key" | wg "$@"',
-        'sh',
-        'set',
-        peerTunnelInterface,
-        'listen-port',
-        String(peerPort),
-        'private-key',
-        '/dev/stdin',
-        'peer',
-        clientPublicKey,
-        'allowed-ips',
-        `${clientTunnelAddress}/32`,
-      ],
-      `${peerPrivateKey}\n`,
-    );
-    await peer(['ip', 'addr', 'add', `${peerTunnelAddress}/32`, 'dev', peerTunnelInterface]);
-    await peer(['ip', 'link', 'set', peerTunnelInterface, 'up']);
-    await peer(['ip', 'route', 'add', `${clientTunnelAddress}/32`, 'dev', peerTunnelInterface]);
-    // The external destination only exists behind the tunnel peer.
-    await peer(['ip', 'addr', 'add', `${destination}/32`, 'dev', 'lo']);
-
+      // The gateway peer: a real WireGuard interface that accepts the client's tunnel address.
+      // The client interface itself is owned by the production provider and is therefore not
+      // created here — the provider creates it, configures it and removes it again.
+      await peer(['ip', 'link', 'add', peerTunnelInterface, 'type', 'wireguard']);
+      // The key goes in on stdin: it never touches the disk, and does not depend on the permissions or
+      // security-module rules of a temporary path (a GitHub runner refused `wg` reading a root-owned
+      // 0600 file in /tmp with "fopen: Permission denied").
+      if (!peerProcess?.pid) throw new Error('the peer namespace is not running');
+      await runWithInput(
+        'nsenter',
+        [
+          '-t',
+          String(peerProcess.pid),
+          '-n',
+          // Node hands the child a socket as stdin and `wg` cannot open a socket as a key file
+          // (ENXIO), so a real pipe is made inside the namespace.
+          'sh',
+          '-c',
+          'IFS= read -r key; printf "%s\\n" "$key" | wg "$@"',
+          'sh',
+          'set',
+          peerTunnelInterface,
+          'listen-port',
+          String(peerPort),
+          'private-key',
+          '/dev/stdin',
+          'peer',
+          clientPublicKey,
+          'allowed-ips',
+          `${clientTunnelAddress}/32`,
+        ],
+        `${peerPrivateKey}\n`,
+      );
+      await peer(['ip', 'addr', 'add', `${peerTunnelAddress}/32`, 'dev', peerTunnelInterface]);
+      await peer(['ip', 'link', 'set', peerTunnelInterface, 'up']);
+      await peer(['ip', 'route', 'add', `${clientTunnelAddress}/32`, 'dev', peerTunnelInterface]);
+      // The external destination only exists behind the tunnel peer.
+      await peer(['ip', 'addr', 'add', `${destination}/32`, 'dev', 'lo']);
     }
 
     // The client credential: a systemd-style private credential file.
@@ -531,7 +623,9 @@ export async function createGatewayEgressLab(
         });
         child.once('exit', (code) => {
           clearTimeout(timer);
-          reject(new Error(`the destination listener exited early (code ${String(code)}): ${stderr}`));
+          reject(
+            new Error(`the destination listener exited early (code ${String(code)}): ${stderr}`),
+          );
         });
       });
     };
@@ -568,10 +662,8 @@ export async function createGatewayEgressLab(
       failUpstream,
       restoreUpstream,
       peer,
-      clientWireguard: async (args) =>
-        (await run('wg', ['show', tunnelInterface, ...args])).stdout,
-      peerWireguard: async (args) =>
-        await peer(['wg', 'show', peerTunnelInterface, ...args]),
+      clientWireguard: async (args) => (await run('wg', ['show', tunnelInterface, ...args])).stdout,
+      peerWireguard: async (args) => await peer(['wg', 'show', peerTunnelInterface, ...args]),
       routeGet: async (target) => {
         try {
           return (await run('ip', ['route', 'get', target])).stdout.trim();

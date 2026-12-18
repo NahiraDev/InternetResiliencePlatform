@@ -46,6 +46,15 @@ export interface CanonicalDnsControlPlane {
   };
   readonly applyProvider: (provider: CanonicalDnsProvider) => Promise<void>;
   readonly getActiveProviderId?: () => string | undefined;
+  /**
+   * Optional DNS-specific postcondition: true when the host's resolver configuration
+   * was read back from the OS and matches the active provider's endpoints. When a plane
+   * provides it, `dns_switch` verification uses this instead of the HTTP destination
+   * outcome — a resolver change does not route packets to the probe destination, so an
+   * unconfigured/unknown HTTP probe can never verify it (and previously always rolled
+   * a successful switch back). Planes without it keep destination-outcome verification.
+   */
+  readonly verifyActiveServers?: (providerId: string) => Promise<boolean>;
 }
 
 export interface CanonicalTunnelControlPlane {
@@ -55,6 +64,19 @@ export interface CanonicalTunnelControlPlane {
   readonly managedTunnel?: string | undefined;
   /** Read-only ownership of the configured interface name. */
   inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
+  /**
+   * The actual interface identity established for `tunnelId`, as reported by the tunnel
+   * provider itself. A generic `owned` status from `inspectInterface` does not identify
+   * which interface was inspected and is not a substitute for this result.
+   */
+  inspectInterfaceIdentity?: (tunnelId: string) => Promise<
+    | {
+        tunnelId: string;
+        interfaceName: string;
+        status: 'absent' | 'owned' | 'foreign';
+      }
+    | undefined
+  >;
   readonly connect: (request?: {
     providerId?: string;
     configuration?: TunnelConfiguration;
@@ -62,6 +84,8 @@ export interface CanonicalTunnelControlPlane {
     tunnelId: string;
     providerId: string;
     connectionId: string;
+    /** Actual interface established by the provider for this tunnel, when it can name one. */
+    interfaceName?: string;
   }>;
   /** Reconnects the existing managed tunnel without creating a second tunnel object. */
   readonly reconnect?: (request?: { providerId?: string; tunnelId?: string }) => Promise<{
@@ -71,6 +95,12 @@ export interface CanonicalTunnelControlPlane {
   }>;
   readonly verify: (tunnelId: string) => Promise<boolean>;
   readonly rollback: () => Promise<boolean>;
+  /**
+   * Resumes the host's existing managed tunnel after a restart, without creating a second
+   * tunnel object. Optional because not every provider can adopt; recovery fails closed when
+   * ownership cannot be proven.
+   */
+  readonly adopt?: (configuration?: TunnelConfiguration) => Promise<{ tunnelId: string }>;
   readonly configured: boolean;
 }
 
@@ -107,6 +137,8 @@ export interface CanonicalGatewayApplyResult {
   /** True only when an external destination was actually reached through the gateway. */
   readonly egressVerified: boolean;
   readonly latencyMs?: number;
+  /** Measured destination throughput (bits/sec) when the verifier ran a transfer. */
+  readonly throughputBps?: number;
   readonly service?: string;
 }
 
@@ -212,6 +244,12 @@ export interface CanonicalDestinationOutcome {
   readonly status: 'reachable' | 'degraded' | 'failed' | 'unknown';
   readonly service?: string;
   readonly latencyMs?: number;
+  /**
+   * Measured round-trip throughput in bits/sec when the destination verifier ran a
+   * bounded transfer and bytes actually returned. Absent when not measured or when
+   * the peer returned nothing — never estimated or fabricated.
+   */
+  readonly throughputBps?: number;
   readonly reason?: string;
 }
 
@@ -475,7 +513,12 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
             typeof revision === 'string' ? revision : undefined,
           );
           const done = report.outcome === 'reverted' || report.outcome === 'already-reverted';
-          const execution = createAdapterExecution(plan, context, false, done ? 'success' : 'failed');
+          const execution = createAdapterExecution(
+            plan,
+            context,
+            false,
+            done ? 'success' : 'failed',
+          );
           return { ...execution, metadata: { ...execution.metadata, revert: report } };
         }
         default:
@@ -521,8 +564,7 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
           const applied = this.appliedGateways.get(plan.selectedAction.id);
           if (!applied || applied.gatewayId !== selectedGatewayId)
             return createAdapterVerification(plan, context, 'failed');
-          if (!applied.egressVerified)
-            return createAdapterVerification(plan, context, 'failed');
+          if (!applied.egressVerified) return createAdapterVerification(plan, context, 'failed');
           const gatewaySelection = this.controlPlane.gatewaySelection;
           if (gatewaySelection.verify) {
             // The gateway plane proves its own tunnel and its own configured destination.
@@ -533,8 +575,7 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
             const tunnelHealthy = await this.controlPlane.tunnel
               ?.verify(applied.tunnelId)
               .catch(() => false);
-            if (tunnelHealthy !== true)
-              return createAdapterVerification(plan, context, 'failed');
+            if (tunnelHealthy !== true) return createAdapterVerification(plan, context, 'failed');
           }
         }
         const health = await this.controlPlane.connectivity.registry
@@ -587,6 +628,22 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
           health !== null &&
           'healthy' in health &&
           (health as { healthy?: unknown }).healthy === true;
+        if (dns.verifyActiveServers) {
+          // Resolver readback is the DNS postcondition: the host must actually carry
+          // the active provider's endpoints. A healthy provider whose servers never
+          // landed (or only partially landed) is a failed switch, not a success.
+          let readbackMatches = false;
+          try {
+            readbackMatches = await dns.verifyActiveServers(activeId);
+          } catch {
+            readbackMatches = false;
+          }
+          return createAdapterVerification(
+            plan,
+            context,
+            healthy && readbackMatches ? 'success' : 'failed',
+          );
+        }
         return this.verifyDestinationOutcome(
           plan,
           context,
@@ -628,7 +685,9 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
     const intent = plan.selectedAction.intent;
     if (intent !== 'connectivity_failover' && intent !== 'provider_switch') return undefined;
     const gatewaySelection = this.controlPlane.gatewaySelection;
-    return gatewaySelection?.configured && gatewaySelection.rollback && gatewaySelection.verifyRollback
+    return gatewaySelection?.configured &&
+      gatewaySelection.rollback &&
+      gatewaySelection.verifyRollback
       ? gatewaySelection
       : undefined;
   }

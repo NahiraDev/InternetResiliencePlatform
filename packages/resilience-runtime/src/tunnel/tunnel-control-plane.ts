@@ -5,6 +5,15 @@ import type { CanonicalTunnelControlPlane } from '../canonical-network-adapter.j
 export interface TunnelRegistryControlPlaneOptions {
   enabled?: boolean;
   providerId?: string;
+  /**
+   * Every provider id this plane is authorized to use. Defaults to `[providerId]`.
+   * A host with several enrolled gateways registers one provider instance per gateway
+   * and authorizes the whole set here; a connect naming any other provider is refused.
+   * `providerId`, when given, is the primary used when a request names none.
+   */
+  providerIds?: readonly string[];
+  /** Resolves the authorized provider for a gateway id (used by `adopt`). */
+  providerIdForGateway?: (gatewayId: string) => string | undefined;
   configuration?: TunnelConfiguration;
   maxTunnels?: number;
   killSwitchOptions?: {
@@ -23,6 +32,9 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   private activeTunnelId: string | undefined;
   readonly killSwitch: KillSwitch;
 
+  private readonly authorizedProviderIds: ReadonlySet<string>;
+  private readonly providerIdForGateway: ((gatewayId: string) => string | undefined) | undefined;
+
   constructor(
     private readonly registry: TunnelProviderRegistry,
     options: TunnelRegistryControlPlaneOptions = {},
@@ -30,6 +42,17 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     this.enabled = options.enabled === true;
     this.providerId = options.providerId;
     this.configuration = options.configuration;
+    this.providerIdForGateway = options.providerIdForGateway;
+    const authorized = options.providerIds ?? (options.providerId ? [options.providerId] : []);
+    if (
+      options.providerId !== undefined &&
+      options.providerIds !== undefined &&
+      !options.providerIds.includes(options.providerId)
+    )
+      throw new Error(
+        'Tunnel control plane primary provider is not in the authorized provider set',
+      );
+    this.authorizedProviderIds = new Set(authorized);
     this.manager = new TunnelManager(registry, undefined, undefined, {
       maxTunnels: options.maxTunnels ?? 2,
       maxConcurrentConnects: 1,
@@ -50,7 +73,26 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   }
 
   get configured(): boolean {
-    return this.enabled && this.provider !== undefined && this.configuration !== undefined;
+    return (
+      this.enabled &&
+      this.configuration !== undefined &&
+      this.authorizedProviderIds.size > 0 &&
+      [...this.authorizedProviderIds].every((id) => this.registry.get(id) !== undefined) &&
+      // With an explicit primary, it must resolve (the historical single-provider rule).
+      (this.providerId === undefined || this.provider !== undefined)
+    );
+  }
+
+  private providerForTunnel(tunnelId: string) {
+    const tunnel = this.manager.getTunnel(tunnelId);
+    if (!tunnel || !this.authorizedProviderIds.has(tunnel.providerId)) return undefined;
+    return this.registry.get(tunnel.providerId);
+  }
+
+  private authorizedProviders() {
+    return [...this.authorizedProviderIds]
+      .map((id) => this.registry.get(id))
+      .filter((provider) => provider !== undefined);
   }
 
   get activeTunnel(): string | undefined {
@@ -61,17 +103,18 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     return this.managedTunnelId;
   }
 
-  async connect(request?: {
-    providerId?: string;
-    configuration?: TunnelConfiguration;
-  }): Promise<{
+  async connect(request?: { providerId?: string; configuration?: TunnelConfiguration }): Promise<{
     tunnelId: string;
     providerId: string;
     connectionId: string;
+    interfaceName?: string;
   }> {
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
     const providerId = request?.providerId ?? this.providerId!;
-    if (providerId !== this.providerId) throw new Error('Requested tunnel provider is not authorized by this control plane');
+    if (!this.authorizedProviderIds.has(providerId))
+      throw new Error('Requested tunnel provider is not authorized by this control plane');
+    const provider = this.registry.get(providerId);
+    if (!provider) throw new Error('Tunnel control plane is not configured');
     if (this.managedTunnelId !== undefined) {
       throw new Error('A tunnel is already managed by this control plane; use reconnect instead');
     }
@@ -81,7 +124,22 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     try {
       const connection = await this.manager.connect(tunnel.id);
       this.activeTunnelId = tunnel.id;
-      return { tunnelId: tunnel.id, providerId, connectionId: connection.id };
+      // Name the actual interface the provider established for this tunnel. The provider's
+      // per-tunnel identity record is authoritative; the provider-generated tunnel metadata
+      // from `create` is the fallback. Caller-supplied configuration never proves identity.
+      const identity = await provider.inspectInterfaceIdentity?.(tunnel.id).catch(() => undefined);
+      const interfaceName =
+        identity?.tunnelId === tunnel.id && identity.interfaceName
+          ? identity.interfaceName
+          : typeof tunnel.metadata?.interfaceName === 'string'
+            ? tunnel.metadata.interfaceName
+            : undefined;
+      return {
+        tunnelId: tunnel.id,
+        providerId,
+        connectionId: connection.id,
+        ...(interfaceName ? { interfaceName } : {}),
+      };
     } catch (error) {
       this.activeTunnelId = undefined;
       throw error;
@@ -95,7 +153,8 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   }> {
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
     const providerId = request?.providerId ?? this.providerId!;
-    if (providerId !== this.providerId) throw new Error('Requested tunnel provider is not authorized by this control plane');
+    if (providerId !== this.providerId)
+      throw new Error('Requested tunnel provider is not authorized by this control plane');
     const tunnelId = this.managedTunnelId;
     if (tunnelId === undefined) throw new Error('No managed tunnel is available for reconnect');
     if (request?.tunnelId !== undefined && request.tunnelId !== tunnelId) {
@@ -108,11 +167,13 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   }
 
   async verify(tunnelId: string): Promise<boolean> {
-    if (!this.configured || this.provider === undefined || tunnelId !== this.managedTunnelId) return false;
+    if (!this.configured || tunnelId !== this.managedTunnelId) return false;
     const tunnel = this.manager.getTunnel(tunnelId);
     if (!tunnel) return false;
+    const provider = this.providerForTunnel(tunnelId);
+    if (!provider) return false;
     try {
-      const health = await this.provider.healthCheck(tunnel);
+      const health = await provider.healthCheck(tunnel);
       return health.status === 'healthy';
     } catch {
       return false;
@@ -125,7 +186,17 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   async adopt(configuration?: TunnelConfiguration): Promise<{ tunnelId: string }> {
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
     if (this.managedTunnelId !== undefined) return { tunnelId: this.managedTunnelId };
-    const tunnel = await this.manager.configure(this.providerId!, configuration ?? this.configuration!);
+    const effectiveConfiguration = configuration ?? this.configuration!;
+    const gatewayId =
+      typeof effectiveConfiguration.metadata?.gatewayId === 'string'
+        ? effectiveConfiguration.metadata.gatewayId
+        : undefined;
+    const providerId =
+      (gatewayId !== undefined ? this.providerIdForGateway?.(gatewayId) : undefined) ??
+      this.providerId!;
+    if (!this.authorizedProviderIds.has(providerId))
+      throw new Error('Tunnel control plane is not configured');
+    const tunnel = await this.manager.configure(providerId, effectiveConfiguration);
     try {
       await this.manager.adopt(tunnel.id);
     } catch (error) {
@@ -138,16 +209,49 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     return { tunnelId: tunnel.id };
   }
 
-  /** Whether the configured interface name is free, carries IRP's configuration, or neither. */
+  /**
+   * Whether a managed interface is free, carries an authorized provider's configuration,
+   * or neither. With several authorized providers (one per enrolled gateway) every
+   * provider is asked about its own interface: owned by any one of them is `owned`;
+   * present but owned by none is `foreign`; missing everywhere is `absent`.
+   */
   async inspectInterface(): Promise<'absent' | 'owned' | 'foreign'> {
-    if (!this.provider?.inspectInterface) throw new Error('The tunnel provider cannot inspect interfaces');
-    return this.provider.inspectInterface();
+    const providers = this.authorizedProviders().filter((provider) => provider.inspectInterface);
+    if (providers.length === 0) throw new Error('The tunnel provider cannot inspect interfaces');
+    let sawForeign = false;
+    for (const provider of providers) {
+      const status = await provider.inspectInterface!();
+      if (status === 'owned') return 'owned';
+      if (status === 'foreign') sawForeign = true;
+    }
+    return sawForeign ? 'foreign' : 'absent';
+  }
+
+  /**
+   * The actual interface identity for the managed tunnel only. Returns undefined when the
+   * provider cannot name a per-tunnel interface or when `tunnelId` is not the tunnel this
+   * plane manages, so callers fail closed instead of binding traffic to an unknown interface.
+   */
+  async inspectInterfaceIdentity(
+    tunnelId: string,
+  ): Promise<
+    { tunnelId: string; interfaceName: string; status: 'absent' | 'owned' | 'foreign' } | undefined
+  > {
+    if (tunnelId !== this.managedTunnelId) return undefined;
+    const provider = this.providerForTunnel(tunnelId);
+    if (!provider?.inspectInterfaceIdentity) return undefined;
+    const identity = await provider.inspectInterfaceIdentity(tunnelId);
+    if (!identity || identity.tunnelId !== tunnelId || !identity.interfaceName) return undefined;
+    return identity;
   }
 
   /** Removes an unmanaged leftover of an interrupted establishment. */
   async discardOrphan(): Promise<boolean> {
     if (this.managedTunnelId !== undefined) throw new Error('A managed tunnel is not an orphan');
-    return (await this.provider?.discardOrphan?.()) ?? false;
+    for (const provider of this.authorizedProviders()) {
+      if (await provider.discardOrphan?.()) return true;
+    }
+    return false;
   }
 
   async rollback(): Promise<boolean> {

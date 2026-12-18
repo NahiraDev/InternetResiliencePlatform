@@ -18,7 +18,8 @@ export interface Finding {
 }
 
 type Json = Record<string, unknown>;
-const obj = (value: unknown): Json => (typeof value === 'object' && value !== null ? (value as Json) : {});
+const obj = (value: unknown): Json =>
+  typeof value === 'object' && value !== null ? (value as Json) : {};
 const arr = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const str = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
 
@@ -63,7 +64,10 @@ export const summarizeDecision = (record: unknown): DecisionSummary => {
     mode: str(obj(r.runtimeContext).mode) ?? null,
     outcome: str(r.outcome) ?? null,
     action: str(obj(plan.selectedAction).intent) ?? null,
-    blockedBecause: policy.allowed === false ? arr(policy.reasons).filter((x): x is string => typeof x === 'string') : [],
+    blockedBecause:
+      policy.allowed === false
+        ? arr(policy.reasons).filter((x): x is string => typeof x === 'string')
+        : [],
     execution,
     verification,
     executedAndVerified: execution === 'executed' && verification === 'verified',
@@ -84,10 +88,19 @@ export interface Assessment {
     readonly storage: 'persistent' | 'in-memory' | 'unknown';
     readonly runtimeHealth: string | null;
     readonly lastDecision: DecisionSummary | null;
+    readonly gateway: {
+      readonly requested: boolean;
+      readonly configured: boolean;
+      readonly operationalGatewayId: string | null;
+    };
   };
 }
 
-export const assessDaemon = (input: { health: unknown; snapshot: unknown; decisions: unknown }): Assessment => {
+export const assessDaemon = (input: {
+  health: unknown;
+  snapshot: unknown;
+  decisions: unknown;
+}): Assessment => {
   const health = obj(input.health);
   const auth = obj(health.authorization);
   const storage = obj(health.storage);
@@ -100,7 +113,11 @@ export const assessDaemon = (input: { health: unknown; snapshot: unknown; decisi
   const releaseStatus = str(health.releaseStatus) ?? null;
   const lifecycle = str(health.lifecycle) ?? null;
   if (lifecycle !== 'running' && lifecycle !== 'ready')
-    findings.push({ level: 'error', code: 'lifecycle', message: `daemon lifecycle is ${lifecycle ?? 'unknown'}, not running` });
+    findings.push({
+      level: 'error',
+      code: 'lifecycle',
+      message: `daemon lifecycle is ${lifecycle ?? 'unknown'}, not running`,
+    });
 
   const blockers = arr(auth.blockers).filter((x): x is string => typeof x === 'string');
   for (const blocker of blockers)
@@ -109,12 +126,15 @@ export const assessDaemon = (input: { health: unknown; snapshot: unknown; decisi
       code: 'host-authorization',
       message: blocker,
       ...(auth.requestedMode === 'live'
-        ? { hint: 'live mutation was requested but is not active; the daemon is running observe-only' }
+        ? {
+            hint: 'live mutation was requested but is not active; the daemon is running observe-only',
+          }
         : {}),
     });
 
   const persistent = storage.persistent === true;
-  const storageKind = storage.persistent === undefined ? 'unknown' : persistent ? 'persistent' : 'in-memory';
+  const storageKind =
+    storage.persistent === undefined ? 'unknown' : persistent ? 'persistent' : 'in-memory';
   if (storage.persistent === false)
     findings.push({
       level: 'warning',
@@ -133,13 +153,66 @@ export const assessDaemon = (input: { health: unknown; snapshot: unknown; decisi
 
   const rh = str(runtimeHealth.status) ?? null;
   if (rh === 'failed')
-    findings.push({ level: 'error', code: 'runtime-failed', message: `runtime health is failed: ${str(runtimeHealth.reason) ?? 'no reason reported'}` });
+    findings.push({
+      level: 'error',
+      code: 'runtime-failed',
+      message: `runtime health is failed: ${str(runtimeHealth.reason) ?? 'no reason reported'}`,
+    });
   else if (rh !== 'healthy')
-    findings.push({ level: 'warning', code: 'no-health-evidence', message: `runtime health is ${rh ?? 'unreported'}: ${str(runtimeHealth.reason) ?? 'no verified healthy evidence'}` });
+    findings.push({
+      level: 'warning',
+      code: 'no-health-evidence',
+      message: `runtime health is ${rh ?? 'unreported'}: ${str(runtimeHealth.reason) ?? 'no verified healthy evidence'}`,
+    });
 
   const dnsPending = obj(health.recovery).dnsRestorePending === true;
   if (dnsPending)
-    findings.push({ level: 'warning', code: 'dns-restore-pending', message: 'original DNS resolvers have not been restored yet' });
+    findings.push({
+      level: 'warning',
+      code: 'dns-restore-pending',
+      message: 'original DNS resolvers have not been restored yet',
+    });
+
+  // Gateway readiness, from the daemon's own gatewaySelection summary (health payload).
+  const gateway = obj(health.gatewaySelection);
+  const gwRequested = gateway.requested === true;
+  const gwConfigured = gateway.configured === true;
+  const gwOperational = str(gateway.operationalGatewayId) ?? null;
+  if (gwRequested && !gwConfigured) {
+    findings.push({
+      level: 'error',
+      code: 'gateway-not-configured',
+      message:
+        'gateway selection was requested but is not configured; see configurationErrors in the health payload',
+      hint: 'run: irp gateway validate',
+    });
+  } else if (gwConfigured) {
+    const trusted = arr(gateway.trustedGatewayIds).filter(
+      (x): x is string => typeof x === 'string',
+    );
+    if (trusted.length === 0) {
+      findings.push({
+        level: 'warning',
+        code: 'gateway-no-trusted',
+        message:
+          'gateway selection is configured but no gateway is trusted; nothing can be selected',
+        hint: 'run: irp gateway list',
+      });
+    } else if (gwOperational !== null) {
+      findings.push({
+        level: 'info',
+        code: 'gateway-operational',
+        message: `gateway ${gwOperational} is operational (tunnel connected and destination verified through it)`,
+      });
+    } else {
+      findings.push({
+        level: 'warning',
+        code: 'gateway-not-operational',
+        message: 'a trusted gateway exists but none is operational yet',
+        hint: 'run: irp gateway list; check journalctl -u irp-daemon for probe/establishment failures',
+      });
+    }
+  }
 
   if (last?.outcome === 'blocked')
     findings.push({
@@ -150,12 +223,19 @@ export const assessDaemon = (input: { health: unknown; snapshot: unknown; decisi
 
   let state: OverallState;
   let exitCode: number;
-  if (last?.outcome === 'blocked') ({ state, exitCode } = { state: 'blocked', exitCode: EXIT.blocked });
-  else if (findings.some((f) => f.level === 'error') || rh === 'failed') ({ state, exitCode } = { state: 'degraded', exitCode: EXIT.degraded });
-  else if (findings.some((f) => f.level === 'warning')) ({ state, exitCode } = { state: rh === 'healthy' ? 'degraded' : 'unknown', exitCode: EXIT.degraded });
+  if (last?.outcome === 'blocked')
+    ({ state, exitCode } = { state: 'blocked', exitCode: EXIT.blocked });
+  else if (findings.some((f) => f.level === 'error') || rh === 'failed')
+    ({ state, exitCode } = { state: 'degraded', exitCode: EXIT.degraded });
+  else if (findings.some((f) => f.level === 'warning'))
+    ({ state, exitCode } = {
+      state: rh === 'healthy' ? 'degraded' : 'unknown',
+      exitCode: EXIT.degraded,
+    });
   else ({ state, exitCode } = { state: 'healthy', exitCode: EXIT.ok });
   // Positive evidence is mandatory for "healthy".
-  if (state === 'healthy' && rh !== 'healthy') ({ state, exitCode } = { state: 'unknown', exitCode: EXIT.degraded });
+  if (state === 'healthy' && rh !== 'healthy')
+    ({ state, exitCode } = { state: 'unknown', exitCode: EXIT.degraded });
 
   return {
     state,
@@ -171,6 +251,11 @@ export const assessDaemon = (input: { health: unknown; snapshot: unknown; decisi
       storage: storageKind as 'persistent' | 'in-memory' | 'unknown',
       runtimeHealth: rh,
       lastDecision: last,
+      gateway: {
+        requested: gwRequested,
+        configured: gwConfigured,
+        operationalGatewayId: gwOperational,
+      },
     },
   };
 };

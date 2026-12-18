@@ -224,6 +224,37 @@ describe('WireGuardProvider', () => {
     expect(setCall?.stdin).toBe(`${PRIVATE_KEY}\n`);
   });
 
+  it('identifies the actual interface established for a connected tunnel', async () => {
+    const runner = new FakeRunner();
+    runner.queue({ stdout: '', stderr: 'not found', exitCode: 1 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    runner.queue({ stdout: '', stderr: '', exitCode: 0 });
+    queueHealthyHandshake(runner);
+    const provider = new WireGuardProvider({
+      commandRunner: runner,
+      credentialStore,
+      peer: { publicKey: PUBLIC_KEY, allowedIPs: ['0.0.0.0/0'], endpoint: '198.51.100.10:51820' },
+      addressCidr: '10.99.0.2/24',
+    });
+    const tunnel = await provider.create(config());
+    await provider.connect(tunnel);
+
+    // Inspecting identity names the exact interface this provider bound to the tunnel,
+    // with the ownership status of that interface.
+    runner.queue({ stdout: HEALTHY_INTERFACE, stderr: '', exitCode: 0 });
+    runner.queue({ stdout: `${PUBLIC_KEY}\n`, stderr: '', exitCode: 0 });
+    await expect(provider.inspectInterfaceIdentity(tunnel.id)).resolves.toEqual({
+      tunnelId: tunnel.id,
+      interfaceName: 'irpwg0',
+      status: 'owned',
+    });
+
+    // An unknown tunnel has no established identity.
+    await expect(provider.inspectInterfaceIdentity('wg-unknown')).resolves.toBeUndefined();
+  });
+
   it('classifies a fresh WireGuard handshake and interface as healthy', async () => {
     const runner = new FakeRunner();
     const provider = new WireGuardProvider({

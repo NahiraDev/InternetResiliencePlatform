@@ -122,6 +122,17 @@ export const ACTION_CLASS: Readonly<
 });
 
 /**
+ * True when an action intent performs a mutation. Read/advise-class actions (noop,
+ * health_reprobe) mutate nothing; unknown intents stay conservative and count as mutations.
+ * This is the single classification the validator, executor, safety kernel and decision
+ * boundary all consult, so "is this a mutation" has exactly one answer.
+ */
+export const intentMutates = (intent: string): boolean => {
+  const actionClass = ACTION_CLASS[intent] ?? 'safe_mutate';
+  return actionClass !== 'read' && actionClass !== 'advise';
+};
+
+/**
  * Canonical intent store interface — for durable persistence of intents.
  * Implementations provide the actual storage (DB, etcd, etc.).
  */

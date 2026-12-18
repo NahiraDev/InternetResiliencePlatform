@@ -53,7 +53,7 @@ sed -i 's#WorkingDirectory=/opt/irp/daemon#WorkingDirectory=/usr/lib/irp/daemon#
 sed -i 's#ExecStart=/usr/bin/node dist/index.js#ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js#' \
   "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service"
 
-for line in 'WorkingDirectory=/usr/lib/irp/daemon' 'ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js' 'ImportCredential=irp-wireguard-key'; do
+for line in 'WorkingDirectory=/usr/lib/irp/daemon' 'ExecStart=/usr/bin/node /usr/lib/irp/daemon/dist/index.js' 'ImportCredential=irp-wireguard-key' 'StateDirectory=irp' 'StateDirectoryMode=0700'; do
   grep -qxF "$line" "$PKG_ROOT/usr/lib/systemd/system/irp-daemon.service" ||
     { echo "ERROR: packaged unit is missing: $line" >&2; exit 1; }
 done
@@ -72,6 +72,9 @@ install -m 0644 "$ROOT_DIR/infra/polkit/49-irp-dns.rules" \
 # Example environment (safe defaults)
 install -m 0644 "$ROOT_DIR/infra/systemd/irp.env.example" \
   "$PKG_ROOT/etc/irp/irp.env.example"
+# Gateway enrollment example (operator copies to gateways.json; never auto-installed as live config).
+install -m 0644 "$ROOT_DIR/infra/systemd/gateways.json.example" \
+  "$PKG_ROOT/etc/irp/gateways.json.example"
 
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
 Package: irp-daemon
@@ -79,7 +82,7 @@ Version: $VERSION
 Section: net
 Priority: optional
 Architecture: $ARCH
-Depends: nodejs (>= 24.0.0), iproute2, wireguard-tools, systemd (>= 254), polkitd
+Depends: nodejs (>= 24.0.0), iproute2, iputils-ping, wireguard-tools, systemd (>= 254), polkitd
 Recommends: systemd-resolved
 Maintainer: Internet Resilience Platform contributors
 Description: Internet Resilience Platform daemon (Linux prerelease)
@@ -134,6 +137,7 @@ if [ -d /run/systemd/system ]; then
     systemctl start irp-daemon.service || true
   fi
 fi
+echo "irp-daemon: to use the irp CLI as your normal user, run: sudo usermod -aG irp \$USER (then log out and back in). Without it, run irp via sudo."
 exit 0
 EOF
 

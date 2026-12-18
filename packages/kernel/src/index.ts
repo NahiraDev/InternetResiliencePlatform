@@ -15,6 +15,7 @@ export const KernelCapabilities = [
   'proxy.forward',
   'network.capture',
   'network.route',
+  'network.mptcp',
   'network.inspect',
   'storage.read',
   'storage.write',
@@ -81,6 +82,7 @@ export type ContractNamespace =
   | 'proxy'
   | 'tunnel'
   | 'routing'
+  | 'mptcp'
   | 'storage'
   | 'security'
   | 'telemetry'

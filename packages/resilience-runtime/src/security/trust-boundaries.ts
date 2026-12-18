@@ -123,6 +123,12 @@ export const DEFAULT_CAPABILITY_RULES: readonly CapabilityRule[] = Object.freeze
     description: 'Add, replace or delete host routes.',
   }),
   Object.freeze({
+    capability: 'network.route',
+    minimumBoundary: 'canonical-runtime',
+    description:
+      'Install routes through the canonical routing plane (requested by the Linux routing contract and the capacity-provisioning adapter).',
+  }),
+  Object.freeze({
     capability: 'dns.write',
     minimumBoundary: 'canonical-runtime',
     description: 'Change the host resolver configuration.',

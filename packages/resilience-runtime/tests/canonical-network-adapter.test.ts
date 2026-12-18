@@ -204,6 +204,59 @@ describe('CanonicalNetworkRuntimeAdapter', () => {
     expect(connectivity.getActiveSource()?.sourceId).toBe('fake:eth0');
   });
 
+  it('verifies dns_switch by resolver readback, not by the HTTP destination outcome', async () => {
+    const provider = {
+      id: 'p1',
+      name: 'P1',
+      health: async () => ({ healthy: true }),
+    };
+    const score = { provider, score: 1, rank: 0, prediction: {} };
+    const dnsPlane = (verifyActiveServers?: (providerId: string) => Promise<boolean>) => ({
+      engine: {
+        evaluate: async () => [score],
+        status: () => ({ activeProviderId: 'p1', providers: [score] }),
+      },
+      applyProvider: async () => undefined,
+      getActiveProviderId: () => 'p1',
+      ...(verifyActiveServers ? { verifyActiveServers } : {}),
+    });
+    const adapterFor = (verifyActiveServers?: (providerId: string) => Promise<boolean>) =>
+      new CanonicalNetworkRuntimeAdapter({
+        connectivity: new ConnectivityManager(),
+        routing: new RoutingEngine(),
+        dns: dnsPlane(verifyActiveServers),
+        // Default-install reality: no destination probe configured.
+        verifyDestination: async () =>
+          ({
+            status: 'unknown',
+            reason: 'IRP_DESTINATION_URL is not configured',
+          }) as CanonicalDestinationOutcome,
+      });
+
+    // Readback matches: the switch verifies despite the unknown HTTP outcome.
+    const matching = adapterFor(async (providerId) => providerId === 'p1');
+    const matchingExecution = await matching.execute(actionPlan('dns_switch'), context('live'));
+    expect(matchingExecution.status).toBe('success');
+    expect(
+      (await matching.verify(actionPlan('dns_switch'), matchingExecution, context('live'))).status,
+    ).toBe('success');
+
+    // Readback mismatch: a healthy provider whose servers never landed is a failure.
+    const mismatched = adapterFor(async () => false);
+    const mismatchedExecution = await mismatched.execute(actionPlan('dns_switch'), context('live'));
+    expect(
+      (await mismatched.verify(actionPlan('dns_switch'), mismatchedExecution, context('live')))
+        .status,
+    ).toBe('failed');
+
+    // No readback contract: destination-outcome verification still fails closed.
+    const legacy = adapterFor(undefined);
+    const legacyExecution = await legacy.execute(actionPlan('dns_switch'), context('live'));
+    expect(
+      (await legacy.verify(actionPlan('dns_switch'), legacyExecution, context('live'))).status,
+    ).toBe('failed');
+  });
+
   it('requires destination outcome verification when the canonical port is configured', async () => {
     const connectivity = new ConnectivityManager();
     const provider = new FakeConnectivityProvider();

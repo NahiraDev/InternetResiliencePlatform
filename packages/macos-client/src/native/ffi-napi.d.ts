@@ -1,6 +1,10 @@
 declare module 'ffi-napi' {
   export type FfiNapiModule = {
     Library: unknown;
+    readonly DynamicLibrary: {
+      new (path: string, mode?: number): unknown;
+      readonly FLAGS: { readonly RTLD_NOW: number };
+    };
     types: {
       readonly void: unknown;
       readonly int: unknown;

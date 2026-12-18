@@ -17,6 +17,8 @@ export interface LinuxWireGuardRouteDiscoveryOptions {
   readonly interfaceName: string;
   readonly allowedIPs: readonly string[];
   readonly failureDomain?: string;
+  /** Discovery-provider identity; defaults to the historical single-provider id. */
+  readonly id?: string;
 }
 
 type IpFamily = 'ipv4' | 'ipv6';
@@ -36,7 +38,7 @@ function parseAllowedIp(value: string): { address: string; prefix: number; famil
 }
 
 export class LinuxWireGuardRouteDiscoveryProvider implements RouteDiscoveryProvider {
-  readonly id = 'linux-wireguard-route-discovery';
+  readonly id: string;
   readonly interfaceMonitor: LinuxRouteInterfaceMonitor;
   private readonly allowedIPs: readonly {
     readonly value: string;
@@ -46,6 +48,7 @@ export class LinuxWireGuardRouteDiscoveryProvider implements RouteDiscoveryProvi
   }[];
 
   constructor(private readonly options: LinuxWireGuardRouteDiscoveryOptions) {
+    this.id = options.id ?? 'linux-wireguard-route-discovery';
     if (!/^[A-Za-z0-9_.-]{1,15}$/.test(options.interfaceName)) {
       throw new Error('WireGuard route interface name is invalid');
     }
@@ -64,13 +67,22 @@ export class LinuxWireGuardRouteDiscoveryProvider implements RouteDiscoveryProvi
       providerId: 'wireguard',
       health: () => this.interfaceHealth(),
     };
-    if (this.allowedIPs.some(({ prefix, family }) =>
-      prefix === 0 && (family === 'ipv4' || family === 'ipv6'))) {
-      throw new Error('WireGuard default routes require the separate full-tunnel egress integration');
+    if (
+      this.allowedIPs.some(
+        ({ prefix, family }) => prefix === 0 && (family === 'ipv4' || family === 'ipv6'),
+      )
+    ) {
+      throw new Error(
+        'WireGuard default routes require the separate full-tunnel egress integration',
+      );
     }
   }
 
-  private async interfaceHealth(): Promise<{ score: number; status: 'healthy' | 'unhealthy'; checkedAt: string }> {
+  private async interfaceHealth(): Promise<{
+    score: number;
+    status: 'healthy' | 'unhealthy';
+    checkedAt: string;
+  }> {
     const checkedAt = new Date().toISOString();
     const tunnelId = this.options.controlPlane.activeTunnel;
     if (!tunnelId) return { score: 0, status: 'unhealthy', checkedAt };

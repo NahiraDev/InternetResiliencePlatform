@@ -8,7 +8,7 @@
  * not simulated.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { parseDestination } from '@irp/routing';
 import { authorizeLinuxHost, CAP_NET_ADMIN } from './linux-host-authorization.js';
 import {
@@ -57,9 +57,11 @@ describe('LinuxProductionRuntime wiring', () => {
     });
 
     expect(runtime.controlPlane.routing).toBeDefined();
-    const providers = (runtime.controlPlane.routing as unknown as {
-      providers: unknown[];
-    }).providers;
+    const providers = (
+      runtime.controlPlane.routing as unknown as {
+        providers: unknown[];
+      }
+    ).providers;
     expect(providers).toBeDefined();
     expect(providers.length).toBeGreaterThan(0);
   });
@@ -100,11 +102,14 @@ describe('LinuxProductionRuntime wiring', () => {
     expect(networkAdapter!.supportedActions).toContain('route_change');
   });
 
-
-  it('composes existing DNS, tunnel, gateway and destination-verification ports into the canonical runtime', () => {
+  it('composes existing DNS, tunnel, gateway and destination-verification ports into the canonical runtime', async () => {
     const tunnelPlane = {
       configured: true,
-      connect: async () => ({ tunnelId: 'tunnel-1', providerId: 'wireguard', connectionId: 'connection-1' }),
+      connect: async () => ({
+        tunnelId: 'tunnel-1',
+        providerId: 'wireguard',
+        connectionId: 'connection-1',
+      }),
       verify: async () => true,
       rollback: async () => true,
     };
@@ -134,9 +139,16 @@ describe('LinuxProductionRuntime wiring', () => {
     expect(runtime.controlPlane.controlPlane.dns).toBe(dnsPlane);
     expect(runtime.controlPlane.controlPlane.tunnel).toBe(tunnelPlane);
     expect(runtime.controlPlane.controlPlane.gatewaySelection).toBe(gatewayPlane);
-    expect(runtime.controlPlane.controlPlane.verifyDestination).toBe(verifyDestination);
+    // No uplink failover configured: verifyDestination delegates to the provided verifier.
+    const outcome = await runtime.controlPlane.controlPlane.verifyDestination!(
+      { kind: 'ip', value: '203.0.113.10', family: 'ipv4' },
+      {} as never,
+    );
+    expect(outcome).toEqual({ status: 'reachable' });
     expect(runtime.controlPlane.controlPlane.destination).toEqual(parseDestination('203.0.113.10'));
-    expect(runtime.runtime.capabilities().some(d => d.adapterId === 'canonical-tunnel-control-plane')).toBe(true);
+    expect(
+      runtime.runtime.capabilities().some((d) => d.adapterId === 'canonical-tunnel-control-plane'),
+    ).toBe(true);
   });
 
   it('reports active tunnel state and disconnects the tunnel on production runtime shutdown', async () => {
@@ -144,8 +156,14 @@ describe('LinuxProductionRuntime wiring', () => {
     let rollbackCalls = 0;
     const tunnelPlane = {
       configured: true,
-      get activeTunnel() { return activeTunnel; },
-      connect: async () => ({ tunnelId: 'wg-test', providerId: 'wireguard', connectionId: 'wg-conn-test' }),
+      get activeTunnel() {
+        return activeTunnel;
+      },
+      connect: async () => ({
+        tunnelId: 'wg-test',
+        providerId: 'wireguard',
+        connectionId: 'wg-conn-test',
+      }),
       verify: async () => true,
       rollback: async () => {
         rollbackCalls += 1;
@@ -178,7 +196,11 @@ describe('LinuxProductionRuntime wiring', () => {
     const tunnelPlane = {
       configured: true,
       activeTunnel: 'wg-unrecoverable',
-      connect: async () => ({ tunnelId: 'wg-unrecoverable', providerId: 'wireguard', connectionId: 'wg-conn-failed' }),
+      connect: async () => ({
+        tunnelId: 'wg-unrecoverable',
+        providerId: 'wireguard',
+        connectionId: 'wg-conn-failed',
+      }),
       verify: async () => false,
       rollback: async () => false,
     };
@@ -200,7 +222,10 @@ describe('LinuxProductionRuntime wiring', () => {
     });
     await runtime.start();
     expect((await runtime.status()).routeRecovery).toMatchObject({
-      rolledBack: [], failed: [], pruned: [], corrupt: [],
+      rolledBack: [],
+      failed: [],
+      pruned: [],
+      corrupt: [],
     });
     await runtime.stop();
   });
@@ -253,7 +278,9 @@ describe('LinuxProductionRuntime wiring', () => {
     });
     expect(status.runtime.policySnapshot.policy.allowedActions).toContain('tunnel_switch');
     expect(status.runtime.policySnapshot.policy.allowedActions).toContain('route_change');
-    expect(status.capabilities.some((item) => item.adapterId === 'canonical-tunnel-control-plane')).toBe(true);
+    expect(
+      status.capabilities.some((item) => item.adapterId === 'canonical-tunnel-control-plane'),
+    ).toBe(true);
     await runtime.stop();
   });
 
@@ -285,6 +312,83 @@ describe('LinuxProductionRuntime wiring', () => {
     await runtime.setAutonomousMode(false);
     expect((await runtime.status()).scheduler).toBeUndefined();
     await runtime.stop();
+  });
+
+  it('runs the one-shot autonomy cycle in live mode for a real execution mode', async () => {
+    const runtime = new LinuxProductionRuntime(new StubLinuxSystem(), {
+      enableLiveRouteMutation: false,
+      registerHostConnectivity: false,
+      registerStarlink: false,
+      scheduler: { cycleIntervalMs: 60_000, cooldownMs: 0, executionBudgetMs: 10_000 },
+    });
+    await runtime.start();
+    const cycle = vi.spyOn(runtime.runtime, 'cycle');
+    await runtime.setAutonomousMode(true);
+    const autonomyCall = cycle.mock.calls.find(([input]) =>
+      String((input as { correlationId?: unknown }).correlationId ?? '').includes(
+        'linux-production-autonomy',
+      ),
+    );
+    // The one-shot cycle must carry the same mode the scheduler uses; omitting it ran
+    // observe-only even in 'real' execution mode.
+    expect(autonomyCall?.[0]?.mode).toBe('live');
+    await runtime.setAutonomousMode(false);
+    await runtime.stop();
+  });
+
+  it('wires IPv6 uplink failover into the canonical routing engine and stops probing on shutdown', async () => {
+    const runtime = new LinuxProductionRuntime(new StubLinuxSystem(), {
+      enableLiveRouteMutation: false,
+      registerHostConnectivity: false,
+      registerStarlink: false,
+      uplinkFailoverIPv6: {
+        uplinks: ['eth0', 'eth1'],
+        probeHost: '2001:db8::10',
+        probePort: 443,
+        probe: async () =>
+          ({
+            outcome: 'connected',
+            latencyMs: 1,
+            host: '2001:db8::10',
+            port: 443,
+          }) as never,
+        ipRunner: async () => ({ stdout: '[]', exitCode: 0 }),
+      },
+    });
+    const ipv6 = runtime.controlPlane.uplinkFailoverIPv6;
+    expect(ipv6).toBeDefined();
+    expect(ipv6!.status()).toMatchObject({
+      configured: true,
+      reservedMetric: 60,
+      kernelProtocol: 251,
+      uplinks: [
+        { interfaceName: 'eth0', reachable: undefined },
+        { interfaceName: 'eth1', reachable: undefined },
+      ],
+    });
+    const stopProbing = vi.spyOn(ipv6!, 'stopProbing');
+    await runtime.stop();
+    expect(stopProbing).toHaveBeenCalled();
+  });
+
+  it('refuses IPv6 uplink failover combined with gateway selection', () => {
+    expect(
+      () =>
+        new LinuxProductionRuntime(new StubLinuxSystem(), {
+          enableLiveRouteMutation: false,
+          registerHostConnectivity: false,
+          registerStarlink: false,
+          uplinkFailoverIPv6: {
+            uplinks: ['eth0', 'eth1'],
+            probeHost: '2001:db8::10',
+            probePort: 443,
+          },
+          gatewaySelection: {
+            trustedSourceIds: ['linux-host:eth0'],
+            destination: parseDestination('203.0.113.10'),
+          },
+        }),
+    ).toThrow(/IPv6 uplink failover and gateway selection both manage routes/);
   });
 
   it('exposes route mutation capability status', () => {
@@ -349,8 +453,7 @@ describe('LinuxClientServer with production runtime', () => {
 
     try {
       const address = server.address();
-      if (!address || typeof address === 'string')
-        throw new Error('expected TCP server address');
+      if (!address || typeof address === 'string') throw new Error('expected TCP server address');
       const response = await fetch(`http://127.0.0.1:${address.port}/health`);
       expect(response.status).toBe(200);
       const body = await response.json();

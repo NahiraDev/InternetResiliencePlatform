@@ -7,6 +7,7 @@ import {
   type InternetEvidence,
 } from '@irp/network-intelligence';
 import { SubsystemDecisionAdapter } from './adapters/adapters.js';
+import { intentMutates } from './intent/arbitration.js';
 import { nextId, nowIso } from './domain/ids.js';
 import type {
   CandidateAction,
@@ -107,8 +108,9 @@ export class CanonicalDecisionProvider implements DecisionProvider {
       recommendation,
       context,
     );
-    const historicalObservations = await this.historyFor(intelligenceAdjusted, incidents, context);
-    const candidatesWithHistory = annotateHistory(intelligenceAdjusted, historicalObservations);
+    const actionable = dropRedundantReprobes(intelligenceAdjusted, context);
+    const historicalObservations = await this.historyFor(actionable, incidents, context);
+    const candidatesWithHistory = annotateHistory(actionable, historicalObservations);
     const decision = await this.engine.evaluate({
       type: decisionType(candidatesWithHistory[0]?.intent),
       context: {
@@ -208,7 +210,9 @@ const applyPathEvidence = (
   // A confirmed switch makes the fallback noop contradictory. Remove only that noop;
   // preserve the ordering of every other actionable candidate (including security responses).
   const actionableCandidates = candidates.filter((candidate) => candidate.intent !== 'noop');
-  const routeCandidate = actionableCandidates.find((candidate) => candidate.intent === 'route_change');
+  const routeCandidate = actionableCandidates.find(
+    (candidate) => candidate.intent === 'route_change',
+  );
   if (routeCandidate) {
     const updatedRouteCandidate = {
       ...routeCandidate,
@@ -243,6 +247,33 @@ const applyPathEvidence = (
   };
   return [...actionableCandidates, candidate];
 };
+/**
+ * A health re-probe is the diagnostic fallback for incidents that have no specific remedy.
+ * Once a concrete, policy-permitted mutation candidate exists, every re-probe is redundant:
+ * the mutation's own execution re-observes, and ranking a low-risk re-probe above a confirmed
+ * repair would leave the runtime re-checking instead of acting (an unboosted,
+ * routing-confirmed route switch used to lose to a re-probe, so opt-in failback and
+ * agent-independent failover never executed).
+ * When no mutation is permitted in this context — simulation/safe cycles or observe-only host
+ * trust strip mutation intents from allowedActions — the re-probe is the only honest action
+ * left, so it is kept rather than leaving only a plan policy must block.
+ */
+const dropRedundantReprobes = (
+  candidates: readonly CandidateAction[],
+  context: RuntimeContext,
+): readonly CandidateAction[] => {
+  const allowed = context.policySnapshot.policy.allowedActions;
+  const denied = context.policySnapshot.policy.deniedActions;
+  const hasPermittedMutation = candidates.some(
+    (candidate) =>
+      intentMutates(candidate.intent) &&
+      allowed.includes(candidate.intent) &&
+      !denied.includes(candidate.intent),
+  );
+  if (!hasPermittedMutation) return candidates;
+  return candidates.filter((candidate) => candidate.intent !== 'health_reprobe');
+};
+
 const withIntentMetadata = (
   candidates: readonly CandidateAction[],
   intent: CompiledIntent | undefined,

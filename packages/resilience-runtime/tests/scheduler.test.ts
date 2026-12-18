@@ -11,6 +11,84 @@ const config = {
 };
 
 describe('RuntimeScheduler', () => {
+  it('wake() retries through cooldown until a cycle actually completes', async () => {
+    vi.useFakeTimers();
+    try {
+      const cycle = vi.fn().mockResolvedValue({});
+      const scheduler = new RuntimeScheduler({ cycle } as never, {
+        ...config,
+        cycleIntervalMs: 60_000,
+        cooldownMs: 400,
+      });
+      scheduler.start();
+      await scheduler.runOnce();
+      expect(scheduler.status().runsTotal).toBe(1);
+
+      // Immediately after a run, the cooldown would skip a plain runOnce; wake() must
+      // retry boundedly instead of losing the signal.
+      const waking = scheduler.wake(3_000);
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(waking).resolves.toBe(true);
+      expect(scheduler.status().runsTotal).toBe(2);
+      scheduler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('wake() gives up boundedly when a cycle stays active', async () => {
+    const cycle = vi.fn(() => new Promise<void>(() => undefined));
+    const scheduler = new RuntimeScheduler({ cycle } as never, {
+      ...config,
+      cycleIntervalMs: 60_000,
+    });
+    scheduler.start();
+    const running = scheduler.runOnce();
+    void running;
+    await expect(scheduler.wake(300)).resolves.toBe(false);
+    expect(cycle).toHaveBeenCalledTimes(1);
+    scheduler.stop();
+  });
+
+  it('wake() refuses when disabled, never started, or stopped', async () => {
+    const cycle = vi.fn().mockResolvedValue({});
+    const disabled = new RuntimeScheduler({ cycle } as never, { ...config, enabled: false });
+    await expect(disabled.wake(100)).resolves.toBe(false);
+
+    const neverStarted = new RuntimeScheduler({ cycle } as never, config);
+    await expect(neverStarted.wake(100)).resolves.toBe(false);
+
+    const stopped = new RuntimeScheduler({ cycle } as never, {
+      ...config,
+      cycleIntervalMs: 60_000,
+    });
+    stopped.start();
+    stopped.stop();
+    await expect(stopped.wake(100)).resolves.toBe(false);
+    expect(cycle).not.toHaveBeenCalled();
+  });
+
+  it('stop() cancels a pending wake retry so no cycle starts after drain', async () => {
+    vi.useFakeTimers();
+    try {
+      const cycle = vi.fn().mockResolvedValue({});
+      const scheduler = new RuntimeScheduler({ cycle } as never, {
+        ...config,
+        cycleIntervalMs: 60_000,
+        cooldownMs: 5_000,
+      });
+      scheduler.start();
+      await scheduler.runOnce();
+      expect(cycle).toHaveBeenCalledTimes(1);
+      const waking = scheduler.wake(10_000);
+      scheduler.stop();
+      await vi.advanceTimersByTimeAsync(6_000);
+      await expect(waking).resolves.toBe(false);
+      expect(cycle).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('passes its execution budget to the canonical runtime as a mutation deadline', async () => {
     const cycle = vi.fn().mockResolvedValue({});
     const scheduler = new RuntimeScheduler({ cycle } as never, config);

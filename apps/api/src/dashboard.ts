@@ -412,6 +412,7 @@ export const dashboardHtml = String.raw`<!doctype html>
 </html>`;
 
 export const dashboardCss = String.raw`
+[hidden]{display:none!important}
 :root{color-scheme:dark;--bg:#0A0F1C;--surface:#111827;--surface-raised:#172033;--border:#2A3A55;--text:#E8EEF9;--muted:#9AA9C0;--primary:#6AA9FF;--accent:#4FD1C5;--ok:#4ADE9A;--warn:#F5C26B;--danger:#FF7A85;--radius:16px;--control:10px;font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 @media (prefers-color-scheme:light){:root:not([data-theme="dark"]){color-scheme:light;--bg:#F4F7FB;--surface:#FFFFFF;--surface-raised:#EEF3F9;--border:#C9D6E6;--text:#0F1B2D;--muted:#4A5B73;--primary:#1D5FD0;--accent:#0B7A75;--ok:#0A7F4F;--warn:#8A5A00;--danger:#B42335}}
 :root[data-theme="light"]{color-scheme:light;--bg:#F4F7FB;--surface:#FFFFFF;--surface-raised:#EEF3F9;--border:#C9D6E6;--text:#0F1B2D;--muted:#4A5B73;--primary:#1D5FD0;--accent:#0B7A75;--ok:#0A7F4F;--warn:#8A5A00;--danger:#B42335}
@@ -581,7 +582,7 @@ export const dashboardScript = String.raw`
     diagnostics: ['Health and support', 'Diagnostics'],
     member: ['Member Portal', 'Member Portal'],
     plans: ['Subscription Plans', 'Plans'],
-    member-devices: ['My Devices', 'My Devices'],
+    'member-devices': ['My Devices', 'My Devices'],
     admin: ['Super Admin Control Center', 'Control Center'],
     components: ['Components', 'Components & Integrations'],
     capabilities: ['Capabilities', 'Platform Capabilities'],
@@ -638,18 +639,18 @@ export const dashboardScript = String.raw`
   }
 
   function showAuth() {
-    $('#auth-overlay').classList.remove('hidden');
-    $('#app-shell').classList.add('hidden');
-    $('#signin-form').classList.remove('hidden');
-    $('#signup-form').classList.add('hidden');
-    $('#auth-loading').classList.add('hidden');
-    $('#signin-message').classList.add('hidden');
-    $('#signup-message').classList.add('hidden');
+    $('#auth-overlay').hidden = false;
+    $('#app-shell').hidden = true;
+    $('#signin-form').hidden = false;
+    $('#signup-form').hidden = true;
+    $('#auth-loading').hidden = true;
+    $('#signin-message').hidden = true;
+    $('#signup-message').hidden = true;
   }
 
   function showApp() {
-    $('#auth-overlay').classList.add('hidden');
-    $('#app-shell').classList.remove('hidden');
+    $('#auth-overlay').hidden = true;
+    $('#app-shell').hidden = false;
     var adminNav = $('#admin-nav');
     var memberNav = $('#member-nav');
     var logoutBtn = $('#logout-button');
@@ -1089,8 +1090,10 @@ export const dashboardScript = String.raw`
       userEmail = storedEmail || null;
       userRole = storedRole || null;
       showApp();
+    } else {
+      showAuth();
     }
-  } catch (error) { /* storage unavailable */ }
+  } catch (error) { showAuth(); }
 
   // ── Member portal rendering ─────────────────────────────────────────
   async function renderMemberSubscription() {
