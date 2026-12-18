@@ -12,6 +12,7 @@ import type {
   GatewayHealthSample,
 } from '@irp/gateway-registry';
 import type { GatewayUnderlay } from '@irp/resilience-runtime';
+import { IRP_PROBE_MARK } from '@irp/tunnel';
 
 const execFileAsync = promisify(execFile);
 const COMMAND_TIMEOUT_MS = 3_000;
@@ -143,6 +144,160 @@ const defaultPingRunner: LinuxPingRunner = async (request) => {
   }
 };
 
+export interface LinuxMarkedIcmpRequest {
+  readonly host: string;
+  readonly interfaceName?: string;
+  readonly netns?: string;
+  readonly mark: number;
+  readonly count: number;
+  readonly timeoutSeconds: number;
+}
+
+/**
+ * Runs one marked raw-socket ICMP measurement and returns its result, or undefined when the
+ * probe itself could not run (missing perl, no privilege for the raw socket or the mark, a
+ * missing interface). Callers fall back to the unmarked ping path in that case.
+ */
+export type LinuxMarkedIcmpRunner = (
+  request: LinuxMarkedIcmpRequest,
+) => Promise<LinuxPingProbeResult | undefined>;
+
+/**
+ * Fixed probe program for one marked ICMP measurement of a gateway endpoint. It is constant and
+ * takes `host interface mark count timeoutSeconds` as argv, and prints one JSON line:
+ * `{"transmitted":N,"received":M,"lossPercent":L}`, plus `"avgLatencyMs":X` when a
+ * high-resolution clock is available.
+ *
+ * Why not `ping -m`: the stock iputils binary carries only `cap_net_raw` file capabilities, so
+ * it can never set SO_MARK (which needs CAP_NET_ADMIN). A raw socket from the daemon's own child
+ * process can: the daemon holds CAP_NET_ADMIN as an ambient capability, and its packaging grants
+ * CAP_NET_RAW for exactly this measurement. The mark is what lets the nftables kill switch exempt
+ * this recovery traffic (`meta mark ... accept`) while every unmarked application packet stays
+ * blocked; ordinary processes cannot set a mark, so they gain nothing from the rule.
+ *
+ * Perl is used for the same reason as the TCP probes: `perl-base` is an essential Debian package,
+ * so the probe adds no dependency. Any failure to create the socket or set the options exits
+ * non-zero, and the caller falls back to the unmarked path.
+ */
+export const MARKED_ICMP_PROBE_SCRIPT = [
+  'use strict; use warnings; use Socket; use Errno;',
+  'my ($host, $dev, $mark, $count, $timeout) = @ARGV;',
+  'my $hires = eval { require Time::HiRes; 1 };',
+  'socket(my $s, Socket::PF_INET, Socket::SOCK_RAW, Socket::IPPROTO_ICMP) or exit 1;',
+  'my $so_mark = eval { Socket::SO_MARK() };',
+  'exit 1 unless defined $so_mark;',
+  // Exactly 32 bits in host byte order: V is little-endian, N big-endian.
+  'my $endian = (unpack("H*", pack("S", 1)) eq "0100") ? "V" : "N";',
+  'setsockopt($s, Socket::SOL_SOCKET, $so_mark, pack($endian, $mark)) or exit 1;',
+  'if ($dev ne "") {',
+  '  my $opt = eval { Socket::SO_BINDTODEVICE() } // 25;',
+  '  setsockopt($s, Socket::SOL_SOCKET, $opt, $dev) or exit 1;',
+  '}',
+  'my $sin = Socket::pack_sockaddr_in(0, Socket::inet_aton($host)) or exit 1;',
+  'my $id = $$ & 0xFFFE;',
+  'my $payload = "IRPPROBE" x 4;',
+  'my $received = 0; my @rtts;',
+  'for my $seq (1 .. $count) {',
+  '  my $hdr = pack("CCnnn", 8, 0, 0, $id, $seq) . $payload;',
+  '  my @w = unpack("n*", $hdr); my $c = 0; $c += $_ for @w;',
+  '  $c = ($c >> 16) + ($c & 0xFFFF); $c += $c >> 16; $c = ~$c & 0xFFFF;',
+  '  substr($hdr, 2, 2) = pack("n", $c);',
+  '  my $t0 = $hires ? Time::HiRes::time() : time;',
+  '  next unless send($s, $hdr, 0, $sin);',
+  // A raw ICMP socket also receives a copy of the outgoing echo request (and any unrelated
+  // ICMP), so wait until this sequence\'s echo reply (type 0) arrives or the deadline passes.
+  '  my $got = 0;',
+  '  while (!$got) {',
+  '    my $remain = $timeout - (($hires ? Time::HiRes::time() : time) - $t0);',
+  '    last if $remain <= 0;',
+  '    my $rin = ""; vec($rin, fileno($s), 1) = 1;',
+  '    last unless select(my $rout = $rin, undef, undef, $remain) > 0;',
+  '    my $data; recv($s, $data, 1500, 0) or last;',
+  // A raw socket delivers the IP header ahead of the ICMP reply; skip to the ICMP header.
+  '    next if length($data) < 20;',
+  '    my $ihl = (ord(substr($data, 0, 1)) & 0x0F) * 4;',
+  '    next if length($data) < $ihl + 8;',
+  '    my ($type, $code, $cks, $rid, $rseq) = unpack("x${ihl}CCnnn", $data);',
+  '    $got = 1 if $type == 0 && $rid == $id && $rseq == $seq;',
+  '  }',
+  '  next unless $got;',
+  '  $received++;',
+  '  push @rtts, (($hires ? Time::HiRes::time() : time) - $t0) * 1000;',
+  '}',
+  'my $loss = sprintf("%.3f", ($count - $received) / $count * 100);',
+  'print sprintf(q({"transmitted":%d,"received":%d,"lossPercent":%s), $count, $received, $loss);',
+  'if (@rtts) {',
+  '  my $sum = 0; $sum += $_ for @rtts;',
+  '  print sprintf(q(,"avgLatencyMs":%.1f), $sum / @rtts);',
+  '}',
+  'print "}\\n";',
+  'exit 0;',
+].join('\n');
+
+const defaultMarkedIcmpRunner: LinuxMarkedIcmpRunner = async (request) => {
+  const args = [
+    request.host,
+    request.interfaceName ?? '',
+    String(request.mark),
+    String(request.count),
+    String(request.timeoutSeconds),
+  ];
+  const [file, cmdArgs] = request.netns
+    ? ([
+        'ip',
+        ['-n', request.netns, 'exec', 'perl', '-e', MARKED_ICMP_PROBE_SCRIPT, ...args],
+      ] as const)
+    : (['perl', ['-e', MARKED_ICMP_PROBE_SCRIPT, ...args]] as const);
+  try {
+    const { stdout } = await execFileAsync(file, [...cmdArgs], {
+      timeout: (request.count * request.timeoutSeconds + 2) * 1000,
+      maxBuffer: 256 * 1024,
+    });
+    return parseMarkedIcmpOutput(stdout);
+  } catch {
+    // The probe could not run (no perl, no CAP_NET_RAW/CAP_NET_ADMIN for the socket or the mark,
+    // a missing interface): the caller falls back to the unmarked ping path.
+    return undefined;
+  }
+};
+
+/** Parses the marked probe's single JSON line. Returns undefined for anything unparseable. */
+export function parseMarkedIcmpOutput(stdout: string): LinuxPingProbeResult | undefined {
+  const line = stdout
+    .split('\n')
+    .map((entry) => entry.trim())
+    .find((entry) => entry.startsWith('{'));
+  if (line === undefined) return undefined;
+  try {
+    const parsed = JSON.parse(line) as Partial<LinuxPingProbeResult>;
+    const { transmitted, received, lossPercent, avgLatencyMs } = parsed;
+    if (
+      typeof transmitted !== 'number' ||
+      !Number.isFinite(transmitted) ||
+      transmitted < 1 ||
+      typeof received !== 'number' ||
+      !Number.isFinite(received) ||
+      received < 0 ||
+      received > transmitted ||
+      typeof lossPercent !== 'number' ||
+      !Number.isFinite(lossPercent) ||
+      lossPercent < 0 ||
+      lossPercent > 100
+    )
+      return undefined;
+    return {
+      transmitted,
+      received,
+      lossPercent,
+      ...(typeof avgLatencyMs === 'number' && Number.isFinite(avgLatencyMs) && avgLatencyMs >= 0
+        ? { avgLatencyMs }
+        : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Parses iputils ping statistics. Returns undefined when nothing measurable was printed. */
 export function parsePingOutput(stdout: string): LinuxPingProbeResult | undefined {
   const transmitted = /(\d+) packets transmitted/.exec(stdout)?.[1];
@@ -191,12 +346,30 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
      */
     private readonly sourceIdFor?: (gatewayId: string) => string | undefined,
     private readonly pingRunner: LinuxPingRunner = defaultPingRunner,
+    /**
+     * The marked raw-socket measurement used first when available. It carries
+     * {@link IRP_PROBE_MARK} so the measurement survives an active nftables kill switch; the
+     * unmarked {@link pingRunner} path is the fallback when the marked probe cannot run.
+     */
+    private readonly markedIcmpRunner: LinuxMarkedIcmpRunner = defaultMarkedIcmpRunner,
   ) {}
 
-  private async ping(
+  private async measure(
     host: string,
     interfaceName: string,
   ): Promise<LinuxPingProbeResult | undefined> {
+    const marked = await this.markedIcmpRunner({
+      host,
+      interfaceName,
+      ...(this.netns ? { netns: this.netns } : {}),
+      mark: IRP_PROBE_MARK,
+      count: PING_COUNT,
+      timeoutSeconds: PING_TIMEOUT_SECONDS,
+    });
+    if (marked) return marked;
+    // Fallback: the classic unmarked ping path. While a kill switch is active an unmarked
+    // measurement is blocked and reports total loss, which the selection policy treats as
+    // unhealthy evidence — failing closed rather than leaking a false recovery path.
     try {
       const stdout = await this.pingRunner({
         host,
@@ -230,7 +403,7 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
         packetLossPercent: 100,
       };
     }
-    const ping = await this.ping(address, device);
+    const ping = await this.measure(address, device);
     return {
       reachable: true,
       applicable: true,
@@ -265,7 +438,7 @@ export class LinuxUnderlayGatewayProbe implements GatewayHealthProbe {
               (r) => r.address,
               () => path.address,
             );
-        const ping = await this.ping(address, path.interfaceName);
+        const ping = await this.measure(address, path.interfaceName);
         return {
           gatewayId: id,
           checkedAt: new Date().toISOString(),
