@@ -39,4 +39,49 @@ describe('require-test-results', () => {
     const real = JSON.parse(readFileSync(join(ROOT, 'infra/ci/gateway-e2e-required.json'), 'utf8')) as { suites: Array<{ file: string }> };
     for (const suite of real.suites) expect(() => readFileSync(join(ROOT, suite.file))).not.toThrow();
   });
+
+  const missing = (path: string, error = 'file not found') => ({ __missingReport: path, __error: error });
+  it('classifies suites whose only evidence is a missing report as blocked, not discovered-failures', () => {
+    const { problems } = verify(
+      manifest,
+      [report('a.test.ts', [['x', 'passed'], ['y', 'passed']]), missing('/tmp/gateway-two.json')],
+      ROOT,
+    );
+    const joined = problems.join('\n');
+    expect(joined).toContain('b.test.ts: BLOCKED');
+    expect(joined).toContain('/tmp/gateway-two.json');
+    expect(joined).not.toContain('not discovered');
+  });
+  it('preserves failures found in loaded reports when another report is missing', () => {
+    const { problems } = verify(
+      manifest,
+      [
+        report('a.test.ts', [['x', 'passed'], ['y', 'failed']]),
+        missing('/tmp/gateway-two.json'),
+      ],
+      ROOT,
+    );
+    const joined = problems.join('\n');
+    expect(joined).toContain('"y" is failed, must be passed');
+    expect(joined).toContain('b.test.ts: BLOCKED');
+  });
+  it('classifies an unreadable report the same as a missing one', () => {
+    const { problems } = verify(
+      manifest,
+      [report('a.test.ts', [['x', 'passed'], ['y', 'passed']]), missing('/tmp/broken.json', 'Unexpected end of JSON input')],
+      ROOT,
+    );
+    expect(problems.join('\n')).toContain('b.test.ts: BLOCKED');
+    expect(problems.join('\n')).toContain('Unexpected end of JSON input');
+  });
+  it('does not mark a suite blocked when its evidence loaded, even if another report is missing', () => {
+    const { problems } = verify(
+      manifest,
+      both([['x', 'passed'], ['y', 'passed']], [['p', 'passed'], ['q', 'passed']]).concat([
+        missing('/tmp/extra.json'),
+      ]),
+      ROOT,
+    );
+    expect(problems).toEqual([]);
+  });
 });

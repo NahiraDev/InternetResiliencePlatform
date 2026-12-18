@@ -804,8 +804,12 @@ export function createPrivilegedMutationBoundary(ports: {
             ? applied
             : ({ status: 'success', metadata: {} } as unknown as ActionExecution);
         const result = await verifier.verify(plan, execution, context);
-        const isNoop = plan.selectedAction.intent === 'noop';
-        const isVerified = result.status === 'success' || (isNoop && result.status === 'skipped');
+        // Read/advise-class actions (noop, health_reprobe) mutate nothing: a skipped
+        // verification of an advisory execution confirms exactly that. A skipped
+        // verification of a mutation still fails closed.
+        const isAdvisory =
+          plan.selectedAction.intent === 'noop' || plan.selectedAction.intent === 'health_reprobe';
+        const isVerified = result.status === 'success' || (isAdvisory && result.status === 'skipped');
         return { verified: isVerified, reasons: isVerified ? [] : ['verification-failed'] };
       },
       commit: async (plan: ActionPlan, context: RuntimeContext) => {

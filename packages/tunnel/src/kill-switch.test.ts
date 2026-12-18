@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { NftablesKillSwitch } from './kill-switch.js';
+import { IRP_PROBE_MARK, NftablesKillSwitch } from './kill-switch.js';
 import type { CommandResult, CommandRunner } from './wireguard.js';
 
 type Call = { command: string; args: string[] };
@@ -32,6 +32,30 @@ describe('NftablesKillSwitch', () => {
     expect(commands.some((c) => c.includes('oifname irpwg0 accept'))).toBe(true);
     expect(commands.some((c) => c.includes('udp dport 51820 accept'))).toBe(true);
     expect(commands.some((c) => c.includes('oifname "lo" accept'))).toBe(false);
+  });
+
+  it('exempts the control-plane probe mark but nothing else from the output block', async () => {
+    const { runner, calls } = createRunner();
+    const killSwitch = new NftablesKillSwitch({ commandRunner: runner });
+    await killSwitch.enable('wg-1');
+    const commands = calls.map((call) => call.command + ' ' + call.args.join(' '));
+    // The daemon's own marked recovery measurements pass; application traffic carries no mark
+    // (only CAP_NET_ADMIN holders can set one) and stays blocked.
+    expect(
+      commands.some(
+        (c) => c.includes(`meta mark 0x${IRP_PROBE_MARK.toString(16)} accept`),
+      ),
+    ).toBe(true);
+    const custom = createRunner();
+    await new NftablesKillSwitch({ commandRunner: custom.runner, probeMark: 0x2b }).enable('wg-1');
+    expect(
+      custom.calls
+        .map((call) => call.args.join(' '))
+        .some((c) => c.includes('meta mark 0x2b accept')),
+    ).toBe(true);
+    expect(() => new NftablesKillSwitch({ commandRunner: runner, probeMark: 0 })).toThrow(
+      'probeMark',
+    );
   });
 
   it('removes the table on disable', async () => {

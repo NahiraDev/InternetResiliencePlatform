@@ -121,6 +121,11 @@ export interface LinuxUplinkFailoverIPv6Options {
     host: string,
     port: number,
   ) => Promise<TcpProbeResult>;
+  /**
+   * Injected for tests; defaults to an unbound destination probe. Verification of a changed
+   * default route probes through ordinary routing, never through a path bound to one uplink.
+   */
+  readonly verificationProbe?: (host: string, port: number) => Promise<TcpProbeResult>;
   readonly ipRunner?: (args: readonly string[]) => Promise<{ stdout: string; exitCode: number }>;
   readonly now?: () => number;
   readonly startProbing?: boolean;
@@ -726,13 +731,22 @@ export class LinuxUplinkFailoverIPv6 {
     },
   };
 
+  /**
+   * Destination verification for a change of the IPv6 default route. Two facts must hold
+   * together:
+   *
+   *  1. the kernel's own route decision for the probe target leaves through the intended
+   *     uplink (an unbound lookup, so policy rules and competing routes count), and
+   *  2. ordinary, unbound traffic to the probe target then actually arrives.
+   *
+   * A probe bound to one interface proves only that the uplink path is healthy; it can succeed
+   * while the changed default route still cannot carry ordinary traffic, which would verify a
+   * change the host cannot use.
+   */
   readonly verifyDefaultRoute = async (
     destination: RoutingDestination,
   ): Promise<CanonicalDestinationOutcome | undefined> => {
     if (!this.isIPv6DefaultDestination(destination)) return undefined;
-    // Read the current kernel routes and probe through the selected IPv6 uplink rather than
-    // letting the kernel pick whatever default route happens to win. Otherwise a route change
-    // that failed to install the intended path could still "verify" through the old uplink.
     const discovery = await this.readDefaultsState();
     if (!discovery.ok) {
       return {
@@ -749,14 +763,73 @@ export class LinuxUplinkFailoverIPv6 {
         reason: 'no managed IPv6 uplink has an active default route',
       };
     }
-    const result = await this.probeOne(active);
+    const routeDev = await this.routeDecisionFor(this.options.probeHost);
+    if (routeDev === undefined) {
+      return {
+        status: 'failed',
+        reason:
+          'ordinary routing has no usable route to the probe target; the IPv6 default-route change is not carrying traffic',
+      };
+    }
+    if (routeDev !== active) {
+      return {
+        status: 'failed',
+        reason: `the kernel routes the probe target through ${routeDev}, not the active IPv6 uplink ${active}`,
+      };
+    }
+    const result = await this.verifyProbe(this.options.probeHost, this.options.probePort);
     const reachable = result.outcome === 'connected' || result.outcome === 'refused';
     return {
       status: reachable ? 'reachable' : result.outcome === 'unavailable' ? 'unknown' : 'failed',
       latencyMs: result.latencyMs,
       reason: reachable
         ? `IPv6 default route via ${active} reaches the probe target`
-        : `probe via ${active} ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
+        : `unbound probe via the ${active} IPv6 default route ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
     };
   };
+
+  /** The interface the kernel would use for the host from ordinary routing, or undefined. */
+  private async routeDecisionFor(host: string): Promise<string | undefined> {
+    const args = [
+      ...(this.options.netns ? ['-n', this.options.netns] : []),
+      '-j',
+      '-6',
+      'route',
+      'get',
+      host,
+    ];
+    let stdout = '';
+    let exitCode = 0;
+    if (this.options.ipRunner) {
+      try {
+        ({ stdout, exitCode } = await this.options.ipRunner(args));
+      } catch {
+        return undefined;
+      }
+    } else {
+      try {
+        ({ stdout } = await execFileAsync('ip', args, { timeout: 5_000, maxBuffer: 1024 * 1024 }));
+      } catch {
+        return undefined;
+      }
+    }
+    if (exitCode !== 0) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(stdout || '[]');
+      if (!Array.isArray(parsed)) return undefined;
+      const dev = (parsed[0] as Record<string, unknown> | undefined)?.['dev'];
+      return typeof dev === 'string' ? dev : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private verifyProbe(host: string, port: number): Promise<TcpProbeResult> {
+    if (this.options.verificationProbe) return this.options.verificationProbe(host, port);
+    return new LinuxTcpDestinationProbe({
+      port,
+      timeoutMs: this.options.probeTimeoutMs ?? IPV6_FAILOVER_PROBE_TIMEOUT_MS,
+      ...(this.options.netns ? { netns: this.options.netns } : {}),
+    }).probe(host);
+  }
 }
