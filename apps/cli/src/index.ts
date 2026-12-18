@@ -505,11 +505,23 @@ export const createProgram = (): Command => {
       )
       .option(
         '--probe-host <ipv4>',
-        'failover probe IPv4 literal reachable via both uplinks (two-upstream hosts only)',
+        'IPv4 failover probe literal reachable via both uplinks (two-upstream IPv4 hosts only)',
       )
-      .option('--probe-port <port>', 'failover probe TCP port'),
+      .option('--probe-port <port>', 'IPv4 failover probe TCP port')
+      .option(
+        '--probe-host-ipv6 <ipv6>',
+        'IPv6 failover probe literal reachable via both uplinks (two-upstream IPv6 hosts only)',
+      )
+      .option('--probe-port-ipv6 <port>', 'IPv6 failover probe TCP port'),
   ).action(
-    async (opts: { socket?: string; direct?: boolean; probeHost?: string; probePort?: string }) => {
+    async (opts: {
+      socket?: string;
+      direct?: boolean;
+      probeHost?: string;
+      probePort?: string;
+      probeHostIpv6?: string;
+      probePortIpv6?: string;
+    }) => {
       if (!opts.direct)
         throw new CliError(
           'Direct Mode activation is explicit: rerun as `sudo irp enable --direct` so the acknowledgement is unambiguous',
@@ -520,13 +532,25 @@ export const createProgram = (): Command => {
         if (!Number.isSafeInteger(probePort) || probePort < 1 || probePort > 65535)
           throw new CliError('--probe-port must be a whole TCP port between 1 and 65535');
       }
+      let probePortIPv6: number | undefined;
+      if (opts.probePortIpv6 !== undefined) {
+        probePortIPv6 = Number(opts.probePortIpv6);
+        if (!Number.isSafeInteger(probePortIPv6) || probePortIPv6 < 1 || probePortIPv6 > 65535)
+          throw new CliError('--probe-port-ipv6 must be a whole TCP port between 1 and 65535');
+      }
       if (opts.probeHost !== undefined && isIP(opts.probeHost) !== 4)
         throw new CliError(
-          '--probe-host must be an IPv4 literal (the failover probe binds per interface)',
+          '--probe-host must be an IPv4 literal (the IPv4 failover probe binds per interface)',
+        );
+      if (opts.probeHostIpv6 !== undefined && isIP(opts.probeHostIpv6) !== 6)
+        throw new CliError(
+          '--probe-host-ipv6 must be an IPv6 literal (the IPv6 failover probe binds per interface)',
         );
       const report = await enableDirectMode(directIO(opts), {
         ...(opts.probeHost !== undefined ? { probeHost: opts.probeHost } : {}),
         ...(probePort !== undefined ? { probePort } : {}),
+        ...(opts.probeHostIpv6 !== undefined ? { probeHostIPv6: opts.probeHostIpv6 } : {}),
+        ...(probePortIPv6 !== undefined ? { probePortIPv6 } : {}),
       });
       printJson(report);
       process.exitCode = directExitCode(report.state);

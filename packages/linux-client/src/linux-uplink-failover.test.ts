@@ -444,3 +444,106 @@ describe('uplink failback environment configuration', () => {
     expect(orphan.errors.join('; ')).toContain('requires IRP_UPLINK_FAILOVER_ENABLED=1');
   });
 });
+
+describe('IPv6 uplink failover environment configuration', () => {
+  const base = {
+    IRP_UPLINK_FAILOVER_IPV6_ENABLED: '1',
+    IRP_UPLINK_FAILOVER_IPV6_INTERFACES: 'eth0,eth1',
+    IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST: '2001:db8::10',
+    IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT: '443',
+  };
+
+  it('is off unless explicitly enabled and parses bounded IPv6 inputs', () => {
+    expect(readLinuxNetworkingEnvironment({}).uplinkFailoverIPv6).toBeUndefined();
+    const env = readLinuxNetworkingEnvironment({
+      ...base,
+      IRP_UPLINK_FAILOVER_IPV6_PROBE_TIMEOUT_MS: '700',
+      IRP_UPLINK_FAILOVER_IPV6_RESERVED_METRIC: '61',
+      IRP_UPLINK_FAILOVER_IPV6_FAILURE_THRESHOLD: '3',
+    });
+    expect(env.errors).toEqual([]);
+    expect(env.uplinkFailoverIPv6).toEqual({
+      uplinks: ['eth0', 'eth1'],
+      probeHost: '2001:db8::10',
+      probePort: 443,
+      probeTimeoutMs: 700,
+      reservedMetric: 61,
+      failureThreshold: 3,
+    });
+    expect(env.uplinkFailoverIPv6Requested).toBe(true);
+  });
+
+  it('reports every missing, malformed or out-of-range IPv6 input', () => {
+    for (const patch of [
+      { IRP_UPLINK_FAILOVER_IPV6_INTERFACES: 'eth0' },
+      { IRP_UPLINK_FAILOVER_IPV6_INTERFACES: 'eth0,eth0' },
+      { IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST: '' },
+      { IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST: 'example.com' },
+      { IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST: '203.0.113.10' },
+      { IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT: '0' },
+      { IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT: '70000' },
+      { IRP_UPLINK_FAILOVER_IPV6_PROBE_TIMEOUT_MS: '30001' },
+      { IRP_UPLINK_FAILOVER_IPV6_RESERVED_METRIC: '0' },
+      { IRP_UPLINK_FAILOVER_IPV6_FAILURE_THRESHOLD: '11' },
+    ]) {
+      const env = readLinuxNetworkingEnvironment({ ...base, ...patch });
+      expect(env.errors.length).toBeGreaterThan(0);
+      expect(env.uplinkFailoverIPv6).toBeUndefined();
+    }
+  });
+
+  it('cannot be combined with gateway selection or violate failback prerequisites', () => {
+    const combined = readLinuxNetworkingEnvironment({
+      ...base,
+      IRP_GATEWAY_SELECTION_ENABLED: '1',
+    });
+    expect(combined.uplinkFailoverIPv6).toBeUndefined();
+    expect(combined.errors.join(' ')).toContain(
+      'cannot be enabled together with gateway selection',
+    );
+
+    const orphanFailback = readLinuxNetworkingEnvironment({
+      IRP_UPLINK_FAILBACK_IPV6_ENABLED: '1',
+    });
+    expect(orphanFailback.uplinkFailoverIPv6).toBeUndefined();
+    expect(orphanFailback.errors.join(' ')).toContain(
+      'IPv6 uplink failback: requires IRP_UPLINK_FAILOVER_IPV6_ENABLED=1',
+    );
+
+    const invalidSuccess = readLinuxNetworkingEnvironment({
+      ...base,
+      IRP_UPLINK_FAILBACK_IPV6_ENABLED: '1',
+      IRP_UPLINK_FAILBACK_IPV6_SUCCESS_THRESHOLD: '1',
+    });
+    expect(invalidSuccess.uplinkFailoverIPv6).toBeUndefined();
+    expect(invalidSuccess.errors.join(' ')).toContain('IPv6 failback successThreshold');
+
+    const invalidDwell = readLinuxNetworkingEnvironment({
+      ...base,
+      IRP_UPLINK_FAILBACK_IPV6_ENABLED: '1',
+      IRP_UPLINK_FAILBACK_IPV6_MIN_DWELL_MS: '86400001',
+    });
+    expect(invalidDwell.uplinkFailoverIPv6).toBeUndefined();
+    expect(invalidDwell.errors.join(' ')).toContain('IRP_UPLINK_FAILBACK_IPV6_MIN_DWELL_MS');
+  });
+
+  it('parses IPv6 failback and allows IPv4 and IPv6 failover together', () => {
+    const env = readLinuxNetworkingEnvironment({
+      IRP_UPLINK_FAILOVER_ENABLED: '1',
+      IRP_UPLINK_FAILOVER_INTERFACES: 'eth0,eth1',
+      IRP_UPLINK_FAILOVER_PROBE_HOST: '203.0.113.10',
+      IRP_UPLINK_FAILOVER_PROBE_PORT: '443',
+      ...base,
+      IRP_UPLINK_FAILBACK_IPV6_ENABLED: '1',
+      IRP_UPLINK_FAILBACK_IPV6_SUCCESS_THRESHOLD: '4',
+      IRP_UPLINK_FAILBACK_IPV6_MIN_DWELL_MS: '0',
+    });
+    expect(env.errors).toEqual([]);
+    expect(env.uplinkFailover).toMatchObject({ uplinks: ['eth0', 'eth1'] });
+    expect(env.uplinkFailoverIPv6).toMatchObject({
+      uplinks: ['eth0', 'eth1'],
+      probeHost: '2001:db8::10',
+      failback: { successThreshold: 4, minDwellMs: 0 },
+    });
+  });
+});

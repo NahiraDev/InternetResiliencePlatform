@@ -17,6 +17,7 @@ export interface DetectedInterface {
   readonly name: string;
   readonly operstate: string;
   readonly ipv4: readonly string[];
+  readonly ipv6: readonly string[];
 }
 
 export interface DetectedDefaultRoute {
@@ -54,8 +55,11 @@ export const parseIpLinks = (json: string): { name: string; operstate: string }[
   return out;
 };
 
-/** `ip -j addr` output → IPv4 addresses per interface name. */
-export const parseIpAddrs = (json: string): Map<string, string[]> => {
+/** `ip -j addr` output → addresses of one family per interface name. */
+export const parseIpAddrs = (
+  json: string,
+  family: 'inet' | 'inet6' = 'inet',
+): Map<string, string[]> => {
   const map = new Map<string, string[]>();
   let parsed: unknown;
   try {
@@ -67,15 +71,15 @@ export const parseIpAddrs = (json: string): Map<string, string[]> => {
   for (const entry of parsed as Record<string, unknown>[]) {
     const name = typeof entry['ifname'] === 'string' ? entry['ifname'] : undefined;
     if (!name) continue;
-    const list: string[] = [];
+    const list: string[] = map.get(name) ?? [];
     const addrs = entry['addr_info'];
     if (Array.isArray(addrs)) {
       for (const addr of addrs as Record<string, unknown>[]) {
-        if (addr['family'] === 'inet' && typeof addr['local'] === 'string')
+        if (addr['family'] === family && typeof addr['local'] === 'string')
           list.push(addr['local']);
       }
     }
-    map.set(name, list);
+    if (list.length > 0 || !map.has(name)) map.set(name, list);
   }
   return map;
 };
@@ -113,6 +117,7 @@ export interface HostDetection {
   readonly ipAvailable: boolean;
   readonly interfaces: readonly DetectedInterface[];
   readonly defaultRoutes: readonly DetectedDefaultRoute[];
+  readonly defaultRoutesIPv6: readonly DetectedDefaultRoute[];
   readonly routeManagers: { readonly networkManager: boolean; readonly systemdNetworkd: boolean };
   readonly dnsByLink: Readonly<Record<string, readonly string[]>>;
 }
@@ -127,11 +132,14 @@ export const detectHostNetwork = async (exec: HostDetectExec): Promise<HostDetec
     }
   };
   const linkJson = await tryExec('ip', ['-j', 'link']);
-  const addrs = parseIpAddrs((await tryExec('ip', ['-j', 'addr'])) ?? '[]');
+  const addrJson = (await tryExec('ip', ['-j', 'addr'])) ?? '[]';
+  const ipv4 = parseIpAddrs(addrJson, 'inet');
+  const ipv6 = parseIpAddrs(addrJson, 'inet6');
   const interfaces: DetectedInterface[] = parseIpLinks(linkJson ?? '[]').map((link) => ({
     name: link.name,
     operstate: link.operstate,
-    ipv4: addrs.get(link.name) ?? [],
+    ipv4: ipv4.get(link.name) ?? [],
+    ipv6: ipv6.get(link.name) ?? [],
   }));
   const dnsByLink: Record<string, readonly string[]> = {};
   for (const iface of interfaces) {
@@ -146,6 +154,9 @@ export const detectHostNetwork = async (exec: HostDetectExec): Promise<HostDetec
     interfaces,
     defaultRoutes: parseDefaultRoutes(
       (await tryExec('ip', ['-j', 'route', 'show', 'default'])) ?? '[]',
+    ),
+    defaultRoutesIPv6: parseDefaultRoutes(
+      (await tryExec('ip', ['-j', '-6', 'route', 'show', 'default'])) ?? '[]',
     ),
     routeManagers: {
       networkManager: await isActive('NetworkManager.service'),

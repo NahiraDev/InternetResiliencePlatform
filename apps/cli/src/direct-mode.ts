@@ -46,12 +46,19 @@ export interface DirectInterface {
   /** Physical interfaces only (loopback/virtual/tunnel kinds excluded). */
   readonly operstate: string;
   readonly ipv4: readonly string[];
+  readonly ipv6: readonly string[];
 }
 
 export interface DirectDefaultRoute {
   readonly dev: string;
   readonly gateway?: string;
   readonly metric?: number;
+}
+
+export interface DirectFailoverConfig {
+  readonly interfaces: readonly string[];
+  readonly probeHost: string;
+  readonly probePort: number;
 }
 
 export interface DirectPreflight {
@@ -65,6 +72,7 @@ export interface DirectPreflight {
   readonly ipAvailable: boolean;
   readonly interfaces: readonly DirectInterface[];
   readonly defaultRoutes: readonly DirectDefaultRoute[];
+  readonly defaultRoutesIPv6: readonly DirectDefaultRoute[];
   readonly routeManagers: { readonly networkManager: boolean; readonly systemdNetworkd: boolean };
   readonly dnsByLink: Readonly<Record<string, readonly string[]>>;
   /** Real resolution through the system resolver (never a claim from configuration). */
@@ -82,6 +90,7 @@ export interface DirectEnableReport {
   readonly managed: {
     readonly mode: 'live';
     readonly failover: { readonly enabled: boolean; readonly interfaces: readonly string[] };
+    readonly failoverIPv6: { readonly enabled: boolean; readonly interfaces: readonly string[] };
   } | null;
   readonly reasons: readonly string[];
 }
@@ -121,6 +130,10 @@ export const MANAGED_KEYS = [
   'IRP_UPLINK_FAILOVER_INTERFACES',
   'IRP_UPLINK_FAILOVER_PROBE_HOST',
   'IRP_UPLINK_FAILOVER_PROBE_PORT',
+  'IRP_UPLINK_FAILOVER_IPV6_ENABLED',
+  'IRP_UPLINK_FAILOVER_IPV6_INTERFACES',
+  'IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST',
+  'IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT',
 ] as const;
 
 /** Read-only host detection. Runs before anything is modified. */
@@ -149,6 +162,7 @@ export const detectDirectPreflight = async (io: DirectModeIO): Promise<DirectPre
     ipAvailable: detection.ipAvailable,
     interfaces: detection.interfaces,
     defaultRoutes: detection.defaultRoutes,
+    defaultRoutesIPv6: detection.defaultRoutesIPv6,
     routeManagers: detection.routeManagers,
     dnsByLink: detection.dnsByLink,
     dnsProbe: {
@@ -236,11 +250,8 @@ const withoutManagedKeys = (content: string): string => {
 };
 
 const buildManagedBlock = (
-  failover: {
-    interfaces: readonly string[];
-    probeHost: string;
-    probePort: number;
-  } | null,
+  failover: DirectFailoverConfig | null,
+  failoverIPv6: DirectFailoverConfig | null,
 ): string => {
   const lines = [
     MANAGED_HEADER,
@@ -254,6 +265,14 @@ const buildManagedBlock = (
       `IRP_UPLINK_FAILOVER_INTERFACES=${failover.interfaces.join(',')}`,
       `IRP_UPLINK_FAILOVER_PROBE_HOST=${failover.probeHost}`,
       `IRP_UPLINK_FAILOVER_PROBE_PORT=${failover.probePort}`,
+    );
+  }
+  if (failoverIPv6) {
+    lines.push(
+      'IRP_UPLINK_FAILOVER_IPV6_ENABLED=1',
+      `IRP_UPLINK_FAILOVER_IPV6_INTERFACES=${failoverIPv6.interfaces.join(',')}`,
+      `IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST=${failoverIPv6.probeHost}`,
+      `IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT=${failoverIPv6.probePort}`,
     );
   }
   return `${lines.join('\n')}\n`;
@@ -312,7 +331,12 @@ const pollHealth = async (
  */
 export const enableDirectMode = async (
   io: DirectModeIO,
-  opts: { probeHost?: string; probePort?: number } = {},
+  opts: {
+    probeHost?: string;
+    probePort?: number;
+    probeHostIPv6?: string;
+    probePortIPv6?: number;
+  } = {},
 ): Promise<DirectEnableReport> => {
   const preflight = await detectDirectPreflight(io);
   const blocked: string[] = [];
@@ -325,18 +349,18 @@ export const enableDirectMode = async (
     );
   if (!preflight.ipAvailable) blocked.push('iproute2 (`ip`) not found on PATH');
   const upInterfaces = preflight.interfaces.filter(
-    (iface) => iface.operstate === 'UP' && iface.ipv4.length > 0,
+    (iface) => iface.operstate === 'UP' && (iface.ipv4.length > 0 || iface.ipv6.length > 0),
   );
-  if (upInterfaces.length === 0) blocked.push('no physical interface is up with an IPv4 address');
-  if (preflight.defaultRoutes.length === 0)
+  const hasDefaultRoute =
+    preflight.defaultRoutes.length > 0 || preflight.defaultRoutesIPv6.length > 0;
+  if (upInterfaces.length === 0)
+    blocked.push('no physical interface is up with an IPv4 or IPv6 address');
+  if (!hasDefaultRoute)
     blocked.push('no default route exists (no upstream reachability to manage)');
   if (blocked.length > 0) {
     return {
       action: 'enable-direct',
-      state:
-        upInterfaces.length === 0 || preflight.defaultRoutes.length === 0
-          ? 'no-upstream'
-          : 'blocked',
+      state: upInterfaces.length === 0 || !hasDefaultRoute ? 'no-upstream' : 'blocked',
       preflight,
       managed: null,
       reasons: blocked,
@@ -344,19 +368,37 @@ export const enableDirectMode = async (
   }
 
   // Failover only with two genuinely independent uplinks (distinct devices each carrying
-  // a default route) AND an explicit probe. Anything less is reported, never faked.
-  const defaultDevs = [...new Set(preflight.defaultRoutes.map((route) => route.dev))];
-  const independent = defaultDevs.filter((dev) => upInterfaces.some((iface) => iface.name === dev));
-  const failover =
-    independent.length >= 2 && opts.probeHost && opts.probePort
-      ? { interfaces: independent, probeHost: opts.probeHost, probePort: opts.probePort }
+  // a default route for that family) AND an explicit family-specific probe. Anything less
+  // is reported, never faked.
+  const upByName = new Map(upInterfaces.map((iface) => [iface.name, iface]));
+  const independentV4 = [...new Set(preflight.defaultRoutes.map((route) => route.dev))].filter(
+    (dev) => (upByName.get(dev)?.ipv4.length ?? 0) > 0,
+  );
+  const independentV6 = [...new Set(preflight.defaultRoutesIPv6.map((route) => route.dev))].filter(
+    (dev) => (upByName.get(dev)?.ipv6.length ?? 0) > 0,
+  );
+  const failover: DirectFailoverConfig | null =
+    independentV4.length >= 2 && opts.probeHost && opts.probePort
+      ? { interfaces: independentV4, probeHost: opts.probeHost, probePort: opts.probePort }
+      : null;
+  const failoverIPv6: DirectFailoverConfig | null =
+    independentV6.length >= 2 && opts.probeHostIPv6 && opts.probePortIPv6
+      ? {
+          interfaces: independentV6,
+          probeHost: opts.probeHostIPv6,
+          probePort: opts.probePortIPv6,
+        }
       : null;
   const notes: string[] = [];
-  if (independent.length >= 2 && !failover)
+  if (independentV4.length >= 2 && !failover)
     notes.push(
-      'second independent upstream detected, but failover was not configured: rerun with --probe-host <ipv4> --probe-port <port> (an IPv4 literal reachable via both uplinks) to enable it',
+      'second independent IPv4 upstream detected, but IPv4 failover was not configured: rerun with --probe-host <ipv4> --probe-port <port> (an IPv4 literal reachable via both uplinks) to enable it',
     );
-  if (independent.length < 2)
+  if (independentV6.length >= 2 && !failoverIPv6)
+    notes.push(
+      'two independent IPv6 upstreams detected, but IPv6 failover was not configured: rerun with --probe-host-ipv6 <ipv6> --probe-port-ipv6 <port> (an IPv6 literal reachable via both uplinks) to enable it',
+    );
+  if (independentV4.length < 2 && independentV6.length < 2)
     notes.push(
       'single upstream: Direct Mode monitors and recovers this connection; no failover capacity exists to claim',
     );
@@ -372,7 +414,7 @@ export const enableDirectMode = async (
   if (original !== undefined && !io.fileExists(io.backupFile))
     writeFileAtomic(io, io.backupFile, original);
   const base = withoutManagedKeys(original ?? '');
-  const enabledContent = `${base}${buildManagedBlock(failover)}`;
+  const enabledContent = `${base}${buildManagedBlock(failover, failoverIPv6)}`;
   writeFileAtomic(io, io.envFile, enabledContent);
 
   // Service control failure must not escape as an unhandled rejection with the new live
@@ -420,6 +462,10 @@ export const enableDirectMode = async (
       failover: {
         enabled: failover !== null,
         interfaces: failover?.interfaces ?? [],
+      },
+      failoverIPv6: {
+        enabled: failoverIPv6 !== null,
+        interfaces: failoverIPv6?.interfaces ?? [],
       },
     },
     reasons: [...notes, ...verdict.reasons],

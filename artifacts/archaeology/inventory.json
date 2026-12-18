@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "219375ea0e2bae221e18ac7ce54e5add178fc71780b385b5d3b586a77862ccc9",
+  "generatedAt": "f53e2b47c230496f8659f733a362a8bc863ea20b20d6984a6f1b28791cf7d553",
   "packages": [
     {
       "group": "apps",
@@ -365,8 +365,8 @@
         "@irp/telemetry",
         "@irp/tunnel"
       ],
-      "sourceFiles": 65,
-      "testFiles": 32,
+      "sourceFiles": 79,
+      "testFiles": 39,
       "hasTests": true
     },
     {
@@ -964,6 +964,7 @@
       "scripts/phase71-release.mjs",
       "scripts/phase71-release.test.mjs",
       "scripts/production-assurance.mjs",
+      "scripts/production-assurance.test.mjs",
       "scripts/production-certification.mjs",
       "scripts/production-certification.test.mjs",
       "scripts/regional-online-test.mjs",

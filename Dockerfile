@@ -3,8 +3,11 @@ FROM node:26-slim AS base
 ENV PNPM_HOME=/pnpm \
     PATH=/pnpm/bin:/pnpm:$PATH
 WORKDIR /app
+# Native workspace optional dependencies (ffi-napi/ref-napi in the macOS/Windows clients) are
+# compiled from source by pnpm install. Keep the toolchain in the build-only stages: the runtime
+# image below starts from a fresh node:26-slim and never inherits these packages.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends openssl ca-certificates dumb-init \
+  && apt-get install -y --no-install-recommends openssl ca-certificates dumb-init python3 make g++ \
   && rm -rf /var/lib/apt/lists/* \
   && npm install --global --prefix /pnpm --no-audit --no-fund pnpm@11.21.0
 

@@ -44,10 +44,11 @@ operator activation that persists live configuration is the explicit host-local 
 managed-keys-only write, service enable/restart, daemon-health verification
 (`healthy`/`degraded`/`blocked`/`no-upstream`). `sudo irp disable --direct` restores the
 pre-activation values. Direct Mode manages only the host's existing physical uplinks — no
-VPN/proxy/tunnel/gateway/provider is involved or required. With two independent uplinks and
-a failover probe configured, a dedicated 1 s interface-bound probe loop wakes the scheduler
-on active-uplink loss instead of waiting for the 30 s cycle; with one uplink there is no
-failover capacity to claim. Existing TCP/UDP sessions do not survive a default-route change.
+VPN/proxy/tunnel/gateway/provider is involved or required. With two independent uplinks in a
+family and that family's failover probe configured (IPv4 and/or IPv6), a dedicated 1 s
+interface-bound probe loop wakes the scheduler on active-uplink loss instead of waiting for the
+30 s cycle; with one uplink there is no failover capacity to claim. Existing TCP/UDP sessions do
+not survive a default-route change.
 
 ## What the daemon is authorized to do
 

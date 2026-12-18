@@ -1,24 +1,27 @@
 /**
- * Active MPTCP management for Linux.
+ * MPTCP data-plane apply primitives for Linux.
  *
- * Configures MPTCP endpoints, subflows and kernel sysctls through the canonical
- * {@link PrivilegedMutationBoundary}. All mutations go through the routing / MPTCP
- * contract on {@link KernelRuntime}; this class has no mutation authority of its own.
+ * This class owns the fixed-argument `ip mptcp` and sysctl data-plane operations and
+ * snapshot/restore logic. It owns NO policy, safety, capability or transaction
+ * authority: production callers reach these primitives only through
+ * {@link createMptcpContract} registered on {@link KernelRuntime} (capability
+ * `network.mptcp`) behind the canonical {@link PrivilegedMutationBoundary}. The
+ * production composition does not expose this manager on its control plane.
  *
- * IRP only manages MPTCP when explicitly authorized and when no other host networking
- * service (NetworkManager, mptcpd) owns the MPTCP configuration. Ownership is detected
- * at construction by probing the kernel and userspace state, and re-checked on each
- * mutation attempt.
+ * IRP only manages MPTCP when no other host networking service (NetworkManager,
+ * mptcpd) owns the MPTCP configuration. Ownership is probed before every mutation
+ * attempt and a conflict is reported as a precise blocker instead of overwriting
+ * foreign state.
  *
  * Safety properties:
  *
  * - Uses `execFile` with fixed arguments, never shell strings.
  * - Only `ip mptcp endpoint/subflow/limits show` are read; `ip mptcp endpoint add/del`,
- *   `ip mptcp subflow add/del` and sysctl writes are executed only through the contract.
- * - MPTCP is never configured if NetworkManager or mptcpd already owns it; a conflict
- *   is reported as a precise blocker instead of overwriting foreign state.
- * - All mutations are journaled (pre-mutation snapshot captured) so they can be rolled
- *   back on failure or restart.
+ *   `ip mptcp subflow add/del` and sysctl writes are executed only as apply
+ *   primitives behind the capability-gated `mptcp` kernel contract.
+ * - MPTCP is never configured if NetworkManager or mptcpd already owns it.
+ * - All mutations capture a full pre-mutation snapshot before touching the host so
+ *   they can be rolled back and verified.
  * - Unsupported kernel or peer capabilities are visible as precise blockers, never
  *   fabricated as working.
  */
@@ -88,7 +91,8 @@ export function createMptcpCommandRunner(): (
       };
       return {
         stdout: failure.stdout ?? '',
-        stderr: failure.stderr ?? failure.message ?? `exec failed with code ${failure.code ?? 'unknown'}`,
+        stderr:
+          failure.stderr ?? failure.message ?? `exec failed with code ${failure.code ?? 'unknown'}`,
         exitCode: typeof failure.code === 'number' ? failure.code : 1,
       };
     }
@@ -251,12 +255,10 @@ export class LinuxMptcpManager {
           const endpoints = parseCollection(nmResult.stdout);
           // NetworkManager typically creates endpoints with its own metadata.
           // If endpoints exist, check if any have non-IRP metadata.
-          networkManagerOwned = endpoints.some(
-            (ep) => {
-              const meta = ep.metadata as Record<string, unknown> | undefined;
-              return typeof meta?.source === 'string' && meta.source !== 'irp';
-            },
-          );
+          networkManagerOwned = endpoints.some((ep) => {
+            const meta = ep.metadata as Record<string, unknown> | undefined;
+            return typeof meta?.source === 'string' && meta.source !== 'irp';
+          });
         } catch {
           // Cannot parse endpoint metadata; assume no conflict.
         }
@@ -347,18 +349,26 @@ export class LinuxMptcpManager {
   > {
     const result = await this.runIp(['-j', 'mptcp', 'endpoint', 'show']);
     if (result.exitCode !== 0) {
-      throw new Error(`ip mptcp endpoint show failed: ${result.stderr || `exit ${result.exitCode}`}`);
+      throw new Error(
+        `ip mptcp endpoint show failed: ${result.stderr || `exit ${result.exitCode}`}`,
+      );
     }
     try {
       const records = parseCollection(result.stdout);
       const endpoints = records.map((r) => ({
-        address: typeof r.addr === 'string' ? r.addr : typeof r.address === 'string' ? r.address : '',
-        interfaceName: typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
-        flags: Array.isArray(r.flags) ? r.flags.filter((f): f is string => typeof f === 'string') : [],
+        address:
+          typeof r.addr === 'string' ? r.addr : typeof r.address === 'string' ? r.address : '',
+        interfaceName:
+          typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
+        flags: Array.isArray(r.flags)
+          ? r.flags.filter((f): f is string => typeof f === 'string')
+          : [],
       }));
       return endpoints;
     } catch (error) {
-      throw new Error(`failed to parse MPTCP endpoint output: ${error instanceof Error ? error.message : 'unknown error'}`);
+      throw new Error(
+        `failed to parse MPTCP endpoint output: ${error instanceof Error ? error.message : 'unknown error'}`,
+      );
     }
   }
 
@@ -375,14 +385,18 @@ export class LinuxMptcpManager {
     try {
       const records = parseCollection(result.stdout);
       const subflows = records.map((r) => ({
-        address: typeof r.addr === 'string' ? r.addr : typeof r.address === 'string' ? r.address : '',
+        address:
+          typeof r.addr === 'string' ? r.addr : typeof r.address === 'string' ? r.address : '',
         port: typeof r.port === 'number' ? r.port : typeof r.port === 'string' ? Number(r.port) : 0,
-        interfaceName: typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
+        interfaceName:
+          typeof r.dev === 'string' ? r.dev : typeof r.ifname === 'string' ? r.ifname : undefined,
       }));
       this.subflowDiscoverySupported = true;
       return subflows;
     } catch (error) {
-      throw new Error(`failed to parse MPTCP subflow output: ${error instanceof Error ? error.message : 'unknown error'}`);
+      throw new Error(
+        `failed to parse MPTCP subflow output: ${error instanceof Error ? error.message : 'unknown error'}`,
+      );
     }
   }
 
@@ -410,13 +424,25 @@ export class LinuxMptcpManager {
     if (config.readonly) args.push('readonly');
     if (config.backup) args.push('backup');
 
+    let snapshot: MptcpMutationSnapshot;
+    try {
+      snapshot = await this.captureSnapshot();
+    } catch (error) {
+      return {
+        ok: false,
+        error: `failed to capture MPTCP snapshot before adding endpoint: ${errorMessage(error)}`,
+      };
+    }
+
     const result = await this.runIp(args);
     if (result.exitCode !== 0) {
-      return { ok: false, error: `ip mptcp endpoint add failed: ${result.stderr || `exit ${result.exitCode}`}` };
+      return {
+        ok: false,
+        error: `ip mptcp endpoint add failed: ${result.stderr || `exit ${result.exitCode}`}`,
+      };
     }
 
     this.claimOwnership();
-    const snapshot = await this.captureSnapshot();
     return { ok: true, snapshot };
   }
 
@@ -431,13 +457,29 @@ export class LinuxMptcpManager {
       };
     }
 
+    if (!isIPv4(address) && !isIPv6(address)) {
+      return { ok: false, error: `endpoint address must be an IP literal, got: ${address}` };
+    }
+
+    let snapshot: MptcpMutationSnapshot;
+    try {
+      snapshot = await this.captureSnapshot();
+    } catch (error) {
+      return {
+        ok: false,
+        error: `failed to capture MPTCP snapshot before removing endpoint: ${errorMessage(error)}`,
+      };
+    }
+
     const args = ['mptcp', 'endpoint', 'del', address];
     const result = await this.runIp(args);
     if (result.exitCode !== 0) {
-      return { ok: false, error: `ip mptcp endpoint del failed: ${result.stderr || `exit ${result.exitCode}`}` };
+      return {
+        ok: false,
+        error: `ip mptcp endpoint del failed: ${result.stderr || `exit ${result.exitCode}`}`,
+      };
     }
 
-    const snapshot = await this.captureSnapshot();
     return { ok: true, snapshot };
   }
 
@@ -456,16 +498,35 @@ export class LinuxMptcpManager {
       return { ok: false, error: `subflow address must be an IP literal, got: ${config.address}` };
     }
 
+    if (!Number.isInteger(config.port) || config.port < 1 || config.port > 65_535) {
+      return {
+        ok: false,
+        error: `subflow port must be an integer between 1 and 65535, got: ${config.port}`,
+      };
+    }
+
     const args = ['mptcp', 'subflow', 'add', config.address, 'port', String(config.port)];
     if (config.interfaceName) args.push('dev', config.interfaceName);
 
+    let snapshot: MptcpMutationSnapshot;
+    try {
+      snapshot = await this.captureSnapshot();
+    } catch (error) {
+      return {
+        ok: false,
+        error: `failed to capture MPTCP snapshot before adding subflow: ${errorMessage(error)}`,
+      };
+    }
+
     const result = await this.runIp(args);
     if (result.exitCode !== 0) {
-      return { ok: false, error: `ip mptcp subflow add failed: ${result.stderr || `exit ${result.exitCode}`}` };
+      return {
+        ok: false,
+        error: `ip mptcp subflow add failed: ${result.stderr || `exit ${result.exitCode}`}`,
+      };
     }
 
     this.claimOwnership();
-    const snapshot = await this.captureSnapshot();
     return { ok: true, snapshot };
   }
 
@@ -480,13 +541,35 @@ export class LinuxMptcpManager {
       };
     }
 
+    if (!isIPv4(address) && !isIPv6(address)) {
+      return { ok: false, error: `subflow address must be an IP literal, got: ${address}` };
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+      return {
+        ok: false,
+        error: `subflow port must be an integer between 1 and 65535, got: ${port}`,
+      };
+    }
+
+    let snapshot: MptcpMutationSnapshot;
+    try {
+      snapshot = await this.captureSnapshot();
+    } catch (error) {
+      return {
+        ok: false,
+        error: `failed to capture MPTCP snapshot before removing subflow: ${errorMessage(error)}`,
+      };
+    }
+
     const args = ['mptcp', 'subflow', 'del', address, 'port', String(port)];
     const result = await this.runIp(args);
     if (result.exitCode !== 0) {
-      return { ok: false, error: `ip mptcp subflow del failed: ${result.stderr || `exit ${result.exitCode}`}` };
+      return {
+        ok: false,
+        error: `ip mptcp subflow del failed: ${result.stderr || `exit ${result.exitCode}`}`,
+      };
     }
 
-    const snapshot = await this.captureSnapshot();
     return { ok: true, snapshot };
   }
 
@@ -502,13 +585,28 @@ export class LinuxMptcpManager {
     }
 
     try {
+      validateSysctlName(config.name);
+    } catch (error) {
+      return { ok: false, error: `failed to set sysctl ${config.name}: ${errorMessage(error)}` };
+    }
+
+    let snapshot: MptcpMutationSnapshot;
+    try {
+      snapshot = await this.captureSnapshot();
+    } catch (error) {
+      return {
+        ok: false,
+        error: `failed to capture MPTCP snapshot before setting sysctl ${config.name}: ${errorMessage(error)}`,
+      };
+    }
+
+    try {
       await this.writeSysctl(config.name, config.value);
     } catch (error) {
       return { ok: false, error: `failed to set sysctl ${config.name}: ${errorMessage(error)}` };
     }
 
     this.claimOwnership();
-    const snapshot = await this.captureSnapshot();
     return { ok: true, snapshot };
   }
 
@@ -535,7 +633,12 @@ export class LinuxMptcpManager {
    */
   async restoreSnapshot(
     snapshot: MptcpMutationSnapshot,
-  ): Promise<{ ok: boolean; verified: boolean; errors: readonly string[]; warnings: readonly string[] }> {
+  ): Promise<{
+    ok: boolean;
+    verified: boolean;
+    errors: readonly string[];
+    warnings: readonly string[];
+  }> {
     const errors: string[] = [];
     const warnings: string[] = [];
 
@@ -553,13 +656,24 @@ export class LinuxMptcpManager {
       for (const subflow of currentSubflows) {
         const key = `${subflow.address}:${subflow.port}`;
         if (snapshotSubflows.has(key)) continue;
-        const result = await this.runIp(['mptcp', 'subflow', 'del', subflow.address, 'port', String(subflow.port)]);
+        const result = await this.runIp([
+          'mptcp',
+          'subflow',
+          'del',
+          subflow.address,
+          'port',
+          String(subflow.port),
+        ]);
         if (result.exitCode !== 0) {
-          errors.push(`failed to remove subflow ${key}: ${result.stderr || `exit ${result.exitCode}`}`);
+          errors.push(
+            `failed to remove subflow ${key}: ${result.stderr || `exit ${result.exitCode}`}`,
+          );
         }
       }
     } else {
-      warnings.push('subflow discovery is unsupported on this host; subflow state was not verified during rollback');
+      warnings.push(
+        'subflow discovery is unsupported on this host; subflow state was not verified during rollback',
+      );
     }
 
     // Undo endpoints created after the snapshot.
@@ -575,7 +689,9 @@ export class LinuxMptcpManager {
       if (snapshotEndpoints.has(endpoint.address)) continue;
       const result = await this.runIp(['mptcp', 'endpoint', 'del', endpoint.address]);
       if (result.exitCode !== 0) {
-        errors.push(`failed to remove endpoint ${endpoint.address}: ${result.stderr || `exit ${result.exitCode}`}`);
+        errors.push(
+          `failed to remove endpoint ${endpoint.address}: ${result.stderr || `exit ${result.exitCode}`}`,
+        );
       }
     }
 

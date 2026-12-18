@@ -256,6 +256,31 @@ describe('irp enable/disable --direct', () => {
     await expect(
       run('enable', '--direct', '--probe-host', 'deb.debian.org', '--probe-port', '443'),
     ).rejects.toThrow(/IPv4 literal/);
+    await expect(
+      run('enable', '--direct', '--probe-host', '2001:db8::1', '--probe-port', '443'),
+    ).rejects.toThrow(/IPv4 literal/);
+  });
+
+  it('validates IPv6 failover probe literals and ports before doing anything', async () => {
+    await expect(
+      run('enable', '--direct', '--probe-host-ipv6', '192.0.2.1', '--probe-port-ipv6', '443'),
+    ).rejects.toThrow(/IPv6 literal/);
+    await expect(
+      run(
+        'enable',
+        '--direct',
+        '--probe-host-ipv6',
+        'probe.example.com',
+        '--probe-port-ipv6',
+        '443',
+      ),
+    ).rejects.toThrow(/IPv6 literal/);
+    await expect(
+      run('enable', '--direct', '--probe-host-ipv6', '2001:db8::1', '--probe-port-ipv6', '0'),
+    ).rejects.toThrow(/--probe-port-ipv6/);
+    await expect(
+      run('enable', '--direct', '--probe-host-ipv6', '2001:db8::1', '--probe-port-ipv6', '70000'),
+    ).rejects.toThrow(/--probe-port-ipv6/);
   });
 });
 

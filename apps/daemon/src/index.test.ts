@@ -67,6 +67,39 @@ describe('RuntimeDaemonHost', () => {
     });
   });
 
+  it('wires IPv6 uplink failover from the environment into health and stops probing on shutdown', async () => {
+    for (const [name, value] of Object.entries({
+      IRP_UPLINK_FAILOVER_IPV6_ENABLED: '1',
+      IRP_UPLINK_FAILOVER_IPV6_INTERFACES: 'eth0,eth1',
+      IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST: '2001:db8::10',
+      IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT: '443',
+    }))
+      vi.stubEnv(name, value);
+    const host = createRuntimeDaemonHost();
+    try {
+      const plane = host.linuxPlane?.uplinkFailoverIPv6;
+      expect(plane).toBeDefined();
+      const health = await host.health();
+      expect(health.configurationErrors).toEqual([]);
+      expect(health.uplinkFailover).toEqual({ configured: false });
+      expect(health.uplinkFailoverIPv6).toMatchObject({
+        configured: true,
+        reservedMetric: 60,
+        kernelProtocol: 251,
+        uplinks: [
+          { interfaceName: 'eth0', reachable: undefined },
+          { interfaceName: 'eth1', reachable: undefined },
+        ],
+      });
+      vi.spyOn(plane!, 'stopProbing');
+      await host.stop();
+      expect(plane!.stopProbing).toHaveBeenCalled();
+    } finally {
+      host.linuxPlane?.uplinkFailoverIPv6?.stopProbing();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('enables gateway selection and tunnel planes only via explicit environment opt-in', async () => {
     process.env.IRP_GATEWAY_SELECTION_ENABLED = '1';
     process.env.IRP_TUNNEL_ENABLED = '1';
@@ -407,6 +440,31 @@ describe('daemon network composition', () => {
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('reports unconfigured gateway status and refuses gateway revert/resume through the runtime', async () => {
+    const host = createRuntimeDaemonHost();
+    host.lifecycle = 'running';
+    const port = host.controlPort();
+
+    await expect(port.gatewayStatus()).resolves.toMatchObject({
+      requested: false,
+      configured: false,
+      configurationErrors: [],
+      revertAuthorized: false,
+    });
+    await expect(port.gatewayRevert({ gatewayId: 'gw-1' })).resolves.toMatchObject({
+      gatewayId: 'gw-1',
+      outcome: 'refused',
+      code: 'not-configured',
+      reason: 'gateway selection is not configured',
+      remaining: [],
+    });
+    await expect(port.gatewayResume('gw-1')).resolves.toMatchObject({
+      gatewayId: 'gw-1',
+      resumed: false,
+      code: 'not-configured',
+    });
   });
 });
 

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "219375ea0e2bae221e18ac7ce54e5add178fc71780b385b5d3b586a77862ccc9",
+  "generatedAt": "f53e2b47c230496f8659f733a362a8bc863ea20b20d6984a6f1b28791cf7d553",
   "contractAuthorities": {
     "runtime": "@irp/resilience-runtime",
     "decision": "@irp/resilience-runtime",
@@ -62,6 +62,18 @@
       "role": "host-composition"
     },
     {
+      "path": "packages/linux-client/src/linux-mptcp-contract.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/linux-client/src/linux-mptcp-management.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
       "path": "packages/linux-client/src/linux-network-control-plane.ts",
       "owner": "@irp/linux-client",
       "composesCanonicalRuntime": true,
@@ -76,6 +88,18 @@
     },
     {
       "path": "packages/linux-client/src/linux-routing-contract.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/linux-client/src/linux-starlink-reverse-egress.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/linux-client/src/linux-uplink-failover-ipv6.ts",
       "owner": "@irp/linux-client",
       "composesCanonicalRuntime": false,
       "role": "privileged-mutation-boundary"
@@ -156,12 +180,12 @@
   ],
   "violations": [],
   "summary": {
-    "hosts": 22,
+    "hosts": 26,
     "violations": 0,
     "singleProductionAuthority": true,
     "authoritiesByRole": {
       "host-composition": 7,
-      "privileged-mutation-boundary": 12,
+      "privileged-mutation-boundary": 16,
       "safety-kernel-host": 3
     },
     "authorityOwners": [

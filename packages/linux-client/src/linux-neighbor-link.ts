@@ -31,8 +31,6 @@ import type {
 } from '@irp/connectivity';
 import type { RuntimeContext } from '@irp/resilience-runtime';
 
-// const DEFAULT_TIMEOUT_MS = 5_000; // Unused
-
 /** A neighbor enrolled for local sharing. */
 export interface NeighborLinkEnrollment {
   readonly nodeId: string;
@@ -56,6 +54,10 @@ export interface NeighborLinkEligibility {
   readonly enrollment?: NeighborLinkEnrollment;
 }
 
+function cloneEnrollment(enrollment: NeighborLinkEnrollment): NeighborLinkEnrollment {
+  return { ...enrollment, policies: [...enrollment.policies] };
+}
+
 /**
  * NeighborLink adapter - consent-based local sharing.
  *
@@ -72,10 +74,10 @@ export class NeighborLinkAdapter implements ConnectivityProvider {
 
   /** Enroll a neighbor with explicit consent. */
   enroll(enrollment: NeighborLinkEnrollment): void {
-    if (!enrollment.enabled && !enrollment.consentedAt) {
-      throw new Error('enrollment requires consent or enabled flag');
+    if (!enrollment.consentedAt) {
+      throw new Error('enrollment requires explicit consent');
     }
-    this.enrollments.set(enrollment.nodeId, { ...enrollment });
+    this.enrollments.set(enrollment.nodeId, cloneEnrollment(enrollment));
   }
 
   /** Revoke a neighbor's enrollment. */
@@ -109,28 +111,41 @@ export class NeighborLinkAdapter implements ConnectivityProvider {
       return { eligible: false, reason: 'no enrollment record for node' };
     }
     if (!enrollment.consentedAt) {
-      return { eligible: false, reason: 'no consent recorded', enrollment };
+      return {
+        eligible: false,
+        reason: 'no consent recorded',
+        enrollment: cloneEnrollment(enrollment),
+      };
     }
     if (!enrollment.trusted) {
-      return { eligible: false, reason: 'neighbor not trusted', enrollment };
+      return {
+        eligible: false,
+        reason: 'neighbor not trusted',
+        enrollment: cloneEnrollment(enrollment),
+      };
     }
     if (enrollment.revokedAt) {
-      return { eligible: false, reason: 'enrollment revoked', enrollment };
+      return {
+        eligible: false,
+        reason: 'enrollment revoked',
+        enrollment: cloneEnrollment(enrollment),
+      };
     }
-    if (
-      enrollment.quarantineUntil &&
-      Date.parse(enrollment.quarantineUntil) > Date.now()
-    ) {
+    if (enrollment.quarantineUntil && Date.parse(enrollment.quarantineUntil) > Date.now()) {
       return {
         eligible: false,
         reason: `neighbor quarantined until ${enrollment.quarantineUntil}`,
-        enrollment,
+        enrollment: cloneEnrollment(enrollment),
       };
     }
     if (!enrollment.enabled) {
-      return { eligible: false, reason: 'enrollment not enabled', enrollment };
+      return {
+        eligible: false,
+        reason: 'enrollment not enabled',
+        enrollment: cloneEnrollment(enrollment),
+      };
     }
-    return { eligible: true, enrollment };
+    return { eligible: true, enrollment: cloneEnrollment(enrollment) };
   }
 
   /** Record usage for an allocation (per-allocation metering). */
@@ -148,13 +163,13 @@ export class NeighborLinkAdapter implements ConnectivityProvider {
 
   /** List all enrollments. */
   listEnrollments(): readonly NeighborLinkEnrollment[] {
-    return [...this.enrollments.values()].map((e) => ({ ...e }));
+    return [...this.enrollments.values()].map(cloneEnrollment);
   }
 
   /** Get enrollment for a specific node. */
   getEnrollment(nodeId: string): NeighborLinkEnrollment | undefined {
     const existing = this.enrollments.get(nodeId);
-    return existing ? { ...existing } : undefined;
+    return existing ? cloneEnrollment(existing) : undefined;
   }
 
   // ConnectivityProvider implementation - neighbor link does not provide
@@ -165,52 +180,53 @@ export class NeighborLinkAdapter implements ConnectivityProvider {
   }
 
   async discover(): Promise<ConnectivityResource[]> {
-    return this.listEnrollments().map((enrollment) => ({
-      providerId: this.id,
-      id: enrollment.nodeId,
-      type: this.type,
-      state: enrollment.enabled && enrollment.trusted && enrollment.consentedAt
-        ? 'available'
-        : 'unavailable',
-      addresses: [],
-      dnsServers: [],
-      capabilities: this.capabilities(),
-      health: {
-        status: enrollment.enabled && enrollment.trusted ? 'healthy' : 'unhealthy',
-        score: enrollment.enabled && enrollment.trusted ? 100 : 0,
-        checkedAt: new Date().toISOString(),
-      },
-      priority: 50,
-      metadata: {
-        neighborLink: true,
-        owner: enrollment.owner,
-        interfaceName: enrollment.interfaceName,
-        neighborAddress: enrollment.neighborAddress,
-        consentedAt: enrollment.consentedAt,
-        revokedAt: enrollment.revokedAt,
-        policies: [...enrollment.policies],
-        bandwidthMbps: enrollment.bandwidthMbps,
-      },
-    }));
+    return this.listEnrollments().map((enrollment) => {
+      const eligible = this.checkEligibility(enrollment.nodeId).eligible;
+      return {
+        providerId: this.id,
+        id: enrollment.nodeId,
+        type: this.type,
+        state: eligible ? ('available' as const) : ('unavailable' as const),
+        addresses: [],
+        dnsServers: [],
+        capabilities: this.capabilities(),
+        health: {
+          status: eligible ? ('healthy' as const) : ('unhealthy' as const),
+          score: eligible ? 100 : 0,
+          checkedAt: new Date().toISOString(),
+        },
+        priority: 50,
+        metadata: {
+          neighborLink: true,
+          owner: enrollment.owner,
+          interfaceName: enrollment.interfaceName,
+          neighborAddress: enrollment.neighborAddress,
+          consentedAt: enrollment.consentedAt,
+          revokedAt: enrollment.revokedAt,
+          policies: [...enrollment.policies],
+          bandwidthMbps: enrollment.bandwidthMbps,
+        },
+      };
+    });
   }
 
   async getState(resourceId?: string): Promise<ConnectivityState> {
     if (!resourceId) throw new Error('NeighborLink resourceId is required');
     const enrollment = this.enrollments.get(resourceId);
     if (!enrollment) throw new Error(`Unknown neighbor link resource: ${resourceId}`);
-    if (enrollment.enabled && enrollment.trusted && enrollment.consentedAt) return 'available';
-    return 'unavailable';
+    // Revocation, quarantine and missing consent all make the neighbor unavailable;
+    // mere presence or an old enabled flag is never enough.
+    return this.checkEligibility(resourceId).eligible ? 'available' : 'unavailable';
   }
 
   async getHealth(resourceId?: string): Promise<ConnectivityHealth> {
     if (!resourceId) throw new Error('NeighborLink resourceId is required');
     const enrollment = this.enrollments.get(resourceId);
     if (!enrollment) throw new Error(`Unknown neighbor link resource: ${resourceId}`);
+    const eligible = this.checkEligibility(resourceId).eligible;
     return {
-      status: enrollment.enabled && enrollment.trusted && enrollment.consentedAt
-        ? 'healthy'
-        : 'unhealthy',
-      score: enrollment.enabled && enrollment.trusted && enrollment.consentedAt ? 100 : 0,
+      status: eligible ? 'healthy' : 'unhealthy',
+      score: eligible ? 100 : 0,
       checkedAt: new Date().toISOString(),
     };
   }
@@ -222,7 +238,8 @@ export class NeighborLinkAdapter implements ConnectivityProvider {
     return {
       ok: false,
       resourceId,
-      error: 'NeighborLink does not establish connections directly; use the canonical tunnel control plane',
+      error:
+        'NeighborLink does not establish connections directly; use the canonical tunnel control plane',
     };
   }
 
@@ -245,36 +262,41 @@ export class NeighborLinkAdapter implements ConnectivityProvider {
   /** Observation provider for the runtime: reports NeighborLink enrollment state. */
   readonly observationProvider = {
     id: 'neighbor-link',
-    collect: async (_context: RuntimeContext) => {
+    collect: async (context: RuntimeContext) => {
+      const collectedAt = new Date().toISOString();
       const enrollments = this.listEnrollments();
-      const observations = enrollments.map((enrollment) => ({
-        id: `neighbor-link-${enrollment.nodeId}`,
-        schemaVersion: 1,
-        createdAt: new Date().toISOString(),
-        correlationId: '',
-        source: 'neighbor-link',
-        metadata: {
-          nodeId: enrollment.nodeId,
-          interfaceName: enrollment.interfaceName,
-          owner: enrollment.owner,
-          enabled: enrollment.enabled,
-          trusted: enrollment.trusted,
-          consentedAt: enrollment.consentedAt,
-          revokedAt: enrollment.revokedAt,
-          policies: [...enrollment.policies],
-        },
-        category: 'network',
-        metric: 'neighbor_link_enrollment',
-        value: enrollment.enabled && enrollment.trusted ? 1 : 0,
-        timestamp: new Date().toISOString(),
-        freshnessMs: 0,
-        confidence: 0.9,
-        severity: enrollment.enabled && enrollment.trusted ? 'info' : 'warning',
-        status: enrollment.enabled && enrollment.trusted ? 'healthy' : 'degraded',
-      }));
+      const observations = enrollments.map((enrollment) => {
+        const eligible = this.checkEligibility(enrollment.nodeId).eligible;
+        return {
+          id: `neighbor-link-${enrollment.nodeId}-${context.correlationId}`,
+          schemaVersion: 1,
+          createdAt: collectedAt,
+          correlationId: context.correlationId,
+          source: 'neighbor-link',
+          metadata: {
+            nodeId: enrollment.nodeId,
+            interfaceName: enrollment.interfaceName,
+            owner: enrollment.owner,
+            enabled: enrollment.enabled,
+            trusted: enrollment.trusted,
+            eligible,
+            consentedAt: enrollment.consentedAt,
+            revokedAt: enrollment.revokedAt,
+            policies: [...enrollment.policies],
+          },
+          category: 'network',
+          metric: 'neighbor_link_enrollment',
+          value: eligible ? 1 : 0,
+          timestamp: collectedAt,
+          freshnessMs: 0,
+          confidence: 0.9,
+          severity: eligible ? 'info' : 'warning',
+          status: eligible ? 'healthy' : 'degraded',
+        };
+      });
       return {
         providerId: 'neighbor-link',
-        collectedAt: new Date().toISOString(),
+        collectedAt,
         errors: [],
         observations,
       };

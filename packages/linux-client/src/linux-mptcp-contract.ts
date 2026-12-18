@@ -17,7 +17,6 @@ import {
   type LinuxMptcpEndpointConfig,
   type LinuxMptcpSubflowConfig,
   type LinuxMptcpSysctl,
-  // type MptcpMutationResult, // Unused
   type MptcpMutationSnapshot,
 } from './linux-mptcp-management.js';
 
@@ -25,9 +24,10 @@ export interface MptcpContractOptions {
   readonly manager: LinuxMptcpManager;
 }
 
-export function createMptcpContract(
-  options: MptcpContractOptions,
-): { contract: KernelContract; manager: LinuxMptcpManager } {
+export function createMptcpContract(options: MptcpContractOptions): {
+  contract: KernelContract;
+  manager: LinuxMptcpManager;
+} {
   const { manager } = options;
 
   const contract = createContract({

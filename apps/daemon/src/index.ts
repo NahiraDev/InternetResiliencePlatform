@@ -1505,6 +1505,7 @@ export class RuntimeDaemonHost {
   async stop() {
     this.lifecycle = 'stopping';
     this.linuxPlane?.uplinkFailover?.stopProbing();
+    this.linuxPlane?.uplinkFailoverIPv6?.stopProbing();
     this.scheduler.stop();
     // Stop taking new requests, then let any cycle already running reach verification or its own
     // rollback. Exiting mid-mutation would leave an unverified change for the next start to undo.
@@ -1569,6 +1570,10 @@ export class RuntimeDaemonHost {
       configurationErrors: [...this.networking.errors],
       /** Local uplink failover: what was measured and which default route IRP owns, if any. */
       uplinkFailover: this.linuxPlane?.uplinkFailover?.status() ?? { configured: false as const },
+      /** Local IPv6 uplink failover: measured IPv6 reachability and owned IPv6 default route. */
+      uplinkFailoverIPv6: this.linuxPlane?.uplinkFailoverIPv6?.status() ?? {
+        configured: false as const,
+      },
       gatewaySelection: {
         requested: this.networking.gatewaySelectionRequested ?? false,
         configured: plane?.configured ?? false,

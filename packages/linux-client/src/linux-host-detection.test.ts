@@ -60,13 +60,26 @@ describe('host detection parsers', () => {
       if (key === 'ip -j addr')
         return {
           stdout: JSON.stringify([
-            { ifname: 'eth0', addr_info: [{ family: 'inet', local: '192.168.1.10' }] },
+            {
+              ifname: 'eth0',
+              addr_info: [
+                { family: 'inet', local: '192.168.1.10' },
+                { family: 'inet6', local: '2001:db8::10' },
+                { family: 'inet6', local: 'fe80::1' },
+              ],
+            },
           ]),
         };
       if (key === 'ip -j route show default')
         return {
           stdout: JSON.stringify([
             { dst: 'default', dev: 'eth0', gateway: '192.168.1.1', metric: 100 },
+          ]),
+        };
+      if (key === 'ip -j -6 route show default')
+        return {
+          stdout: JSON.stringify([
+            { dst: 'default', dev: 'eth0', gateway: 'fe80::1', metric: 1024 },
           ]),
         };
       if (key.startsWith('resolvectl dns ')) return { stdout: 'Link 2 (eth0): 192.168.1.1' };
@@ -77,10 +90,18 @@ describe('host detection parsers', () => {
     const detection = await detectHostNetwork(exec);
     expect(detection.ipAvailable).toBe(true);
     expect(detection.interfaces).toEqual([
-      { name: 'eth0', operstate: 'UP', ipv4: ['192.168.1.10'] },
-      { name: 'wlan0', operstate: 'DOWN', ipv4: [] },
+      {
+        name: 'eth0',
+        operstate: 'UP',
+        ipv4: ['192.168.1.10'],
+        ipv6: ['2001:db8::10', 'fe80::1'],
+      },
+      { name: 'wlan0', operstate: 'DOWN', ipv4: [], ipv6: [] },
     ]);
     expect(detection.defaultRoutes).toEqual([{ dev: 'eth0', gateway: '192.168.1.1', metric: 100 }]);
+    expect(detection.defaultRoutesIPv6).toEqual([
+      { dev: 'eth0', gateway: 'fe80::1', metric: 1024 },
+    ]);
     expect(detection.dnsByLink['eth0']).toEqual(['192.168.1.1']);
     expect(detection.routeManagers).toEqual({ networkManager: false, systemdNetworkd: true });
     // No mutating verbs anywhere.

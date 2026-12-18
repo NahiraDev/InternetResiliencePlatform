@@ -17,33 +17,34 @@
  * provider availability. All credentials and endpoints must be supplied by the
  * operator through secure runtime configuration.
  *
+ * This module is not wired into the production daemon runtime yet. It fails closed
+ * unless the caller injects a real credential resolver, a governed split-route
+ * controller and an independent destination verifier. It never executes `ip`
+ * directly and never manufactures credentials, routes or verification results.
+ *
  * Safety properties:
  *
- * - All tunnel mutations go through the canonical WireGuard provider and
- *   PrivilegedMutationBoundary.
+ * - All tunnel mutations go through the canonical WireGuard provider.
+ * - All route changes go through an injected governed route controller, never `ip`.
  * - Failed activations are rolled back; rollback failures are recorded, never hidden.
  * - Revocation and owner opt-out are honored immediately.
  * - Split destination routing: only the configured destination prefix is routed
  *   through the tunnel, never a default route/full tunnel.
  */
 
-import { execFile } from 'node:child_process';
-import { createConnection } from 'node:net';
-import type {
-  TunnelConfiguration,
-  TunnelConnection,
-  // TunnelProvider, // Unused
-} from '@irp/tunnel';
+import { createConnection, isIP } from 'node:net';
+import type { Tunnel, TunnelConfiguration, TunnelConnection, TunnelProvider } from '@irp/tunnel';
 import type { TunnelProviderRegistry } from '@irp/tunnel';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_RECONNECT_ATTEMPTS = 3;
 const DEFAULT_RECONNECT_DELAY_MS = 5_000;
+const INTERFACE_NAME_PATTERN = /^[A-Za-z0-9_.-]{1,15}$/;
 
 /** Authorized enrollment for a Starlink Reverse Egress gateway. */
 export interface StarlinkReverseEgressEnrollment {
   readonly gatewayId: string;
-  readonly endpoint: string; // IP:port of the Starlink-connected node
+  readonly endpoint: string; // IP:port of the Starlink-connected node (IPv6 as [addr]:port)
   readonly credentialRef: string; // Reference to stored WireGuard credentials
   readonly peerPublicKey: string; // Peer's WireGuard public key
   readonly allowedIPs: readonly string[]; // Destination prefixes routed through tunnel
@@ -75,13 +76,113 @@ export interface ReverseEgressTunnelState {
   readonly enabled: boolean;
 }
 
+/** Credentials resolved by reference from an operator-provided store. */
+export interface ReverseEgressCredentials {
+  readonly privateKey: string;
+  readonly publicKey: string;
+}
+
+/** Resolves WireGuard credentials by operator-supplied reference. */
+export interface ReverseEgressCredentialStore {
+  getCredentials(credentialRef: string): Promise<ReverseEgressCredentials | undefined>;
+}
+
+/** Parameters describing the split routes that belong to one reverse-egress enrollment. */
+export interface ReverseEgressRouteInput {
+  readonly gatewayId: string;
+  readonly interfaceName: string;
+  readonly allowedIPs: readonly string[];
+}
+
+/**
+ * Governed split-route controller. Production callers must back this with the canonical
+ * routing contract / privileged mutation boundary; this class never mutates routes itself.
+ */
+export interface ReverseEgressRouteController {
+  applySplitRoutes(input: ReverseEgressRouteInput): Promise<void>;
+  removeSplitRoutes(input: ReverseEgressRouteInput): Promise<void>;
+}
+
+/** Parameters passed to the independent destination verifier. */
+export interface ReverseEgressVerificationInput extends ReverseEgressRouteInput {
+  readonly timeoutMs: number;
+}
+
+/**
+ * Independent verifier that proves a destination is reachable through the established
+ * tunnel. The verifier must not claim success from a handshake or route-table entry alone.
+ */
+export interface ReverseEgressDestinationVerifier {
+  verify(input: ReverseEgressVerificationInput): Promise<boolean>;
+}
+
+export interface StarlinkReverseEgressOptions {
+  readonly timeoutMs?: number;
+  readonly reconnectAttempts?: number;
+  readonly reconnectDelayMs?: number;
+  readonly credentialStore?: ReverseEgressCredentialStore;
+  readonly routeController?: ReverseEgressRouteController;
+  readonly destinationVerifier?: ReverseEgressDestinationVerifier;
+  readonly underlayProbe?: (host: string, port: number, timeoutMs: number) => Promise<boolean>;
+}
+
+interface ParsedEndpoint {
+  readonly host: string;
+  readonly port: number;
+  readonly addressFamily: 'ipv4' | 'ipv6';
+}
+
+function parseEndpoint(endpoint: string): ParsedEndpoint {
+  const trimmed = endpoint.trim();
+  let host: string;
+  let portText: string;
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']');
+    if (close < 0 || trimmed[close + 1] !== ':') {
+      throw new Error('endpoint must be an IP literal in host:port form (IPv6 as [addr]:port)');
+    }
+    host = trimmed.slice(1, close);
+    portText = trimmed.slice(close + 2);
+  } else {
+    const separator = trimmed.lastIndexOf(':');
+    if (separator <= 0) throw new Error('endpoint must be an IP literal in host:port form');
+    host = trimmed.slice(0, separator);
+    portText = trimmed.slice(separator + 1);
+  }
+  const family = isIP(host);
+  if (family !== 4 && family !== 6) {
+    throw new Error(`endpoint host must be an IPv4 or IPv6 literal, got '${host}'`);
+  }
+  if (!/^\d+$/.test(portText)) throw new Error(`endpoint port must be numeric, got '${portText}'`);
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error('endpoint port must be an integer between 1 and 65535');
+  }
+  return { host, port, addressFamily: family === 6 ? 'ipv6' : 'ipv4' };
+}
+
+function validateCidr(value: string, name: string): void {
+  const [address, prefixText, ...rest] = value.trim().split('/');
+  const family = address ? isIP(address) : 0;
+  if (family !== 4 && family !== 6) {
+    throw new Error(`${name} '${value}' is not an IPv4 or IPv6 CIDR prefix`);
+  }
+  if (prefixText === undefined || rest.length > 0 || !/^\d+$/.test(prefixText)) {
+    throw new Error(`${name} '${value}' must include a numeric prefix length`);
+  }
+  const prefix = Number(prefixText);
+  const maximum = family === 4 ? 32 : 128;
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > maximum) {
+    throw new Error(`${name} '${value}' has an invalid prefix length`);
+  }
+}
+
 /**
  * Manages the Starlink Reverse Egress tunnel lifecycle.
  *
- * All tunnel mutations go through the canonical WireGuard provider and
- * PrivilegedMutationBoundary. This class has no mutation authority of its own -
- * it coordinates enrollment validation, tunnel establishment, destination
- * verification, route application, and revocation.
+ * All tunnel mutations go through the canonical WireGuard provider. Route
+ * application and destination verification are injected governed capabilities;
+ * this class has no route-mutation authority and no fallback fakes.
  */
 export class StarlinkReverseEgressManager {
   private enrollment: StarlinkReverseEgressEnrollment;
@@ -89,18 +190,23 @@ export class StarlinkReverseEgressManager {
   private readonly timeoutMs: number;
   private readonly reconnectAttempts: number;
   private readonly reconnectDelayMs: number;
+  private readonly parsedEndpoint: ParsedEndpoint;
+  private readonly options: StarlinkReverseEgressOptions;
   private established = false;
+  private underlayReachable = false;
+  private destinationVerified = false;
+  private routesApplied = false;
   private currentTunnelId: string | undefined;
+  private currentTunnel: Tunnel | undefined;
+  private currentConnection: TunnelConnection | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
+  private reconnectTimerActive = false;
+  private lastError: string | undefined;
 
   constructor(
     enrollment: StarlinkReverseEgressEnrollment,
     tunnelRegistry: TunnelProviderRegistry,
-    options: {
-      readonly timeoutMs?: number;
-      readonly reconnectAttempts?: number;
-      readonly reconnectDelayMs?: number;
-    } = {},
+    options: StarlinkReverseEgressOptions = {},
   ) {
     this.validateEnrollment(enrollment);
     this.enrollment = { ...enrollment };
@@ -108,18 +214,41 @@ export class StarlinkReverseEgressManager {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.reconnectAttempts = options.reconnectAttempts ?? DEFAULT_RECONNECT_ATTEMPTS;
     this.reconnectDelayMs = options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
+    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) {
+      throw new Error('timeoutMs must be a positive number');
+    }
+    if (!Number.isInteger(this.reconnectAttempts) || this.reconnectAttempts < 1) {
+      throw new Error('reconnectAttempts must be a positive integer');
+    }
+    if (!Number.isFinite(this.reconnectDelayMs) || this.reconnectDelayMs < 0) {
+      throw new Error('reconnectDelayMs must be a non-negative number');
+    }
+    this.parsedEndpoint = parseEndpoint(enrollment.endpoint);
+    this.options = options;
   }
 
-  /** Validate enrollment - credential reference and endpoint must be present. */
+  /** Validate enrollment - credential reference and endpoint must be present and well-formed. */
   private validateEnrollment(enrollment: StarlinkReverseEgressEnrollment): void {
     if (!enrollment.gatewayId.trim()) throw new Error('gatewayId is required');
     if (!enrollment.endpoint.trim()) throw new Error('endpoint is required');
     if (!enrollment.credentialRef.trim()) throw new Error('credentialRef is required');
     if (!enrollment.peerPublicKey.trim()) throw new Error('peerPublicKey is required');
-    if (!enrollment.interfaceName.trim()) throw new Error('interfaceName is required');
-    if (!enrollment.addressCidr.trim()) throw new Error('addressCidr is required');
+    if (!INTERFACE_NAME_PATTERN.test(enrollment.interfaceName)) {
+      throw new Error(`invalid interfaceName '${enrollment.interfaceName}'`);
+    }
+    validateCidr(enrollment.addressCidr, 'addressCidr');
     if (enrollment.allowedIPs.length === 0) {
       throw new Error('at least one allowedIPs destination prefix is required');
+    }
+    for (const allowedIP of enrollment.allowedIPs) {
+      validateCidr(allowedIP, 'allowedIPs');
+    }
+    if (
+      !Number.isInteger(enrollment.keepaliveSeconds) ||
+      enrollment.keepaliveSeconds < 1 ||
+      enrollment.keepaliveSeconds > 65_535
+    ) {
+      throw new Error('keepaliveSeconds must be an integer between 1 and 65535');
     }
     if (!enrollment.trusted) {
       throw new Error('enrollment must be trusted (operator consent required)');
@@ -134,44 +263,49 @@ export class StarlinkReverseEgressManager {
     return true;
   }
 
-  /** Revoke this enrollment - immediate opt-out. */
-  revoke(): void {
+  /**
+   * Revoke this enrollment - immediate opt-out. Flags are updated synchronously;
+   * any established tunnel and routes are torn down and the result awaits teardown.
+   */
+  async revoke(): Promise<boolean> {
     this.enrollment = {
       ...this.enrollment,
       enabled: false,
       revokedAt: new Date().toISOString(),
     };
     this.stopReconnectTimer();
-    this.established = false;
-    this.currentTunnelId = undefined;
+    this.destinationVerified = false;
+    this.underlayReachable = false;
+    return this.teardown();
   }
 
-  /** Get current tunnel state. */
+  /** Get current tunnel state, based on measured values only. */
   getState(): ReverseEgressTunnelState {
     return {
       configured: this.isEnrollmentValid(),
-      activeTunnel: this.currentTunnelId ?? undefined,
-      interfaceName: this.established ? this.enrollment.interfaceName : undefined,
-      underlayReachable: this.established,
-      destinationVerified: this.established,
-      revoked: !!this.enrollment.revokedAt,
+      activeTunnel: this.currentTunnelId,
+      interfaceName: this.currentTunnelId ? this.enrollment.interfaceName : undefined,
+      underlayReachable: this.underlayReachable,
+      destinationVerified: this.destinationVerified,
+      revoked: this.enrollment.revokedAt !== undefined,
       enabled: this.enrollment.enabled,
     };
+  }
+
+  /** Last rollback/teardown error, if any. Never cleared by pretending success. */
+  getLastError(): string | undefined {
+    return this.lastError;
   }
 
   /** Get the tunnel configuration for the canonical tunnel control plane. */
   getTunnelConfiguration(): TunnelConfiguration | undefined {
     if (!this.isEnrollmentValid()) return undefined;
-    const [host, portStr] = this.enrollment.endpoint.split(':');
-    const port = parseInt(portStr ?? '443', 10);
-    if (!host || isNaN(port)) return undefined;
-
     return {
       endpoint: {
-        host,
-        port,
+        host: this.parsedEndpoint.host,
+        port: this.parsedEndpoint.port,
         protocol: 'wireguard',
-        addressFamily: 'ipv4',
+        addressFamily: this.parsedEndpoint.addressFamily,
         metadata: {},
       },
       routingMode: 'splitTunnel',
@@ -208,7 +342,15 @@ export class StarlinkReverseEgressManager {
     };
   }
 
-  /** Establish the tunnel: WireGuard handshake, underlay check, route, destination verify. */
+  private routeInput(): ReverseEgressRouteInput {
+    return {
+      gatewayId: this.enrollment.gatewayId,
+      interfaceName: this.enrollment.interfaceName,
+      allowedIPs: [...this.enrollment.allowedIPs],
+    };
+  }
+
+  /** Establish the tunnel: credentials, WireGuard handshake, underlay, routes, verification. */
   async establish(): Promise<ReverseEgressEstablishment> {
     if (!this.isEnrollmentValid()) {
       throw new Error(
@@ -220,42 +362,47 @@ export class StarlinkReverseEgressManager {
         `Starlink reverse egress tunnel ${this.currentTunnelId} is already established`,
       );
     }
+    if (!this.options.credentialStore) {
+      throw new Error(
+        'credential store is not configured; refusing to establish reverse egress tunnel without real credentials',
+      );
+    }
+    const credentialStore = this.options.credentialStore;
+    const routeController = this.options.routeController;
+    if (!routeController) {
+      throw new Error(
+        'split-route controller is not configured; refusing to mutate routes outside the governed boundary',
+      );
+    }
+    if (!this.options.destinationVerifier) {
+      throw new Error(
+        'destination verifier is not configured; refusing to claim operational egress without verification',
+      );
+    }
 
-    // Validate credential reference is resolvable
-    const credentialStore = await this.resolveCredentialStore();
     const credentials = await credentialStore.getCredentials(this.enrollment.credentialRef);
-    if (!credentials) {
+    if (!credentials || !credentials.privateKey.trim() || !credentials.publicKey.trim()) {
       throw new Error(
         `credential reference ${this.enrollment.credentialRef} could not be resolved`,
       );
     }
 
-    // Find WireGuard provider
     const provider = this.tunnelRegistry.get('wireguard');
-    if (!provider) {
-      throw new Error('no WireGuard provider registered in tunnel registry');
-    }
+    if (!provider) throw new Error('no WireGuard provider registered in tunnel registry');
 
-    // Build tunnel configuration
     const config = this.getTunnelConfiguration();
-    if (!config) {
-      throw new Error('cannot build tunnel configuration from invalid enrollment');
-    }
+    if (!config) throw new Error('cannot build tunnel configuration from invalid enrollment');
 
-    // Create the tunnel through the provider
-    let tunnel;
+    let tunnel: Tunnel;
     try {
       tunnel = await provider.create(config);
     } catch (error) {
-      throw new Error(
-        `failed to create tunnel configuration: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      throw new Error(`failed to create tunnel configuration: ${errorMessage(error)}`);
     }
 
-    // Connect through the provider
     let connection: TunnelConnection | undefined;
-    let attempts = 0;
     let lastError: Error | undefined;
+    let attempts = 0;
     while (attempts < this.reconnectAttempts) {
       attempts += 1;
       try {
@@ -263,50 +410,75 @@ export class StarlinkReverseEgressManager {
         break;
       } catch (error) {
         lastError = error as Error;
-        if (attempts < this.reconnectAttempts) {
-          await this.sleep(this.reconnectDelayMs);
-        }
+        if (attempts < this.reconnectAttempts) await this.sleep(this.reconnectDelayMs);
       }
     }
     if (!connection) {
+      const cleanupErrors = await this.destroyQuietly(provider, tunnel);
       throw new Error(
         `failed to establish WireGuard tunnel after ${this.reconnectAttempts} attempts: ${
           lastError?.message ?? 'unknown error'
+        }${cleanupErrors.length ? `; cleanup failed: ${cleanupErrors.join('; ')}` : ''}`,
+      );
+    }
+
+    const underlayReachable = await this.checkUnderlayReachability();
+    if (!underlayReachable) {
+      const cleanupErrors = await this.rollbackEstablishment(provider, tunnel, connection, false);
+      this.lastError = cleanupErrors.length ? cleanupErrors.join('; ') : undefined;
+      throw new Error(
+        `underlay reachability check failed; tunnel establishment rolled back${
+          cleanupErrors.length ? ` with errors: ${cleanupErrors.join('; ')}` : ''
         }`,
       );
     }
 
-    // Underlay reachability: verify the remote endpoint is reachable
-    const underlayReachable = await this.checkUnderlayReachability();
-    if (!underlayReachable) {
-      // Rollback: tear down the tunnel we just established
-      try {
-        await provider.disconnect(connection, this.timeoutMs);
-      } catch {
-        // Disconnect failure is recorded but not fatal
-      }
-      throw new Error('underlay reachability check failed; tunnel establishment rolled back');
-    }
-
-    // Apply split destination route: only route allowedIPs through tunnel
-    const routeApplied = await this.applySplitRoutes();
-    if (!routeApplied) {
-      await provider.disconnect(connection, this.timeoutMs).catch(() => undefined);
+    try {
+      await routeController.applySplitRoutes(this.routeInput());
+    } catch (error) {
+      const cleanupErrors = await this.rollbackEstablishment(provider, tunnel, connection, true);
+      this.lastError = cleanupErrors.length ? cleanupErrors.join('; ') : undefined;
       throw new Error(
-        'split destination route application failed; tunnel establishment rolled back',
+        `split destination route application failed (${errorMessage(error)}); tunnel establishment rolled back${
+          cleanupErrors.length ? ` with errors: ${cleanupErrors.join('; ')}` : ''
+        }`,
       );
     }
 
-    // Destination verification: verify external destination through tunnel
-    const destinationVerified = await this.verifyDestinationThroughTunnel();
+    // Reaching here means split routes are applied; every rollback below must undo them.
+    let destinationVerified: boolean;
+    try {
+      destinationVerified = await this.options.destinationVerifier.verify({
+        ...this.routeInput(),
+        timeoutMs: this.timeoutMs,
+      });
+    } catch (error) {
+      const cleanupErrors = await this.rollbackEstablishment(provider, tunnel, connection, true);
+      this.lastError = cleanupErrors.length ? cleanupErrors.join('; ') : undefined;
+      throw new Error(
+        `destination verification failed (${errorMessage(error)}); tunnel establishment rolled back${
+          cleanupErrors.length ? ` with errors: ${cleanupErrors.join('; ')}` : ''
+        }`,
+      );
+    }
     if (!destinationVerified) {
-      await provider.disconnect(connection, this.timeoutMs).catch(() => undefined);
-      await this.removeSplitRoutes().catch(() => undefined);
-      throw new Error('destination verification failed; tunnel establishment rolled back');
+      const cleanupErrors = await this.rollbackEstablishment(provider, tunnel, connection, true);
+      this.lastError = cleanupErrors.length ? cleanupErrors.join('; ') : undefined;
+      throw new Error(
+        `destination verification failed; tunnel establishment rolled back${
+          cleanupErrors.length ? ` with errors: ${cleanupErrors.join('; ')}` : ''
+        }`,
+      );
     }
 
-    this.established = true;
+    this.currentTunnel = tunnel;
+    this.currentConnection = connection;
     this.currentTunnelId = connection.id;
+    this.established = true;
+    this.underlayReachable = true;
+    this.destinationVerified = true;
+    this.routesApplied = true;
+    this.lastError = undefined;
 
     return {
       tunnelId: connection.id,
@@ -317,52 +489,86 @@ export class StarlinkReverseEgressManager {
     };
   }
 
-  /** Tear down the tunnel and remove split routes. */
+  /** Tear down the tunnel and remove split routes. Returns false if anything failed. */
   async teardown(): Promise<boolean> {
-    if (!this.established || !this.currentTunnelId) return true;
-
-    const provider = this.tunnelRegistry.get('wireguard');
-    if (!provider) return false;
-
-    // Find the tunnel connection to disconnect
-    const connection: TunnelConnection = {
-      id: this.currentTunnelId,
-      tunnelId: this.currentTunnelId,
-      state: 'connected',
-      establishedAt: new Date().toISOString(),
-      statistics: {
-        bytesSent: 0,
-        bytesReceived: 0,
-        packetsSent: 0,
-        packetsReceived: 0,
-        handshakeCount: 0,
-        reconnectCount: 0,
-        uptimeMs: 0,
-      },
-    };
-
-    try {
-      await provider.disconnect(connection, this.timeoutMs);
-    } catch {
-      // Disconnect failure is recorded but not fatal
+    if (!this.currentConnection && !this.currentTunnel && !this.routesApplied) {
+      this.established = false;
+      this.currentTunnelId = undefined;
+      this.underlayReachable = false;
+      this.destinationVerified = false;
+      return true;
     }
-
-    await this.removeSplitRoutes().catch(() => undefined);
-    this.established = false;
+    const errors: string[] = [];
+    const provider = this.tunnelRegistry.get('wireguard');
+    if (this.currentConnection) {
+      if (!provider) errors.push('WireGuard provider is no longer registered');
+      else {
+        try {
+          await provider.disconnect(this.currentConnection, this.timeoutMs);
+        } catch (error) {
+          errors.push(`disconnect failed: ${errorMessage(error)}`);
+        }
+      }
+    }
+    if (this.currentTunnel) {
+      if (!provider) {
+        if (!this.currentConnection) errors.push('WireGuard provider is no longer registered');
+      } else {
+        try {
+          await provider.destroy(this.currentTunnel);
+        } catch (error) {
+          errors.push(`destroy failed: ${errorMessage(error)}`);
+        }
+      }
+    }
+    if (this.routesApplied) {
+      const routeController = this.options.routeController;
+      if (!routeController) errors.push('split-route controller is not configured');
+      else {
+        try {
+          await routeController.removeSplitRoutes(this.routeInput());
+        } catch (error) {
+          errors.push(`route removal failed: ${errorMessage(error)}`);
+        }
+      }
+    }
+    if (errors.length > 0) {
+      this.lastError = errors.join('; ');
+      this.established = false;
+      this.underlayReachable = false;
+      this.destinationVerified = false;
+      return false;
+    }
+    this.currentConnection = undefined;
+    this.currentTunnel = undefined;
     this.currentTunnelId = undefined;
+    this.established = false;
+    this.underlayReachable = false;
+    this.destinationVerified = false;
+    this.routesApplied = false;
+    this.lastError = undefined;
     return true;
   }
 
-  /** Verify the tunnel is still operational. */
+  /** Verify the tunnel is still operational: underlay and destination must both pass. */
   async verify(): Promise<boolean> {
     if (!this.established || !this.currentTunnelId) return false;
     if (!this.isEnrollmentValid()) return false;
-
-    const provider = this.tunnelRegistry.get('wireguard');
-    if (!provider) return false;
-
-    // Re-check underlay reachability
-    return this.checkUnderlayReachability();
+    const destinationVerifier = this.options.destinationVerifier;
+    if (!destinationVerifier) return false;
+    const underlay = await this.checkUnderlayReachability();
+    let destination: boolean;
+    try {
+      destination = await destinationVerifier.verify({
+        ...this.routeInput(),
+        timeoutMs: this.timeoutMs,
+      });
+    } catch {
+      destination = false;
+    }
+    this.underlayReachable = underlay;
+    this.destinationVerified = destination;
+    return underlay && destination;
   }
 
   /** Roll back the tunnel: tear down and remove routes. */
@@ -373,9 +579,8 @@ export class StarlinkReverseEgressManager {
   /** Reconnect: tear down and re-establish. */
   async reconnect(): Promise<ReverseEgressEstablishment | undefined> {
     if (!this.isEnrollmentValid()) return undefined;
-
-    await this.teardown().catch(() => undefined);
-
+    const tornDown = await this.teardown();
+    if (!tornDown) return undefined;
     try {
       return await this.establish();
     } catch {
@@ -383,113 +588,105 @@ export class StarlinkReverseEgressManager {
     }
   }
 
-  /** Start automatic reconnect timer. */
+  /** Start automatic reconnect loop. Re-arms until explicitly stopped or revoked. */
   startReconnectTimer(): void {
     this.stopReconnectTimer();
-    this.reconnectTimer = setTimeout(async () => {
-      if (!this.established || !this.isEnrollmentValid()) return;
-      const stillVerified = await this.verify();
-      if (!stillVerified) {
-        await this.reconnect().catch(() => undefined);
-      }
-    }, this.reconnectDelayMs);
-    this.reconnectTimer.unref?.();
+    this.reconnectTimerActive = true;
+    this.scheduleReconnect();
   }
 
   /** Stop automatic reconnect timer. */
   stopReconnectTimer(): void {
+    this.reconnectTimerActive = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
   }
 
-  /** Resolve the credential store from the tunnel registry. */
-  private resolveCredentialStore(): Promise<{
-    getCredentials(ref: string): Promise<{ privateKey: string; publicKey: string } | undefined>;
-  }> {
-    const registry = this.tunnelRegistry as unknown as {
-      getCredentialStore?: () => {
-        getCredentials(ref: string): Promise<{ privateKey: string; publicKey: string } | undefined>;
-      };
-    };
-    return Promise.resolve(registry.getCredentialStore?.() ?? this.createInMemoryCredentialStore());
+  private scheduleReconnect(): void {
+    if (!this.reconnectTimerActive || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.reconnectTick();
+    }, this.reconnectDelayMs);
+    this.reconnectTimer.unref?.();
   }
 
-  /** Create an in-memory credential store (for testing). */
-  private createInMemoryCredentialStore(): {
-    getCredentials(ref: string): Promise<{ privateKey: string; publicKey: string } | undefined>;
-    addCredentials(ref: string, creds: { privateKey: string; publicKey: string }): void;
-  } {
-    const credentials = new Map<string, { privateKey: string; publicKey: string }>();
-    return {
-      getCredentials: async (ref: string) => credentials.get(ref),
-      addCredentials: (ref: string, creds: { privateKey: string; publicKey: string }) => {
-        credentials.set(ref, creds);
-      },
-    };
+  private async reconnectTick(): Promise<void> {
+    try {
+      if (!this.isEnrollmentValid()) {
+        this.reconnectTimerActive = false;
+        return;
+      }
+      if (this.established) {
+        const healthy = await this.verify();
+        if (!healthy) await this.reconnect();
+      }
+    } finally {
+      if (this.reconnectTimerActive && this.isEnrollmentValid()) this.scheduleReconnect();
+    }
   }
 
-  /** Check underlay reachability: verify the remote endpoint is reachable. */
+  /** Check underlay reachability: the configured remote endpoint must be reachable. */
   private async checkUnderlayReachability(): Promise<boolean> {
-    const [host, portStr] = this.enrollment.endpoint.split(':');
-    const port = parseInt(portStr ?? '443', 10);
-    if (!host || isNaN(port)) return false;
-
+    const { host, port } = this.parsedEndpoint;
+    if (this.options.underlayProbe) {
+      try {
+        return await this.options.underlayProbe(host, port, this.timeoutMs);
+      } catch {
+        return false;
+      }
+    }
     try {
-      await this.tcpConnect(host, port, 5000);
+      await this.tcpConnect(host, port, this.timeoutMs);
       return true;
     } catch {
       return false;
     }
   }
 
-  /** Apply split destination routes: route allowedIPs through tunnel, not default route. */
-  private async applySplitRoutes(): Promise<boolean> {
-    for (const allowedIP of this.enrollment.allowedIPs) {
-      try {
-        await execFile(
-          'ip',
-          ['route', 'add', allowedIP, 'dev', this.enrollment.interfaceName],
-          { timeout: this.timeoutMs },
-        );
-      } catch {
-        // Route may already exist; that's not fatal
-      }
-    }
-    return true;
-  }
-
-  /** Remove split destination routes on teardown. */
-  private async removeSplitRoutes(): Promise<boolean> {
-    for (const allowedIP of this.enrollment.allowedIPs) {
-      try {
-        await execFile(
-          'ip',
-          ['route', 'del', allowedIP, 'dev', this.enrollment.interfaceName],
-          { timeout: this.timeoutMs },
-        );
-      } catch {
-        // Route may not exist; that's not fatal
-      }
-    }
-    return true;
-  }
-
-  /** Verify external destination through the tunnel. */
-  private async verifyDestinationThroughTunnel(): Promise<boolean> {
+  private async rollbackEstablishment(
+    provider: TunnelProvider,
+    tunnel: Tunnel,
+    connection: TunnelConnection,
+    routesMayBeApplied: boolean,
+  ): Promise<string[]> {
+    const errors: string[] = [];
     try {
-      const [host] = this.enrollment.endpoint.split(':');
-      if (!host) return false;
+      await provider.disconnect(connection, this.timeoutMs);
+    } catch (error) {
+      errors.push(`disconnect failed: ${errorMessage(error)}`);
+    }
+    try {
+      await provider.destroy(tunnel);
+    } catch (error) {
+      errors.push(`destroy failed: ${errorMessage(error)}`);
+    }
+    const routeController = this.options.routeController;
+    if (routesMayBeApplied) {
+      if (!routeController) errors.push('split-route controller is not configured for rollback');
+      else {
+        try {
+          await routeController.removeSplitRoutes(this.routeInput());
+        } catch (error) {
+          errors.push(`route removal failed: ${errorMessage(error)}`);
+        }
+      }
+    }
+    return errors;
+  }
 
-      await this.tcpConnect(host, 443, 5000);
-      return true;
-    } catch {
-      return false;
+  private async destroyQuietly(provider: TunnelProvider, tunnel: Tunnel): Promise<string[]> {
+    try {
+      await provider.destroy(tunnel);
+      return [];
+    } catch (error) {
+      return [`destroy failed: ${errorMessage(error)}`];
     }
   }
 
-  /** TCP connect helper with timeout. */
+  /** TCP connect helper with timeout (used only for underlay reachability). */
   private tcpConnect(host: string, port: number, timeoutMs: number): Promise<void> {
     return new Promise((resolve, reject) => {
       const sock = createConnection({ host, port }, () => {
@@ -508,4 +705,8 @@ export class StarlinkReverseEgressManager {
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

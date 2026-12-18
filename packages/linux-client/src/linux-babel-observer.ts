@@ -20,8 +20,8 @@
  * - Works with no Babel daemon: reports an empty route list.
  */
 
-// import { execFile } from 'node:child_process'; // Unused
-// import { promisify } from 'node:util'; // Unused
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type {
   Observation,
   ObservationProvider,
@@ -29,7 +29,7 @@ import type {
   RuntimeContext,
 } from '@irp/resilience-runtime';
 
-// const execFileAsync = promisify(execFile); // Unused
+const execFileAsync = promisify(execFile);
 const BABELD_BINARY = 'babeld';
 const IP_BINARY = 'ip';
 const DEFAULT_TIMEOUT_MS = 2_500;
@@ -39,6 +39,46 @@ type CommandResult = {
   readonly stdout: string;
   readonly stderr: string;
   readonly exitCode: number;
+};
+
+type CommandRunner = (
+  binary: string,
+  args: readonly string[],
+  options: { timeoutMs: number },
+) => Promise<CommandResult>;
+
+/**
+ * Read-only command runner. Runs fixed argv without a shell, maps a missing binary to
+ * exit code 127 (the shell convention) and never lets a timeout/error escape as a crash.
+ * No mutation flags or shell interpolation are possible through this interface.
+ */
+const defaultCommandRunner: CommandRunner = async (binary, args, options) => {
+  try {
+    const result = await execFileAsync(binary, [...args], {
+      timeout: options.timeoutMs,
+      maxBuffer: 1024 * 1024,
+      windowsHide: true,
+    });
+    return { stdout: result.stdout, stderr: result.stderr, exitCode: 0 };
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & {
+      stdout?: string;
+      stderr?: string;
+      code?: number | string;
+    };
+    if (failure.code === 'ENOENT') {
+      return {
+        stdout: '',
+        stderr: failure.message ?? `${binary} not found`,
+        exitCode: 127,
+      };
+    }
+    return {
+      stdout: failure.stdout ?? '',
+      stderr: failure.stderr ?? failure.message ?? 'command failed',
+      exitCode: typeof failure.code === 'number' ? failure.code : 1,
+    };
+  }
 };
 
 type RecordValue = Record<string, unknown>;
@@ -93,30 +133,20 @@ export class LinuxBabelObserver {
   private readonly timeoutMs: number;
   private readonly netns: string | undefined;
   private readonly babelTableId: number;
-  private readonly commandRunner: (
-    binary: string,
-    args: readonly string[],
-    options: { timeoutMs: number },
-  ) => Promise<CommandResult>;
+  private readonly commandRunner: CommandRunner;
 
-  constructor(options: {
-    readonly timeoutMs?: number;
-    readonly netns?: string;
-    readonly babelTableId?: number;
-    readonly commandRunner?: (
-      binary: string,
-      args: readonly string[],
-      options: { timeoutMs: number },
-    ) => Promise<CommandResult>;
-  } = {}) {
+  constructor(
+    options: {
+      readonly timeoutMs?: number;
+      readonly netns?: string;
+      readonly babelTableId?: number;
+      readonly commandRunner?: CommandRunner;
+    } = {},
+  ) {
     this.timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.netns = options?.netns;
     this.babelTableId = options?.babelTableId ?? BABEL_TABLE_ID;
-    this.commandRunner =
-      options?.commandRunner ??
-      (async (_binary, _args, _commandOptions) => {
-        return { stdout: '', stderr: 'no command runner configured', exitCode: 1 };
-      });
+    this.commandRunner = options?.commandRunner ?? defaultCommandRunner;
   }
 
   /** Observation provider for the runtime: reports Babel route/neighbor state. */
@@ -238,15 +268,19 @@ export class LinuxBabelObserver {
           try {
             const parsed = JSON.parse(kernelRoutes.stdout);
             if (Array.isArray(parsed)) {
-              for (const entry of parsed) {
+              for (let index = 0; index < parsed.length; index += 1) {
+                const entry = parsed[index];
                 const record = asRecord(entry);
                 if (!record) continue;
+                const prefix = `${record.dst ?? 'default'}/${record.prefixlen ?? 0}`;
+                const interfaceName = typeof record.dev === 'string' ? record.dev : undefined;
+                const metric = typeof record.metric === 'number' ? record.metric : 0;
                 routes.push({
-                  prefix: `${record.dst ?? 'default'}/${record.prefixlen ?? 0}`,
-                  ...(record.gateway ? { gateway: record.gateway } : {}),
-                  ...(record.dev ? { interfaceName: record.dev } : {}),
-                  metric: typeof record.metric === 'number' ? record.metric : 0,
-                  id: `babel-kernel-${Math.random().toString(36).slice(2)}`,
+                  prefix,
+                  ...(typeof record.gateway === 'string' ? { gateway: record.gateway } : {}),
+                  ...(interfaceName ? { interfaceName } : {}),
+                  metric,
+                  id: `babel-kernel-${index}-${prefix}-${interfaceName ?? 'nodev'}-${metric}`,
                   source: 'babel',
                 } as BabelRoute);
               }
@@ -295,16 +329,24 @@ export class LinuxBabelObserver {
     const routes: BabelRoute[] = [];
     const routesData = data.routes;
     if (!Array.isArray(routesData)) return routes;
-    for (const entry of routesData) {
+    for (let index = 0; index < routesData.length; index += 1) {
+      const entry = routesData[index];
       const record = asRecord(entry);
       if (!record) continue;
+      const prefix = typeof record.prefix === 'string' ? record.prefix : '';
+      const routeInterface = typeof record.interface === 'string' ? record.interface : undefined;
+      const metric = typeof record.metric === 'number' ? record.metric : 0;
+      const providedId =
+        typeof record.id === 'string' && record.id.length > 0 ? record.id : undefined;
       routes.push({
-        prefix: typeof record.prefix === 'string' ? record.prefix : '',
-        ...(record.gateway ? { gateway: record.gateway } : {}),
-        ...(record.interface ? { interfaceName: record.interface } : {}),
-        metric: typeof record.metric === 'number' ? record.metric : 0,
-        id: typeof record.id === 'string' ? record.id : `babel-${Math.random().toString(36).slice(2)}`,
-        ...(record.source ? { source: record.source } : {}),
+        prefix,
+        ...(typeof record.gateway === 'string' ? { gateway: record.gateway } : {}),
+        ...(routeInterface ? { interfaceName: routeInterface } : {}),
+        metric,
+        id:
+          providedId ??
+          `babel-${prefix || 'default'}-${routeInterface ?? 'nodev'}-${metric}-${index}`,
+        ...(typeof record.source === 'string' ? { source: record.source } : {}),
       } as BabelRoute);
     }
     return routes;
@@ -329,7 +371,10 @@ export class LinuxBabelObserver {
 export class BabelRouteEligibilityEvaluator {
   readonly id = 'babel-route-eligibility';
 
-  evaluate(route: BabelRoute, _context: { destination?: string; now?: Date }): {
+  evaluate(
+    route: BabelRoute,
+    context: { destination?: string; now?: Date; verified?: boolean } = {},
+  ): {
     readonly eligible: boolean;
     readonly reason?: string;
   } {
@@ -343,6 +388,15 @@ export class BabelRouteEligibilityEvaluator {
       return {
         eligible: false,
         reason: `babel route metric ${route.metric} exceeds threshold`,
+      };
+    }
+
+    // Route installation or propagation is not proof of egress. Only an explicit
+    // independent verification result from the caller may make the route eligible.
+    if (context.verified !== true) {
+      return {
+        eligible: false,
+        reason: 'babel route requires independent verification before use',
       };
     }
 
