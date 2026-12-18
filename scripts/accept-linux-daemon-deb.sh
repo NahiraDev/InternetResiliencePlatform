@@ -171,9 +171,9 @@ pass 'polkitd installed; only User=irp may call systemd-resolved SetLinkDNS'
 
 echo '== systemd unit'
 for line in 'User=irp' 'Group=irp' 'NoNewPrivileges=true' 'ProtectSystem=strict' 'ProtectHome=true' 'PrivateTmp=true' \
-  'CapabilityBoundingSet=CAP_NET_ADMIN' 'AmbientCapabilities=CAP_NET_ADMIN' \
+  'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW' 'AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW' \
   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK' \
-  'ImportCredential=irp-wireguard-key' \
+  'ImportCredential=irp-wireguard-key' 'StateDirectory=irp' 'StateDirectoryMode=0700' \
   "WorkingDirectory=$DAEMON" "ExecStart=/usr/bin/node $DAEMON/dist/index.js"; do
   grep -qxF "$line" "$UNIT" || fail "unit lacks: $line"
 done
@@ -196,6 +196,13 @@ if [ "$SYSTEMD" = 1 ]; then
   check_status up || fail 'irp status failed after the stability window'
   cat "$WORK/status"
   systemctl restart irp-daemon && wait_up
+  # Capacity persistence on the packaged install: durable stores root is configured and a
+  # fresh install has no sessions. Provisioning itself needs a real authorized provider
+  # (#463) and is not exercised here.
+  irp capacity status >"$WORK/capacity" || fail 'irp capacity status failed'
+  /usr/bin/node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1])); if(c.persistent!==true||c.total!==0) process.exit(1)' "$WORK/capacity" \
+    || fail "capacity status is not persistent/empty on a fresh install: $(cat "$WORK/capacity")"
+  pass 'capacity status reports durable stores on the packaged install'
   systemctl stop irp-daemon
   check_status down
   pass "systemd: start, 15s stability, user irp, irp status (exit $STATUS_RC), restart, stop"
@@ -345,6 +352,12 @@ UNIT
   elif [ "${IRP_ACCEPT_CREDENTIAL_WORKAROUND:-0}" = 1 ]; then
     echo 'WARN  systemd cannot deliver credentials here (typical for systemd inside a container).'
     echo 'WARN  A TEST-ONLY drop-in hands the key to the daemon instead: ImportCredential= is NOT exercised by this run.'
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+      echo "::warning title=Credential delivery not exercised::ImportCredential= delivery was replaced by a test-only drop-in; this run does not evidence systemd credential delivery."
+    fi
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      echo "Credential delivery: **test-only drop-in** (ImportCredential= not exercised in this environment)." >> "$GITHUB_STEP_SUMMARY"
+    fi
     mkdir -p /etc/systemd/system/irp-daemon.service.d
     cat >/etc/systemd/system/irp-daemon.service.d/zz-test-credential-delivery.conf <<'DROPIN'
 # TEST ONLY (written by accept-linux-daemon-deb.sh): replaces systemd credential delivery.

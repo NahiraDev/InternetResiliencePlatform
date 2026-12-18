@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "f2f0da0a02c3621b37e7c93785d6fe98cda7e2d4785d0004f3da2307cd12e131",
   "source": "canonical adapter registry (executed)",
   "registryAdapters": [
     {
@@ -287,6 +287,7 @@
         "@irp/resilience-runtime:dns"
       ],
       "consumers": [
+        "apps/daemon/src/capacity-daemon-integration.test.ts",
         "apps/daemon/src/host-authorization.test.ts",
         "apps/daemon/src/host-authorization.ts",
         "apps/daemon/src/index.test.ts",
@@ -301,6 +302,7 @@
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
       ],
       "runtimePaths": [
+        "apps/daemon/src/capacity-daemon-integration.test.ts",
         "apps/daemon/src/host-authorization.test.ts",
         "apps/daemon/src/host-authorization.ts",
         "apps/daemon/src/index.test.ts",
@@ -468,6 +470,7 @@
         "@irp/resilience-runtime:routing"
       ],
       "consumers": [
+        "apps/daemon/src/capacity-daemon-integration.test.ts",
         "apps/daemon/src/host-authorization.test.ts",
         "apps/daemon/src/host-authorization.ts",
         "apps/daemon/src/linux-acceptance.test.ts",
@@ -479,12 +482,16 @@
         "packages/resilience-runtime/src/adapter-registry.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
       ],
       "runtimePaths": [
+        "apps/daemon/src/capacity-daemon-integration.test.ts",
         "apps/daemon/src/host-authorization.test.ts",
         "apps/daemon/src/host-authorization.ts",
         "apps/daemon/src/linux-acceptance.test.ts",
@@ -497,6 +504,9 @@
         "packages/resilience-runtime/src/adapter-registry.ts#routing",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-network-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts",
         "packages/resilience-runtime/src/platform/capabilities.ts",
         "packages/resilience-runtime/src/scenario-lab/scenario.ts",
@@ -544,11 +554,15 @@
         "packages/resilience-runtime/src/adapter-registry.ts#tunnel"
       ],
       "owners": [
+        "@irp/daemon",
         "@irp/linux-client",
         "@irp/resilience-runtime",
         "@irp/resilience-runtime:tunnel"
       ],
       "consumers": [
+        "apps/daemon/src/capacity-daemon-integration.test.ts",
+        "apps/daemon/src/host-authorization.test.ts",
+        "apps/daemon/src/host-authorization.ts",
         "packages/linux-client/src/linux-host-authorization.test.ts",
         "packages/linux-client/src/linux-host-authorization.ts",
         "packages/resilience-runtime/src/adapter-registry.ts",
@@ -556,9 +570,16 @@
         "packages/resilience-runtime/src/adapters/adapters.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-tunnel-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
       ],
       "runtimePaths": [
+        "apps/daemon/src/capacity-daemon-integration.test.ts",
+        "apps/daemon/src/host-authorization.test.ts",
+        "apps/daemon/src/host-authorization.ts",
         "packages/linux-client/src/linux-host-authorization.test.ts",
         "packages/linux-client/src/linux-host-authorization.ts",
         "packages/resilience-runtime/src/adapter-registry.ts",
@@ -567,6 +588,10 @@
         "packages/resilience-runtime/src/adapters/adapters.ts",
         "packages/resilience-runtime/src/canonical-decision-provider.ts",
         "packages/resilience-runtime/src/canonical-tunnel-adapter.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+        "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
         "packages/resilience-runtime/src/security/trust-boundaries.ts"
       ],
       "hasImplementation": true,

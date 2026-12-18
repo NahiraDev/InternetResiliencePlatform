@@ -290,11 +290,33 @@ describe('additional providers and metrics', () => {
           : 'hello',
       );
     });
-    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const httpsServer = createHttpsServer(
+      {
+        key: readFileSync(new URL('./providers/__fixtures__/localhost-test-key.pem', import.meta.url)),
+        cert: readFileSync(new URL('./providers/__fixtures__/localhost-test-cert.pem', import.meta.url)),
+      },
+      (_req, res) => res.end('hello over tls'),
+    );
+
+    await Promise.all([
+      new Promise<void>((resolve) => httpServer.listen(0, resolve)),
+      new Promise<void>((resolve) => httpsServer.listen(0, resolve)),
+    ]);
+
     try {
-      const address = server.address();
-      if (typeof address === 'string' || address === null) throw new Error('missing port');
-      const url = `http://127.0.0.1:${address.port}`;
+      const httpAddress = httpServer.address();
+      const httpsAddress = httpsServer.address();
+      if (
+        typeof httpAddress === 'string' ||
+        httpAddress === null ||
+        typeof httpsAddress === 'string' ||
+        httpsAddress === null
+      ) {
+        throw new Error('missing test server port');
+      }
+
+      const httpUrl = `http://127.0.0.1:${httpAddress.port}`;
+      const httpsUrl = `https://127.0.0.1:${httpsAddress.port}`;
       const provider = new NodeHTTPProvider();
       const signal = new AbortController().signal;
       expect((await provider.request(url, signal)).statusCode).toBe(200);
@@ -304,7 +326,10 @@ describe('additional providers and metrics', () => {
       expect((await provider.publicIp(`${url}/ip`, signal)).isp).toBe('Local Org');
       expect((await provider.bandwidth(url, signal)).mbps).toBeGreaterThan(0);
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.all([
+        new Promise<void>((resolve) => httpServer.close(() => resolve())),
+        new Promise<void>((resolve) => httpsServer.close(() => resolve())),
+      ]);
     }
   });
 

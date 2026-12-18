@@ -48,6 +48,12 @@ export interface SpeedInsightsConfig {
   scriptSrc?: string;
 
   /**
+   * Set to false to disable soft-navigation reporting
+   * Enabled (true) by default
+   */
+  softNavs?: boolean;
+
+  /**
    * Current route path for dynamic routing
    */
   route?: string | null;

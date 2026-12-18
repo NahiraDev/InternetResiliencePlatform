@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "439666671e01c753f9e1eb1ec1ba4693524ac306098092dd7bf7d149f4590d81",
+  "generatedAt": "f2f0da0a02c3621b37e7c93785d6fe98cda7e2d4785d0004f3da2307cd12e131",
   "contractAuthorities": {
     "runtime": "@irp/resilience-runtime",
     "decision": "@irp/resilience-runtime",
@@ -29,11 +29,23 @@
       "role": "host-composition"
     },
     {
+      "path": "apps/daemon/src/capacity-daemon-integration.ts",
+      "owner": "@irp/daemon",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
       "path": "apps/daemon/src/index.ts",
       "owner": "@irp/daemon",
       "composesCanonicalRuntime": true,
       "constructsRuntimeDirectly": false,
       "role": "host-composition"
+    },
+    {
+      "path": "apps/daemon/src/index.ts",
+      "owner": "@irp/daemon",
+      "composesCanonicalRuntime": true,
+      "role": "privileged-mutation-boundary"
     },
     {
       "path": "packages/linux-client/src/index.ts",
@@ -48,6 +60,18 @@
       "composesCanonicalRuntime": true,
       "constructsRuntimeDirectly": false,
       "role": "host-composition"
+    },
+    {
+      "path": "packages/linux-client/src/linux-mptcp-contract.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/linux-client/src/linux-mptcp-management.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
     },
     {
       "path": "packages/linux-client/src/linux-network-control-plane.ts",
@@ -69,6 +93,18 @@
       "role": "privileged-mutation-boundary"
     },
     {
+      "path": "packages/linux-client/src/linux-starlink-reverse-egress.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/linux-client/src/linux-uplink-failover-ipv6.ts",
+      "owner": "@irp/linux-client",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
       "path": "packages/linux-client/src/linux-uplink-failover.ts",
       "owner": "@irp/linux-client",
       "composesCanonicalRuntime": false,
@@ -80,6 +116,30 @@
       "composesCanonicalRuntime": true,
       "constructsRuntimeDirectly": true,
       "role": "host-composition"
+    },
+    {
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
+    },
+    {
+      "path": "packages/resilience-runtime/src/capacity/capacity-runtime-integration.ts",
+      "owner": "@irp/resilience-runtime",
+      "composesCanonicalRuntime": false,
+      "role": "privileged-mutation-boundary"
     },
     {
       "path": "packages/resilience-runtime/src/runtime.ts",
@@ -120,12 +180,12 @@
   ],
   "violations": [],
   "summary": {
-    "hosts": 16,
+    "hosts": 26,
     "violations": 0,
     "singleProductionAuthority": true,
     "authoritiesByRole": {
       "host-composition": 7,
-      "privileged-mutation-boundary": 6,
+      "privileged-mutation-boundary": 16,
       "safety-kernel-host": 3
     },
     "authorityOwners": [

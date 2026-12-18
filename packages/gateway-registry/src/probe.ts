@@ -1,9 +1,5 @@
 import type { GatewayEndpoint } from './index.js';
-import type {
-  GatewayHealthProbe,
-  GatewayHealthSample,
-  GatewayProbeResult,
-} from './health.js';
+import type { GatewayHealthProbe, GatewayHealthSample, GatewayProbeResult } from './health.js';
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 
@@ -19,18 +15,32 @@ const DEFAULT_TIMEOUT_MS = 5_000;
  * example WireGuard) must never be reported as unreachable just because a TCP connect was
  * attempted. Such a probe reports `applicable: false` and carries no evidence.
  */
+/** Minimal socket surface the probe needs; satisfied by `node:net` sockets. */
+export interface TcpProbeSocket {
+  on(event: 'error', listener: (error: Error) => void): unknown;
+  destroy(): void;
+}
+
+export type TcpProbeConnect = (
+  options: { readonly host: string; readonly port: number },
+  onConnect: () => void,
+) => TcpProbeSocket;
+
 export class TcpGatewayHealthProbe implements GatewayHealthProbe {
   readonly transport = 'tcp' as const;
 
   private readonly timeoutMs: number;
+  private readonly connectFn: TcpProbeConnect | undefined;
 
-  constructor(options: { timeoutMs?: number } = {}) {
+  constructor(options: { timeoutMs?: number; connect?: TcpProbeConnect } = {}) {
     this.timeoutMs = Math.max(100, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    this.connectFn = options.connect;
   }
 
   async probe(endpoint: GatewayEndpoint, timeoutMs: number): Promise<GatewayProbeResult> {
-    const netModule = await import('node:net');
-    const connect = netModule.connect ?? netModule.default?.connect;
+    const netModule = this.connectFn ? undefined : await import('node:net');
+    const connect: TcpProbeConnect =
+      this.connectFn ?? ((netModule!.connect ?? netModule!.default?.connect) as TcpProbeConnect);
 
     return new Promise<GatewayProbeResult>((resolve) => {
       const start = Date.now();
@@ -88,11 +98,7 @@ export class GatewayHealthProber {
   private readonly timeoutMs: number;
   private readonly maxConcurrency: number;
 
-  constructor(options: {
-    probe: GatewayHealthProbe;
-    timeoutMs?: number;
-    maxConcurrency?: number;
-  }) {
+  constructor(options: { probe: GatewayHealthProbe; timeoutMs?: number; maxConcurrency?: number }) {
     this.probe = options.probe;
     this.timeoutMs = Math.max(100, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     this.maxConcurrency = Math.max(1, options.maxConcurrency ?? 10);
@@ -101,10 +107,7 @@ export class GatewayHealthProber {
   /**
    * Probe a single gateway endpoint and return a health sample.
    */
-  async probeGateway(
-    gatewayId: string,
-    endpoint: GatewayEndpoint,
-  ): Promise<GatewayHealthSample> {
+  async probeGateway(gatewayId: string, endpoint: GatewayEndpoint): Promise<GatewayHealthSample> {
     const result = await this.probe.probe(endpoint, this.timeoutMs);
     return {
       gatewayId,

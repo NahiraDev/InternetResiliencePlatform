@@ -141,11 +141,12 @@ export function canEntitlementSatisfy(
   entitlement: Entitlement,
   requestScope: string,
   requestBytes: number,
+  now: Date = new Date(),
 ): { allowed: boolean; reason?: string } {
   if (entitlement.status !== 'active') {
     return { allowed: false, reason: `entitlement status: ${entitlement.status}` };
   }
-  if (new Date(entitlement.expiresAt) <= new Date()) {
+  if (!(new Date(entitlement.expiresAt) > now)) {
     return { allowed: false, reason: 'entitlement expired' };
   }
   if (!entitlement.scope.includes(requestScope)) {

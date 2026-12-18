@@ -138,6 +138,11 @@ export const assemble = (root, target) => {
     for (const file of ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
       cpSync(join(root, file), join(stage, file));
     }
+    // patch files are part of the install inputs: the frozen lockfile records their hash
+    // and pnpm reads them by path from the staged workspace.
+    if (existsSync(join(root, 'patches'))) {
+      cpSync(join(root, 'patches'), join(stage, 'patches'), { recursive: true });
+    }
     for (const dir of workspace.values()) {
       mkdirSync(join(stage, dir), { recursive: true });
       cpSync(join(root, dir, 'package.json'), join(stage, dir, 'package.json'));

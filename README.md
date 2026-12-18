@@ -21,7 +21,7 @@ IRP is not simply a VPN client, DNS switcher, monitoring dashboard or AI chatbot
 
 **Immediate delivery target:** Linux Full Client on Debian-based Linux, with Debian 13 as the reference platform. The repository is currently **prerelease / developer-preview** and is **not production-certified**. Do not infer production readiness from a green CI run or source-code presence.
 
-The latest reviewed main baseline recorded by the project is `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (PR #576 merge). The repository owner reports required CI green apart from Vercel checks, which are outside the current Linux delivery priority. Always re-check the live main SHA and exact-SHA checks before making implementation or release decisions.
+The latest reviewed main baseline recorded by the project is `2e66b96d6e60c523f3c8d4eeadf33fc995b7cdd8` (PR #640 merge, 2026-12-18). Exact-SHA CI on that main baseline did not pass: two required Linux jobs failed (gateway end-to-end and packaged failback soak). The fixes are on branch `fix/linux-gateway-e2e-and-failback-soak` and were verified on exact head `9070e87eac9b4dc779f68ad0730b6076c5eb1bb3` by CI run [50362260878](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/50362260878) (all five jobs) and Linux Daemon Package run [50362267434](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/50362267434) (reproducible `.deb`, clean Debian 13 systemd install, packaged namespace soak); the branch is not merged and no image or release was published. Always re-check the live main SHA and exact-SHA checks before making implementation or release decisions; [PROJECT_STATE.md](PROJECT_STATE.md) records the last reconciliation and current branch/CI status.
 
 ## Product behavior being built
 

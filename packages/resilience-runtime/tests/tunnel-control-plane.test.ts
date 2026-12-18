@@ -88,6 +88,24 @@ class HealthyProvider implements TunnelProvider {
   }
   async disconnect(): Promise<void> {}
   async destroy(): Promise<void> {}
+  async inspectInterfaceIdentity(tunnelId: string) {
+    return { tunnelId, interfaceName: 'wg-a', status: 'owned' as const };
+  }
+}
+
+class HealthyProviderB extends HealthyProvider {
+  override readonly id = 'provider-b';
+  override async create(c: TunnelConfiguration): Promise<Tunnel> {
+    const tunnel = await super.create(c);
+    return { ...tunnel, id: 'tun-b', providerId: this.id };
+  }
+  override async connect(t: Tunnel): Promise<TunnelConnection> {
+    const connection = await super.connect(t);
+    return { ...connection, tunnelId: t.id };
+  }
+  override async inspectInterfaceIdentity(tunnelId: string) {
+    return { tunnelId, interfaceName: 'wg-b', status: 'owned' as const };
+  }
 }
 
 const buildPlane = (options?: {
@@ -133,6 +151,22 @@ describe('TunnelRegistryControlPlane', () => {
     await expect(plane.verify('tun-a')).resolves.toBe(true);
   });
 
+  it('returns the actual provider-established interface identity for the managed tunnel', async () => {
+    const plane = buildPlane();
+    // Before connect there is no managed tunnel, so no identity can be established.
+    await expect(plane.inspectInterfaceIdentity('tun-a')).resolves.toBeUndefined();
+
+    const connection = await plane.connect();
+    expect(connection.interfaceName).toBe('wg-a');
+    await expect(plane.inspectInterfaceIdentity('tun-a')).resolves.toEqual({
+      tunnelId: 'tun-a',
+      interfaceName: 'wg-a',
+      status: 'owned',
+    });
+    // Identity is only ever reported for the exact managed tunnel.
+    await expect(plane.inspectInterfaceIdentity('some-other-tunnel')).resolves.toBeUndefined();
+  });
+
   it('fails closed when not configured', async () => {
     const plane = buildPlane({ enabled: false });
     await expect(plane.connect()).rejects.toThrow(/not configured/);
@@ -150,5 +184,45 @@ describe('TunnelRegistryControlPlane', () => {
   it('does not throw on non-existent tunnels for verification', async () => {
     const plane = buildPlane();
     await expect(plane.verify('missing')).resolves.toBe(false);
+  });
+
+  it('connects and verifies through an authorized non-primary provider (enrolled gateways)', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    registry.register(new HealthyProviderB());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-b'],
+      providerIdForGateway: (gatewayId) => (gatewayId === 'gw-b' ? 'provider-b' : 'provider-a'),
+      configuration: config,
+    });
+
+    const connection = await plane.connect({ providerId: 'provider-b', configuration: config });
+    expect(connection.providerId).toBe('provider-b');
+    expect(connection.interfaceName).toBe('wg-b');
+    // Verification goes to the tunnel's own provider, not the primary.
+    await expect(plane.verify('tun-b')).resolves.toBe(true);
+
+    const adopted = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-b'],
+      providerIdForGateway: (gatewayId) => (gatewayId === 'gw-b' ? 'provider-b' : 'provider-a'),
+      configuration: config,
+    });
+    await expect(adopted.connect({ providerId: 'provider-c' })).rejects.toThrow(/not authorized/);
+  });
+
+  it('is not configured while an authorized provider is missing from the registry', () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-missing'],
+      configuration: config,
+    });
+    expect(plane.configured).toBe(false);
   });
 });

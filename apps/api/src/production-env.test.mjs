@@ -3,10 +3,14 @@ import { URL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { validateProductionApiEnvironment } from '../../../scripts/validate-production-api-env.mjs';
 
+const testCaPem = readFileSync(new URL('../../../packages/database/src/fixtures/test-ca.pem', import.meta.url), 'utf8').trim();
+const testLeafPem = readFileSync(new URL('../../../packages/database/src/fixtures/test-leaf.pem', import.meta.url), 'utf8').trim();
+
 const productionEnv = {
   VERCEL: '1',
   VERCEL_ENV: 'production',
-  DATABASE_URL: 'postgresql://irp_runtime.gsckqqpwuqzpfedpeojb:secret@aws-0-eu-central-1.pooler.supabase.com:6543/postgres?sslmode=verify-full&sslrootcert=%2Fvar%2Ftask%2Fcerts%2Fsupabase-root.crt',
+  DATABASE_URL: 'postgresql://irp_runtime.gsckqqpwuqzpfedpeojb:secret@aws-0-eu-central-1.pooler.supabase.com:6543/postgres?sslmode=verify-full',
+  DATABASE_CA_CERT: testCaPem,
   JWT_SECRET: 'jwt-secret-not-printed',
   REMOTE_CLIENT_CREDENTIAL_KEY: 'credential-key-not-printed',
   REMOTE_CLIENT_REFRESH_KEY: 'refresh-key-not-printed',
@@ -79,5 +83,38 @@ describe('Vercel production API environment preflight', () => {
       IRP_EMAIL_WEBHOOK_URL: 'http://mail.example.test/send',
       IRP_PUBLIC_BASE_URL: 'http://app.example.test',
     })).toThrow(/must use https/);
+  });
+
+  it('requires the database root CA as PEM text because sslrootcert files are not bundled on Vercel', () => {
+    const { DATABASE_CA_CERT: _omitted, ...withoutCa } = productionEnv;
+    expect(() => validateProductionApiEnvironment({
+      ...withoutCa,
+      DATABASE_URL: `${productionEnv.DATABASE_URL}&sslrootcert=%2Fvar%2Ftask%2Froot.crt`,
+    })).toThrow(/DATABASE_CA_CERT is required/);
+    expect(() => validateProductionApiEnvironment({
+      ...productionEnv,
+      DATABASE_CA_CERT: 'not-a-certificate',
+    })).toThrow(/valid X.509 CA certificates/);
+  });
+
+  it('rejects malformed X.509 data even when PEM markers are present', () => {
+    expect(() => validateProductionApiEnvironment({
+      ...productionEnv,
+      DATABASE_CA_CERT: '-----BEGIN CERTIFICATE-----\\nnot-a-real-certificate\\n-----END CERTIFICATE-----',
+    })).toThrow(/valid X.509 CA certificates/);
+  });
+
+  it('rejects a valid X.509 leaf certificate that is not a CA', () => {
+    expect(() => validateProductionApiEnvironment({
+      ...productionEnv,
+      DATABASE_CA_CERT: testLeafPem,
+    })).toThrow(/valid X.509 CA certificates/);
+  });
+
+  it('accepts a PEM stored with escaped newlines', () => {
+    expect(validateProductionApiEnvironment({
+      ...productionEnv,
+      DATABASE_CA_CERT: testCaPem.replace(/\n/g, '\\n'),
+    })).toEqual([]);
   });
 });

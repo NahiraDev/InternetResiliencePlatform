@@ -2,10 +2,20 @@ import { deepFreeze, nextId, nowIso } from '../domain/ids.js';
 import { createRuntimeContext } from '../context/context.js';
 import type { ActionPlan, ActionValidation, RuntimeContext } from '../domain/types.js';
 import { RuntimePolicyArbitrator } from '../policy/policy.js';
+import { intentMutates } from '../intent/arbitration.js';
 import {
   RuntimeAdapterRegistry,
   createDefaultRuntimeAdapterRegistry,
 } from '../adapter-registry.js';
+
+/**
+ * True when a plan's selected action performs a mutation and therefore needs a
+ * mutation-capable adapter. Read/advise-class actions (noop, health_reprobe) are
+ * not mutations: health re-probing is the observation phase every cycle already
+ * performs, and requiring a live mutation adapter for it blocked every live
+ * cycle whose only candidate was a re-probe.
+ */
+export const planMutates = (plan: ActionPlan): boolean => intentMutates(plan.selectedAction.intent);
 
 export class RuntimeActionValidator {
   private readonly active = new Set<string>();
@@ -38,7 +48,7 @@ export class RuntimeActionValidator {
     if (!Number.isFinite(deadlineMs)) reasons.push('context deadline is invalid');
     else if (Date.now() >= deadlineMs) reasons.push('context deadline has expired');
     if (
-      plan.selectedAction.intent !== 'noop' &&
+      planMutates(plan) &&
       normalizedContext.mode === 'safe' &&
       !normalizedContext.securityContext.trusted
     )
@@ -50,7 +60,7 @@ export class RuntimeActionValidator {
       reasons.push('action budget exhausted');
     if (normalizedContext.observationSnapshot?.stale)
       reasons.push('stale telemetry cannot validate mutating plan');
-    if (plan.selectedAction.intent !== 'noop') {
+    if (planMutates(plan)) {
       const adapter = this.adapters.findForAction(
         plan.selectedAction.intent,
         plan.requiredCapabilities,

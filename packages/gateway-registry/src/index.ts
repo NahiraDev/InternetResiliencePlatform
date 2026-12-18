@@ -42,6 +42,12 @@ export interface GatewayTunnelDeclaration {
   readonly interfaceName?: string;
   readonly mtu?: number;
   readonly keepaliveSeconds?: number;
+  /**
+   * Public key of the gateway peer, for protocols that authenticate peers by public key
+   * (WireGuard). It is part of the declaration so the trust decision covers which peer the
+   * tunnel will actually talk to. Public keys are not secret; private keys never belong here.
+   */
+  readonly peerPublicKey?: string;
 }
 
 export interface GatewayOwnership {
@@ -79,16 +85,25 @@ function assertGatewayServiceCapacityProfile(profile: GatewayServiceCapacityProf
     profile.burstThroughputMbps !== undefined &&
     (!Number.isFinite(profile.burstThroughputMbps) ||
       profile.burstThroughputMbps < profile.throughputClassMbps)
-  ) throw new Error('gateway service capacity burstThroughputMbps must be at least throughputClassMbps');
+  )
+    throw new Error(
+      'gateway service capacity burstThroughputMbps must be at least throughputClassMbps',
+    );
   if (!Number.isSafeInteger(profile.quotaBytes) || profile.quotaBytes < 0)
     throw new Error('gateway service capacity quotaBytes must be a non-negative safe integer');
   if (!profile.termsRef.trim()) throw new Error('gateway service capacity termsRef is required');
   if (!Number.isFinite(profile.trustScore) || profile.trustScore < 0 || profile.trustScore > 1)
     throw new Error('gateway service capacity trustScore must be between 0 and 1');
-  if (!profile.failureDomain.trim()) throw new Error('gateway service capacity failureDomain is required');
-  if (!profile.entitlementScope.trim()) throw new Error('gateway service capacity entitlementScope is required');
-  if (!profile.evidenceRef.trim()) throw new Error('gateway service capacity evidenceRef is required');
-  if (profile.evidenceSource !== 'provider-reported' && profile.evidenceSource !== 'operator-authorized')
+  if (!profile.failureDomain.trim())
+    throw new Error('gateway service capacity failureDomain is required');
+  if (!profile.entitlementScope.trim())
+    throw new Error('gateway service capacity entitlementScope is required');
+  if (!profile.evidenceRef.trim())
+    throw new Error('gateway service capacity evidenceRef is required');
+  if (
+    profile.evidenceSource !== 'provider-reported' &&
+    profile.evidenceSource !== 'operator-authorized'
+  )
     throw new Error('gateway service capacity evidenceSource is invalid');
   if (!Number.isFinite(Date.parse(profile.validatedAt)))
     throw new Error('gateway service capacity validatedAt must be a valid ISO timestamp');
@@ -97,8 +112,6 @@ function assertGatewayServiceCapacityProfile(profile: GatewayServiceCapacityProf
   if (Date.parse(profile.expiresAt) <= Date.parse(profile.validatedAt))
     throw new Error('gateway service capacity expiresAt must be after validatedAt');
 }
-
-
 
 export interface GatewayMetadata {
   id: GatewayId;
@@ -112,6 +125,14 @@ export interface GatewayMetadata {
   capabilities: GatewayCapabilities;
   /** How traffic reaches this gateway through a tunnel, when the gateway is tunnel-addressable. */
   tunnel?: GatewayTunnelDeclaration;
+  /**
+   * The connectivity source whose underlay carries traffic to this gateway's endpoint.
+   * Absent means the gateway is reached through the source with the gateway's own id
+   * (the legacy single-gateway composition). A gateway server is not a local uplink:
+   * several enrolled gateways may share one underlay source, and one underlay failure
+   * must not be mistaken for gateway failure.
+   */
+  underlaySourceId?: string;
   /** Provider/operator evidence for externally consumable egress capacity, when enrolled. */
   serviceCapacity?: GatewayServiceCapacityProfile;
   lifecycle: GatewayLifecycle;
@@ -133,6 +154,7 @@ export interface GatewayPatch {
   ownership?: GatewayOwnership;
   capabilities?: GatewayCapabilities;
   tunnel?: GatewayTunnelDeclaration;
+  underlaySourceId?: string;
   serviceCapacity?: GatewayServiceCapacityProfile;
   tags?: string[];
 }
@@ -184,6 +206,8 @@ function assertGateway(gateway: GatewayMetadata): void {
     throw new Error('gateway tags must be unique');
   if (gateway.capabilities.addressFamilies.length === 0)
     throw new Error('gateway must declare address families');
+  if (gateway.underlaySourceId !== undefined && !gateway.underlaySourceId.trim())
+    throw new Error('gateway underlaySourceId must not be empty when declared');
   if (gateway.tunnel !== undefined) assertTunnelDeclaration(gateway.tunnel);
   if (gateway.serviceCapacity !== undefined)
     assertGatewayServiceCapacityProfile(gateway.serviceCapacity);
@@ -201,7 +225,10 @@ export function assertTunnelDeclaration(declaration: GatewayTunnelDeclaration): 
     throw new Error('gateway tunnel credentialRef is required');
   if (declaration.routingMode !== 'fullTunnel' && declaration.routingMode !== 'splitTunnel')
     throw new Error('gateway tunnel routingMode must be fullTunnel or splitTunnel');
-  if (declaration.addressCidr !== undefined && !/^[0-9.]+\/[0-9]+$|^[0-9a-fA-F:]+\/[0-9]+$/.test(declaration.addressCidr))
+  if (
+    declaration.addressCidr !== undefined &&
+    !/^[0-9.]+\/[0-9]+$|^[0-9a-fA-F:]+\/[0-9]+$/.test(declaration.addressCidr)
+  )
     throw new Error('gateway tunnel addressCidr must be a CIDR');
   const destinations = [
     ...(declaration.allowedDestinations ?? []),
@@ -209,7 +236,10 @@ export function assertTunnelDeclaration(declaration: GatewayTunnelDeclaration): 
   ];
   if (destinations.some((value) => !value.trim()))
     throw new Error('gateway tunnel destinations must not be empty');
-  if (declaration.mtu !== undefined && (!Number.isInteger(declaration.mtu) || declaration.mtu < 576))
+  if (
+    declaration.mtu !== undefined &&
+    (!Number.isInteger(declaration.mtu) || declaration.mtu < 576)
+  )
     throw new Error('gateway tunnel mtu must be an integer of at least 576');
   if (
     declaration.keepaliveSeconds !== undefined &&
@@ -218,6 +248,11 @@ export function assertTunnelDeclaration(declaration: GatewayTunnelDeclaration): 
       declaration.keepaliveSeconds > 65535)
   )
     throw new Error('gateway tunnel keepaliveSeconds must be an integer between 0 and 65535');
+  if (
+    declaration.peerPublicKey !== undefined &&
+    !/^[A-Za-z0-9+/]{43}=$/.test(declaration.peerPublicKey)
+  )
+    throw new Error('gateway tunnel peerPublicKey must be a valid WireGuard public key');
 }
 
 export class InMemoryGatewayRegistry implements GatewayRegistry {
@@ -268,6 +303,7 @@ export class InMemoryGatewayRegistry implements GatewayRegistry {
       ...(patch.tunnel === undefined
         ? {}
         : { tunnel: { ...patch.tunnel } as GatewayTunnelDeclaration }),
+      ...(patch.underlaySourceId === undefined ? {} : { underlaySourceId: patch.underlaySourceId }),
       ...(patch.serviceCapacity === undefined
         ? {}
         : { serviceCapacity: { ...patch.serviceCapacity } }),
@@ -328,5 +364,7 @@ export * from './security.js';
 export * from './starlink-resources.js';
 export * from './probe.js';
 export * from './capacity-contracts.js';
+export * from './capacity-admission.js';
 export * from './shared-infrastructure-adapter.js';
 export type { GatewayProbeResult } from './health.js';
+export * from './entitlement-admission.js';

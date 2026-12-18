@@ -12,7 +12,7 @@
 - Service identity: dedicated non-root `irp` user/group
 - Initial operating mode: safe/observe-only
 
-This runbook concerns the packaged daemon (`irp-daemon`). The separate *Linux Primary Device* CI job also validates the `@irp/linux-client` package/service; its success must not be confused with physical acceptance of the daemon.
+This runbook concerns the packaged daemon (`irp-daemon`). The separate _Linux Primary Device_ CI job also validates the `@irp/linux-client` package/service; its success must not be confused with physical acceptance of the daemon.
 
 ## Evidence already available from CI
 
@@ -23,7 +23,7 @@ Keep these evidence classes separate:
 3. **Network-namespace E2E/soak:** tests route and tunnel behavior in disposable namespaces. The packaged daemon soak deliberately refuses to run outside an isolated network namespace.
 4. **Physical device:** still pending. Only this runbook's real-device evidence can close the device-level release gate.
 
-For main SHA `40df8ccdd2f8545007a1049d3412df703cbeed70`, the required CI jobs and Linux Daemon Package workflow completed successfully on 2026-12-07, including the packaged namespace soak. Its report records 6/6 failovers and 12/12 opt-in failback checks with zero violations; the evidence is still isolated namespace evidence, not physical hardware. Re-check the linked GitHub Actions runs for any newer main before starting a device session.
+The latest exact-SHA branch evidence is for `fix/linux-gateway-e2e-and-failback-soak` head `9070e87eac9b4dc779f68ad0730b6076c5eb1bb3`: `CI` ([run 50362260878](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/50362260878)) and `Linux Daemon Package` ([run 50362267434](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/50362267434)) passed all jobs on 2026-12-18, including the packaged namespace soak (9/9 failovers, max 5033 ms, 137 samples, 0 scheduler failures, 12/12 opt-in failback checks, 0 violations). Main `2e66b96d` had failed the two Linux jobs; the branch is not merged and these remain isolated namespace/container evidence, not physical hardware. Re-check the linked GitHub Actions runs for any newer head before starting a device session.
 
 ## Safety and test-host requirements
 
@@ -65,9 +65,11 @@ sudo irp status
 ```
 
 Acceptance:
+
 - package installs from the artifact, not a source checkout;
 - `irp-daemon.service` is enabled and starts;
 - process runs as `irp`, not root;
+- `systemctl show irp-daemon -p CapabilityBoundingSet -p AmbientCapabilities` reports `CAP_NET_ADMIN CAP_NET_RAW` and no `CAP_SYS_ADMIN` (`CAP_NET_RAW` is used only for the marked gateway underlay ICMP probe);
 - status is reachable and reports safe/observe-only mode;
 - no route or DNS mutation occurs merely because the package was installed;
 - no secrets or tunnel credentials are silently generated or enabled by default.
@@ -92,36 +94,46 @@ Do not create a crash during an active host mutation unless the test plan has a 
 ## 4. Interface, route and DNS observation
 
 With the daemon still in safe mode:
+
 - verify it discovers all expected physical interfaces and their link state;
 - verify reported routes match `ip route` and do not claim ownership of foreign routes;
 - verify reported DNS state matches the host resolver;
 - verify normal connectivity observation remains available;
 - verify unavailable capabilities are reported as blockers, not as successful operations.
 
-The shipped service runs as `User=irp`; DNS write remains intentionally unavailable under that identity. Do not work around this by running the entire daemon as root.
+The shipped service runs as `User=irp`; DNS write under that identity is limited to the exact packaged root-owned Polkit rule (`org.freedesktop.resolve1.set-dns-servers` only) and stays fail-closed without it. Do not work around this by running the entire daemon as root.
 
 ## 5. Real two-uplink failover/failback (controlled maintenance window)
 
 This is the only section that mutates the host default route. It is optional until the operator has confirmed console recovery, independent uplinks, the exact probe destination and explicit authorization.
 
-The current implementation is limited to the IPv4 default route in the main table. It does not implement IPv6 or per-destination split routing. The feature is off by default. Configuration requires at least two real interface names and an IPv4 TCP probe endpoint independently reachable through each uplink. The documented controls are:
+The current implementation manages the IPv4 and/or IPv6 default route in the main table; the two families are independent and may each be enabled alone or both together. It does not implement policy routing or per-destination split routing. Each family is off by default and requires at least two real interface names and a TCP probe endpoint (IPv4 or IPv6 literal) independently reachable through each uplink of that family. The documented IPv4 controls are:
 
 - `IRP_UPLINK_FAILOVER_ENABLED=1`
 - `IRP_UPLINK_FAILOVER_INTERFACES=<preferred>,<secondary>`
 - `IRP_UPLINK_FAILOVER_PROBE_HOST=<IPv4-address>`
 - `IRP_UPLINK_FAILOVER_PROBE_PORT=<TCP-port>`
 - optional `IRP_UPLINK_FAILOVER_FAILURE_THRESHOLD` (default 2)
-- `IRP_RUNTIME_MODE=live` and `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, plus effective `CAP_NET_ADMIN`
-- `IRP_GATEWAY_SELECTION_ENABLED` must remain disabled; uplink failover and gateway selection both manage routes and cannot be enabled together
+
+The independent IPv6 controls are:
+
+- `IRP_UPLINK_FAILOVER_IPV6_ENABLED=1`
+- `IRP_UPLINK_FAILOVER_IPV6_INTERFACES=<preferred>,<secondary>`
+- `IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST=<IPv6-address>`
+- `IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT=<TCP-port>`
+- optional `IRP_UPLINK_FAILOVER_IPV6_FAILURE_THRESHOLD` (default 2)
+
+Both families require `IRP_RUNTIME_MODE=live` and `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, plus effective `CAP_NET_ADMIN`. `IRP_GATEWAY_SELECTION_ENABLED` must remain disabled; uplink failover and gateway selection both manage routes and cannot be enabled together.
 
 Only after reviewing the original routes and the recovery plan:
-1. Enable the above settings in the approved test configuration and restart the service.
-2. Verify status reports live authorization and the intended two interfaces; do not proceed if any blocker remains.
-3. With the preferred uplink's physical link still up, interrupt only its upstream path to the configured probe and confirm the IPv4 default route moves to the secondary path and the post-change destination probe succeeds.
-4. Restore the preferred upstream and record behavior with failback disabled (the default): the route must not move back automatically.
-5. In a separate run, explicitly test controlled failback with `IRP_UPLINK_FAILBACK_ENABLED=1`, success threshold 3 and dwell 120000 ms. Confirm the route does not return until both the repeated-probe gate and dwell gate pass.
+
+1. Enable the above settings for the chosen family (IPv4, IPv6 or both) in the approved test configuration and restart the service.
+2. Verify status reports live authorization and the intended two interfaces for each enabled family; do not proceed if any blocker remains.
+3. With the preferred uplink's physical link still up, interrupt only its upstream path to the configured probe and confirm that family's default route moves to the secondary path and the post-change destination probe succeeds. Repeat separately for each enabled family: testing IPv4 does not prove IPv6 (or vice versa).
+4. Restore the preferred upstream and record behavior with that family's failback disabled (the default): the route must not move back automatically.
+5. In a separate run, explicitly test controlled failback with `IRP_UPLINK_FAILBACK_ENABLED=1` (or `IRP_UPLINK_FAILBACK_IPV6_ENABLED=1`), success threshold 3 and dwell 120000 ms. Confirm the route for that family does not return until both the repeated-probe gate and dwell gate pass.
 6. Test physical link-down separately. The kernel may already move traffic when a link disappears; this is not evidence that IRP's upstream-health failover ran.
-7. Confirm no foreign default route is removed/modified, only one IRP-owned route exists, and operator status/revert works.
+7. Confirm no foreign default route in either family is removed/modified, only one IRP-owned route exists per enabled family, and status reports the owned routes accurately. Local uplink failover has no operator revert command; after stopping the daemon, remove an IRP-owned route manually as described in [Uplink failover](../operations/linux-uplink-failover.md).
 8. Restore the original configuration and confirm final route and DNS state.
 
 Stop immediately and use local console recovery if route state differs from the expected transaction or connectivity cannot be independently verified. Do not test NetworkManager/systemd-networkd interactions on a host where losing connectivity would strand the operator.
@@ -129,6 +141,7 @@ Stop immediately and use local console recovery if route state differs from the 
 ## 6. Upgrade, removal and reinstall
 
 On the disposable acceptance target:
+
 - upgrade to a newer package from the same controlled build process;
 - confirm `/etc/irp/irp.env` and intended credentials are preserved across upgrade;
 - confirm the service restarts and returns to the expected safe/live state;
@@ -143,6 +156,7 @@ On the disposable acceptance target:
 The packaged `scripts/soak-linux-daemon.mjs` harness intentionally refuses to run outside an isolated network namespace so it cannot change the operator's host networking. Do not bypass that guard.
 
 For physical acceptance, leave the packaged daemon running on the target device under its intended systemd unit and collect:
+
 - total duration and start/end timestamps;
 - daemon restarts, crashes, socket availability and status transitions;
 - memory/file-descriptor trend;

@@ -1,6 +1,9 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CloudCommandPoller,
   resolveCloudCommandConfig,
@@ -54,6 +57,14 @@ interface QueuedCommand {
   id: string;
   type: string;
   payload?: Record<string, unknown>;
+  expiresAt?: string;
+}
+
+/** Faults a test can switch on in the stand-in API. */
+interface Faults {
+  dropResults: number;
+  rotateTokenOnce: boolean;
+  revoked: boolean;
 }
 
 /** A small stand-in for the control-plane API with the real route shapes. */
@@ -63,6 +74,8 @@ const startFakeApi = async (commands: QueuedCommand[]) => {
     results: [] as { id: string; body: { status: string; result?: Record<string, unknown> } }[],
     badAuth: 0,
   };
+  const faults: Faults = { dropResults: 0, rotateTokenOnce: false, revoked: false };
+  let issued = 0;
   const server: Server = createServer(async (req: IncomingMessage, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -73,17 +86,28 @@ const startFakeApi = async (commands: QueuedCommand[]) => {
     };
     if (req.url === '/api/v1/auth/remote/token') {
       seen.tokenCalls += 1;
-      return body.secret === 'device-secret'
-        ? send(200, { success: true, data: { accessToken: 'access-1', expiresIn: 900 } })
-        : send(401, { success: false });
+      if (faults.revoked || body.secret !== 'device-secret') return send(401, { success: false });
+      issued += 1;
+      return send(200, {
+        success: true,
+        data: { accessToken: `access-${issued}`, expiresIn: 900 },
+      });
     }
-    if (req.headers.authorization !== 'Bearer access-1') {
+    if (faults.rotateTokenOnce && req.url === '/api/v1/remote/commands/pull') {
+      faults.rotateTokenOnce = false;
+      return send(401, { success: false });
+    }
+    if (req.headers.authorization !== `Bearer access-${issued}`) {
       seen.badAuth += 1;
       return send(401, { success: false });
     }
     if (req.url === '/api/v1/remote/commands/pull')
       return send(200, { success: true, data: commands.shift() ?? null });
     const match = /^\/api\/v1\/remote\/commands\/([^/]+)\/result$/.exec(req.url ?? '');
+    if (match && faults.dropResults > 0) {
+      faults.dropResults -= 1;
+      return req.socket.destroy();
+    }
     if (match) {
       seen.results.push({ id: match[1]!, body });
       return send(200, { success: true, data: { id: match[1], status: body.status } });
@@ -92,7 +116,12 @@ const startFakeApi = async (commands: QueuedCommand[]) => {
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { url, seen, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+  return {
+    url,
+    seen,
+    faults,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
 };
 
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -111,7 +140,12 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-const poller = async (commands: QueuedCommand[], port = fakePort(), secret = 'device-secret') => {
+const poller = async (
+  commands: QueuedCommand[],
+  port = fakePort(),
+  secret = 'device-secret',
+  journalPath?: string,
+) => {
   const api = await startFakeApi(commands);
   closers.push(api.close);
   const config: CloudCommandConfig = {
@@ -124,7 +158,13 @@ const poller = async (commands: QueuedCommand[], port = fakePort(), secret = 'de
   return {
     api,
     port,
-    poller: new CloudCommandPoller({ config, port, log, readSecret: async () => secret }),
+    poller: new CloudCommandPoller({
+      config,
+      port,
+      log,
+      readSecret: async () => secret,
+      ...(journalPath ? { journalPath } : {}),
+    }),
   };
 };
 
@@ -225,16 +265,19 @@ describe('cloud command poller', () => {
 
   it('rejects an oversized response stream before attempting JSON parsing', async () => {
     const port = fakePort();
-    const oversizedFetch = vi.fn(async () =>
-      new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(new TextEncoder().encode('{"success":true}'.padEnd(64 * 1024 + 1, ' ')));
-            controller.close();
-          },
-        }),
-        { status: 200 },
-      ),
+    const oversizedFetch = vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode('{"success":true}'.padEnd(64 * 1024 + 1, ' ')),
+              );
+              controller.close();
+            },
+          }),
+          { status: 200 },
+        ),
     );
     const p = new CloudCommandPoller({
       config: {
@@ -325,5 +368,117 @@ describe('cloud command poller', () => {
       readSecret: async () => 'device-secret',
     });
     expect(await p.pollOnce()).toBe('error');
+  });
+});
+
+describe('cloud command delivery guarantees', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'irp-cloud-journal-'));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const revert = { id: 'dup-1', type: 'revert-gateway', payload: { gatewayId: 'gw-1' } };
+
+  it('runs a command delivered twice once and acknowledges both deliveries with the same outcome', async () => {
+    const port = fakePort();
+    const { api, poller: p } = await poller([revert, revert], port);
+    expect(await p.pollOnce()).toBe('handled');
+    expect(await p.pollOnce()).toBe('handled');
+    expect(port.gatewayRevert).toHaveBeenCalledTimes(1);
+    expect(api.seen.results).toHaveLength(2);
+    expect(api.seen.results[1]).toEqual(api.seen.results[0]);
+  });
+
+  it('recovers from a dropped connection during the acknowledgement without running the command again', async () => {
+    const port = fakePort();
+    const { api, poller: p } = await poller([revert, revert], port);
+    api.faults.dropResults = 1;
+    expect(await p.pollOnce()).toBe('error');
+    expect(api.seen.results).toEqual([]);
+    // The connection is back and the control plane re-leases the unacknowledged command.
+    expect(await p.pollOnce()).toBe('handled');
+    expect(port.gatewayRevert).toHaveBeenCalledTimes(1);
+    expect(api.seen.results).toEqual([
+      { id: 'dup-1', body: { status: 'succeeded', result: { outcome: 'reverted' } } },
+    ]);
+  });
+
+  it('does not run a command twice after the daemon restarts before it was acknowledged', async () => {
+    const journal = join(dir, 'state', 'cloud-commands.json');
+    const first = fakePort();
+    const a = await poller([revert], first, 'device-secret', journal);
+    a.api.faults.dropResults = 1;
+    expect(await a.poller.pollOnce()).toBe('error');
+    expect(first.gatewayRevert).toHaveBeenCalledTimes(1);
+    expect((await stat(journal)).mode & 0o777).toBe(0o600);
+
+    // A new process, a fresh poller, the same state directory.
+    const second = fakePort();
+    const b = await poller([revert], second, 'device-secret', journal);
+    expect(await b.poller.pollOnce()).toBe('handled');
+    expect(second.gatewayRevert).not.toHaveBeenCalled();
+    expect(b.api.seen.results).toEqual([
+      { id: 'dup-1', body: { status: 'succeeded', result: { outcome: 'reverted' } } },
+    ]);
+  });
+
+  it('keeps working when the journal is corrupt', async () => {
+    const journal = join(dir, 'cloud-commands.json');
+    await writeFile(journal, '{not json');
+    const port = fakePort();
+    const { api, poller: p } = await poller(
+      [{ id: 'r1', type: 'report-status' }],
+      port,
+      'device-secret',
+      journal,
+    );
+    expect(await p.pollOnce()).toBe('handled');
+    expect(port.health).toHaveBeenCalledTimes(1);
+    expect(api.seen.results).toHaveLength(1);
+    expect(JSON.parse(await readFile(journal, 'utf8')).entries.r1.outcome.status).toBe('succeeded');
+  });
+
+  it('never executes a command whose expiry has passed and reports it as failed', async () => {
+    const port = fakePort();
+    const { api, poller: p } = await poller(
+      [{ ...revert, id: 'old-1', expiresAt: new Date(Date.now() - 1000).toISOString() }],
+      port,
+    );
+    expect(await p.pollOnce()).toBe('handled');
+    expect(port.gatewayRevert).not.toHaveBeenCalled();
+    expect(api.seen.results).toEqual([
+      {
+        id: 'old-1',
+        body: { status: 'failed', result: { error: 'command expired before execution' } },
+      },
+    ]);
+  });
+
+  it('renews a rotated access token once and carries on', async () => {
+    const { api, poller: p } = await poller([{ id: 'r1', type: 'report-status' }]);
+    api.faults.rotateTokenOnce = true;
+    expect(await p.pollOnce()).toBe('handled');
+    expect(api.seen.tokenCalls).toBe(2);
+    expect(api.seen.results).toHaveLength(1);
+  });
+
+  it('stops executing once the device credential is revoked and backs off instead of hammering', async () => {
+    const port = fakePort();
+    const { api, poller: p } = await poller(
+      [
+        { id: 'a', type: 'report-status' },
+        { id: 'b', type: 'report-status' },
+      ],
+      port,
+    );
+    expect(await p.pollOnce()).toBe('handled');
+    api.faults.revoked = true;
+    api.faults.rotateTokenOnce = true; // the cached token stops working, and the secret is no longer accepted
+    expect(await p.pollOnce()).toBe('error');
+    expect(port.health).toHaveBeenCalledTimes(1);
+    expect(api.seen.results.map((r) => r.id)).toEqual(['a']);
   });
 });

@@ -29,9 +29,10 @@ echo "== systemd unit (User=irp, least capability)"
 check "unit file present" "test -f infra/systemd/irp-daemon.service"
 check "User=irp" "grep -q '^User=irp' infra/systemd/irp-daemon.service"
 check "Group=irp" "grep -q '^Group=irp' infra/systemd/irp-daemon.service"
-check "CapabilityBoundingSet=CAP_NET_ADMIN only (no CAP_SYS_ADMIN)" \
-  "grep -q 'CapabilityBoundingSet=CAP_NET_ADMIN' infra/systemd/irp-daemon.service && ! grep -q 'CAP_SYS_ADMIN' infra/systemd/irp-daemon.service"
-check "AmbientCapabilities=CAP_NET_ADMIN" "grep -q 'AmbientCapabilities=CAP_NET_ADMIN' infra/systemd/irp-daemon.service"
+check "CapabilityBoundingSet is exactly CAP_NET_ADMIN CAP_NET_RAW (no CAP_SYS_ADMIN)" \
+  "grep -qxF 'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW' infra/systemd/irp-daemon.service && ! grep -q 'CAP_SYS_ADMIN' infra/systemd/irp-daemon.service"
+check "AmbientCapabilities is exactly CAP_NET_ADMIN CAP_NET_RAW" \
+  "grep -qxF 'AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW' infra/systemd/irp-daemon.service"
 check "NoNewPrivileges=true" "grep -q 'NoNewPrivileges=true' infra/systemd/irp-daemon.service"
 check "ProtectSystem=strict" "grep -q 'ProtectSystem=strict' infra/systemd/irp-daemon.service"
 
@@ -60,7 +61,8 @@ check "live mutation flag is commented out in example env" "grep -q '#IRP_ENABLE
 
 echo
 echo "== control plane: no live mutation over socket"
-check "control-server rejects live cycle mode" "grep -q 'live' apps/daemon/src/control-server.ts && grep -qiE 'reject|forbid|not allowed|safe only|den(y|ied)' apps/daemon/src/control-server.ts"
+check "control-server rejects live cycle mode" "grep -Fq 'mode must be simulation or safe' apps/daemon/src/control-server.ts"
+check "bounded closed loop runs in the host effective mode" "grep -Fq 'mode: this.authorization.effectiveMode' apps/daemon/src/index.ts"
 
 echo
 echo "== PrivilegedMutationBoundary (sole live mutation path)"
@@ -79,13 +81,13 @@ check "authorization blockers exposed in status" "grep -q 'blockers' apps/daemon
 check "liveActive exposed in status" "grep -q 'liveActive' apps/daemon/src/index.ts"
 
 echo
-echo "== infra systemd unit (install path consistency)"
-check "infra unit present" "test -f infra/systemd/irp-daemon.service"
-check "infra unit User=irp" "grep -q '^User=irp$' infra/systemd/irp-daemon.service"
-check "infra unit CapabilityBoundingSet=CAP_NET_ADMIN" "grep -q 'CapabilityBoundingSet=CAP_NET_ADMIN' infra/systemd/irp-daemon.service"
-check "infra unit AmbientCapabilities=CAP_NET_ADMIN" "grep -q 'AmbientCapabilities=CAP_NET_ADMIN' infra/systemd/irp-daemon.service"
-check "infra unit NoNewPrivileges=true" "grep -q 'NoNewPrivileges=true' infra/systemd/irp-daemon.service"
-check "infra unit ProtectSystem=strict" "grep -q 'ProtectSystem=strict' infra/systemd/irp-daemon.service"
+echo "== capacity operator surface (durable stores fail closed in live mode)"
+check "capacity routes served on the control socket" "grep -Fq '/v1/capacity/sessions' apps/daemon/src/control-server.ts"
+check "capacity provision enters through the canonical runtime" "grep -Fq 'provisionCapacity' apps/daemon/src/index.ts && grep -Fq 'provisionCapacity' packages/resilience-runtime/src/runtime.ts"
+check "CLI capacity provision command" "grep -Fq \"command('provision\" apps/cli/src/index.ts"
+check "durable capacity stores required in live mode" "grep -Fq 'requireDurableStores' apps/daemon/src/index.ts"
+check "capacity status surfaces evidence/entitlement configuration" "grep -Fq 'capacityEvidenceConfigured' apps/daemon/src/index.ts && grep -Fq 'entitlementFileConfigured' apps/daemon/src/index.ts"
+check "DNS switches verify by resolver readback" "grep -Fq 'verifyActiveServers' apps/daemon/src/index.ts && grep -Fq 'readServers' apps/daemon/src/dns-restore.ts"
 
 echo
 echo "== operator packaging and docs"
@@ -103,6 +105,10 @@ check "daemon deb default version is 0.3.0~prerelease" "grep -q '0.3.0~prereleas
 check "linux-client deb default version is 0.3.0~prerelease" "grep -q '0.3.0~prerelease' scripts/build-linux-deb.sh"
 check "linux-client package.json is 0.3.0-prerelease" "grep -q '\"version\": \"0.3.0-prerelease\"' packages/linux-client/package.json"
 check "daemon unit declares RuntimeDirectory=irp" "grep -q '^RuntimeDirectory=irp' infra/systemd/irp-daemon.service"
+check "daemon unit declares StateDirectory=irp (durable capacity stores root)" "grep -q '^StateDirectory=irp' infra/systemd/irp-daemon.service"
+check "daemon unit StateDirectoryMode=0700" "grep -q '^StateDirectoryMode=0700' infra/systemd/irp-daemon.service"
+check "daemon unit sets IRP_STATE_DIR=/var/lib/irp" "grep -q 'IRP_STATE_DIR=/var/lib/irp' infra/systemd/irp-daemon.service"
+check "deb builder ships the Polkit rule and depends on polkitd" "grep -Fq '/usr/share/polkit-1/rules.d/49-irp-dns.rules' scripts/build-linux-daemon-deb.sh && grep -Fq 'polkitd' scripts/build-linux-daemon-deb.sh"
 check "daemon unit sets IRP_CONTROL_SOCKET=/run/irp/irp.sock" "grep -q 'IRP_CONTROL_SOCKET=/run/irp/irp.sock' infra/systemd/irp-daemon.service"
 check "install-linux.sh states prerelease / developer-preview" "grep -qi 'prerelease / developer-preview' scripts/install-linux.sh"
 check "prerelease notes exist" "test -f docs/release/linux-enduser-prerelease-notes.md"
@@ -122,8 +128,8 @@ echo
 if [ "$fail" -eq 0 ]; then
   echo "All expected Linux prerelease contracts are present in the tree."
   echo "This does NOT certify production readiness."
-  echo "Remaining blockers (explicit): physical Debian 13 acceptance (#323), Postgres production evidence (#410/#411),"
-  echo "real external egress/provider integration (#463), production byte metering, IPv6/MPTCP execution and Phase 150 certification."
+  echo "Remaining blockers (explicit): physical Debian 13 acceptance (#323), Postgres production evidence (#411; #410 closed),"
+  echo "real external egress/provider integration and real provider metering evidence (#463), IPv6/MPTCP execution and Phase 150 certification."
   exit 0
 else
   echo "One or more contracts are missing. The Linux end-user path is not yet coherent."
