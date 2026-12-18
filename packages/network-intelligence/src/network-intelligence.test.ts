@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
@@ -282,7 +284,7 @@ describe('additional providers and metrics', () => {
   });
 
   it('covers the Node HTTP provider against a local HTTP server', async () => {
-    const server = createServer((req, res) => {
+    const httpServer = createServer((req, res) => {
       res.setHeader('content-type', 'application/json');
       res.end(
         req.url === '/ip'
@@ -319,12 +321,15 @@ describe('additional providers and metrics', () => {
       const httpsUrl = `https://127.0.0.1:${httpsAddress.port}`;
       const provider = new NodeHTTPProvider();
       const signal = new AbortController().signal;
-      expect((await provider.request(url, signal)).statusCode).toBe(200);
-      await expect(provider.tlsHandshake(url, signal)).rejects.toThrow(
+      expect((await provider.request(httpUrl, signal)).statusCode).toBe(200);
+      await expect(provider.tlsHandshake(httpsUrl, signal)).rejects.toThrow(
+        'self-signed certificate',
+      );
+      await expect(provider.tlsHandshake(httpUrl, signal)).rejects.toThrow(
         'TLS handshake requires an https URL',
       );
-      expect((await provider.publicIp(`${url}/ip`, signal)).isp).toBe('Local Org');
-      expect((await provider.bandwidth(url, signal)).mbps).toBeGreaterThan(0);
+      expect((await provider.publicIp(`${httpUrl}/ip`, signal)).isp).toBe('Local Org');
+      expect((await provider.bandwidth(httpUrl, signal)).mbps).toBeGreaterThan(0);
     } finally {
       await Promise.all([
         new Promise<void>((resolve) => httpServer.close(() => resolve())),
