@@ -59,7 +59,7 @@ The first IRP device release is complete only when a real Debian-compatible arti
 
 ## Host trust and DNS under User=irp
 
-The reference systemd units run the daemon and Linux full client as `User=irp` with only `CAP_NET_ADMIN` ambient.
+The reference systemd units run the daemon and Linux full client as `User=irp` with ambient `CAP_NET_ADMIN` (route mutation). The daemon unit additionally carries `CAP_NET_RAW` solely for its marked raw-socket gateway underlay ICMP probe; the Linux full client unit remains `CAP_NET_ADMIN` only. Neither unit has `CAP_SYS_ADMIN`.
 
 - **Route mutation** is authorized only when the process is on Linux, holds CAP_NET_ADMIN, has the `ip` binary, and the operator has explicitly opted into live mode.
 - **DNS write** uses systemd-resolved through Polkit, not `CAP_NET_ADMIN`. Root remains authorized; the packaged `User=irp` account is authorized only when `polkitd` is installed and the root-owned IRP rule grants exactly `org.freedesktop.resolve1.set-dns-servers` to that account. Missing or untrusted policy keeps `dns.write` blocked.
