@@ -3,9 +3,11 @@ import {
   LinuxUnderlayGatewayProbe,
   parseMarkedIcmpOutput,
   parsePingOutput,
+  type LinuxMarkedIcmpRunner,
   type LinuxPingRunner,
 } from './linux-gateway-probe.js';
 import type { GatewayUnderlay } from '@irp/resilience-runtime';
+import { IRP_PROBE_MARK } from '@irp/tunnel';
 
 const underlayWithPath = (found: boolean): GatewayUnderlay =>
   ({
@@ -92,6 +94,9 @@ describe('parseMarkedIcmpOutput', () => {
 
 describe('LinuxUnderlayGatewayProbe endpoint measurement', () => {
   const endpoint = { host: '198.51.100.10', port: 51820, family: 'ipv4' as const };
+  // Tests inject a fake ping runner; the marked probe must not fall through to a real raw
+  // socket (which on a privileged/root test host would really ping TEST-NET).
+  const noMarkedIcmp: LinuxMarkedIcmpRunner = vi.fn(async () => undefined);
 
   it('reports unreachable without pinging when the source has no route', async () => {
     const runner: LinuxPingRunner = vi.fn(async () => '');
@@ -100,6 +105,7 @@ describe('LinuxUnderlayGatewayProbe endpoint measurement', () => {
       undefined,
       undefined,
       runner,
+      noMarkedIcmp,
     );
     const [sample] = await probe.probeGateways([{ id: 'gw-1', endpoint }]);
     expect(sample).toMatchObject({ gatewayId: 'gw-1', reachable: false, packetLossPercent: 100 });
@@ -118,6 +124,7 @@ describe('LinuxUnderlayGatewayProbe endpoint measurement', () => {
       undefined,
       undefined,
       runner,
+      noMarkedIcmp,
     );
     const [sample] = await probe.probeGateways([{ id: 'gw-1', endpoint }]);
     expect(sample).toMatchObject({
@@ -141,6 +148,7 @@ describe('LinuxUnderlayGatewayProbe endpoint measurement', () => {
       undefined,
       undefined,
       runner,
+      noMarkedIcmp,
     );
     const [sample] = await probe.probeGateways([{ id: 'gw-1', endpoint }]);
     // Route exists: still a candidate (tunnel establishment is the real proof),
@@ -158,6 +166,7 @@ describe('LinuxUnderlayGatewayProbe endpoint measurement', () => {
       undefined,
       undefined,
       runner,
+      noMarkedIcmp,
     );
     const [sample] = await probe.probeGateways([{ id: 'gw-1', endpoint }]);
     expect(sample).toMatchObject({ reachable: true, evidence: 'transport' });
@@ -175,10 +184,44 @@ describe('LinuxUnderlayGatewayProbe endpoint measurement', () => {
       undefined,
       (gatewayId) => (gatewayId === 'gw-enrolled' ? 'linux-host:eth0' : undefined),
       runner,
+      noMarkedIcmp,
     );
     const [sample] = await probe.probeGateways([{ id: 'gw-enrolled', endpoint }]);
     expect(underlay.path).toHaveBeenCalledWith('linux-host:eth0', '198.51.100.10');
     expect(sample?.gatewayId).toBe('gw-enrolled');
     expect(sample?.packetLossPercent).toBe(0);
+  });
+
+  it('prefers the marked probe so the measurement survives an active kill switch', async () => {
+    const runner: LinuxPingRunner = vi.fn(async () => '');
+    const marked: LinuxMarkedIcmpRunner = vi.fn(async () => ({
+      transmitted: 3,
+      received: 3,
+      lossPercent: 0,
+      avgLatencyMs: 8.5,
+    }));
+    const probe = new LinuxUnderlayGatewayProbe(
+      underlayWithPath(true),
+      undefined,
+      undefined,
+      runner,
+      marked,
+    );
+    const [sample] = await probe.probeGateways([{ id: 'gw-1', endpoint }]);
+    expect(marked).toHaveBeenCalledWith(
+      expect.objectContaining({
+        host: '198.51.100.10',
+        interfaceName: 'eth0',
+        mark: IRP_PROBE_MARK,
+        count: 3,
+      }),
+    );
+    expect(runner).not.toHaveBeenCalled();
+    expect(sample).toMatchObject({
+      gatewayId: 'gw-1',
+      reachable: true,
+      latencyMs: 8.5,
+      packetLossPercent: 0,
+    });
   });
 });
