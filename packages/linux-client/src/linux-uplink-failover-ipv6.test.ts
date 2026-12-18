@@ -217,8 +217,8 @@ describe('LinuxUplinkFailoverIPv6', () => {
   });
 
   it('verifies the new IPv6 uplink path after failover changes the default route', async () => {
-    let eth0: TcpProbeResult['outcome'] = 'connected';
-    let eth1: TcpProbeResult['outcome'] = 'connected';
+    const eth0: TcpProbeResult['outcome'] = 'connected';
+    const eth1: TcpProbeResult['outcome'] = 'connected';
     const routes: IPv6Route[] = [
       { dev: 'eth0', gateway: '2001:db8:1::1', metric: 100 },
       { dev: 'eth1', gateway: '2001:db8:2::1', metric: IPV6_UPLINK_RESERVED_METRIC, protocol: '251' },
@@ -362,8 +362,8 @@ describe('controlled IPv6 uplink failback', () => {
       { dev: 'eth0', gateway: '2001:db8:1::1', metric: 100 },
       { dev: 'eth1', gateway: '2001:db8:2::1', metric: IPV6_UPLINK_RESERVED_METRIC, protocol: '251' },
     ];
-    let eth0: TcpProbeResult['outcome'] = 'timeout';
-    let eth1: TcpProbeResult['outcome'] = 'connected';
+    const eth0: TcpProbeResult['outcome'] = 'timeout';
+    const eth1: TcpProbeResult['outcome'] = 'connected';
     const { failover, probedInterfaces } = build({
       routes: () => routes,
       failback: { successThreshold: 2, minDwellMs: 0 },
@@ -403,7 +403,7 @@ describe('controlled IPv6 uplink failback', () => {
       { dev: 'eth0', gateway: '2001:db8:1::1', metric: 100 },
       { dev: 'eth1', gateway: '2001:db8:2::1', metric: IPV6_UPLINK_RESERVED_METRIC, protocol: '251' },
     ];
-    let eth0: TcpProbeResult['outcome'] = 'timeout';
+    const eth0: TcpProbeResult['outcome'] = 'timeout';
     const { failover, tick } = build({
       routes: () => routes,
       failback: { successThreshold: 2, minDwellMs: 0 },

@@ -31,7 +31,7 @@ import type {
 } from '@irp/connectivity';
 import type { RuntimeContext } from '@irp/resilience-runtime';
 
-const DEFAULT_TIMEOUT_MS = 5_000;
+// const DEFAULT_TIMEOUT_MS = 5_000; // Unused
 
 /** A neighbor enrolled for local sharing. */
 export interface NeighborLinkEnrollment {

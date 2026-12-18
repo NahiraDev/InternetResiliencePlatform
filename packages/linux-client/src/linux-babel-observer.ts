@@ -20,8 +20,8 @@
  * - Works with no Babel daemon: reports an empty route list.
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+// import { execFile } from 'node:child_process'; // Unused
+// import { promisify } from 'node:util'; // Unused
 import type {
   Observation,
   ObservationProvider,
@@ -29,7 +29,7 @@ import type {
   RuntimeContext,
 } from '@irp/resilience-runtime';
 
-const execFileAsync = promisify(execFile);
+// const execFileAsync = promisify(execFile); // Unused
 const BABELD_BINARY = 'babeld';
 const IP_BINARY = 'ip';
 const DEFAULT_TIMEOUT_MS = 2_500;
@@ -329,7 +329,7 @@ export class LinuxBabelObserver {
 export class BabelRouteEligibilityEvaluator {
   readonly id = 'babel-route-eligibility';
 
-  evaluate(route: BabelRoute, context: { destination?: string; now?: Date }): {
+  evaluate(route: BabelRoute, _context: { destination?: string; now?: Date }): {
     readonly eligible: boolean;
     readonly reason?: string;
   } {
@@ -353,7 +353,7 @@ export class BabelRouteEligibilityEvaluator {
    * Warns that a Babel route is not proof of egress. Callers must verify
    * externally before reporting connectivity.
    */
-  requiresVerification(route: BabelRoute): boolean {
+  requiresVerification(_route: BabelRoute): boolean {
     return true; // Babel routes always require external verification
   }
 }

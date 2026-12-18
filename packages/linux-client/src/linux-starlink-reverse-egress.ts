@@ -32,7 +32,7 @@ import { createConnection } from 'node:net';
 import type {
   TunnelConfiguration,
   TunnelConnection,
-  TunnelProvider,
+  // TunnelProvider, // Unused
 } from '@irp/tunnel';
 import type { TunnelProviderRegistry } from '@irp/tunnel';
 

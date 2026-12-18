@@ -17,7 +17,7 @@ import {
   type LinuxMptcpEndpointConfig,
   type LinuxMptcpSubflowConfig,
   type LinuxMptcpSysctl,
-  type MptcpMutationResult,
+  // type MptcpMutationResult, // Unused
   type MptcpMutationSnapshot,
 } from './linux-mptcp-management.js';
 

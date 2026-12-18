@@ -367,9 +367,9 @@ export class LinuxUplinkFailoverIPv6 {
       'main',
       'default',
     ];
-    let stdout = '';
     let exitCode = 0;
     let stderr = '';
+    let stdout: string;
     if (this.options.ipRunner) {
       try {
         ({ stdout, exitCode } = await this.options.ipRunner(args));
@@ -382,10 +382,12 @@ export class LinuxUplinkFailoverIPv6 {
       }
     } else {
       try {
-        ({ stdout, stderr } = await execFileAsync('ip', args, {
+        const result = await execFileAsync('ip', args, {
           timeout: 5_000,
           maxBuffer: 1024 * 1024,
-        }));
+        });
+        stdout = result.stdout;
+        stderr = result.stderr;
       } catch (error) {
         const failure = error as { stdout?: string; stderr?: string; message?: string };
         stdout = failure.stdout ?? '';

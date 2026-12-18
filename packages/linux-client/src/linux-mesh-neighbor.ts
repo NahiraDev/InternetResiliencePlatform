@@ -14,8 +14,8 @@
  * - Works with zero neighbors: reports an empty list rather than fabricating data.
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+// import { execFile } from 'node:child_process'; // Unused
+// import { promisify } from 'node:util'; // Unused
 import type {
   Observation,
   ObservationProvider,
@@ -23,7 +23,7 @@ import type {
   RuntimeContext,
 } from '@irp/resilience-runtime';
 
-const execFileAsync = promisify(execFile);
+// const execFileAsync = promisify(execFile); // Unused
 const IP_BINARY = 'ip';
 const BRIDGE_BINARY = 'bridge';
 const DEFAULT_TIMEOUT_MS = 2_500;
@@ -41,8 +41,8 @@ const asRecord = (value: unknown): RecordValue | undefined =>
     ? (value as RecordValue)
     : undefined;
 
-const readStrings = (value: string | undefined): string[] =>
-  value?.trim() ? value.trim().split(/\s+/).filter(Boolean) : [];
+// const readStrings = (value: string | undefined): string[] =>
+  //   value?.trim() ? value.trim().split(/\s+/).filter(Boolean) : []; // Unused
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
