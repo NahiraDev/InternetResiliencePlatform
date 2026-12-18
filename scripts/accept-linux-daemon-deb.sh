@@ -171,7 +171,7 @@ pass 'polkitd installed; only User=irp may call systemd-resolved SetLinkDNS'
 
 echo '== systemd unit'
 for line in 'User=irp' 'Group=irp' 'NoNewPrivileges=true' 'ProtectSystem=strict' 'ProtectHome=true' 'PrivateTmp=true' \
-  'CapabilityBoundingSet=CAP_NET_ADMIN' 'AmbientCapabilities=CAP_NET_ADMIN' \
+  'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW' 'AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW' \
   'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK' \
   'ImportCredential=irp-wireguard-key' 'StateDirectory=irp' 'StateDirectoryMode=0700' \
   "WorkingDirectory=$DAEMON" "ExecStart=/usr/bin/node $DAEMON/dist/index.js"; do

@@ -29,9 +29,10 @@ echo "== systemd unit (User=irp, least capability)"
 check "unit file present" "test -f infra/systemd/irp-daemon.service"
 check "User=irp" "grep -q '^User=irp' infra/systemd/irp-daemon.service"
 check "Group=irp" "grep -q '^Group=irp' infra/systemd/irp-daemon.service"
-check "CapabilityBoundingSet=CAP_NET_ADMIN only (no CAP_SYS_ADMIN)" \
-  "grep -q 'CapabilityBoundingSet=CAP_NET_ADMIN' infra/systemd/irp-daemon.service && ! grep -q 'CAP_SYS_ADMIN' infra/systemd/irp-daemon.service"
-check "AmbientCapabilities=CAP_NET_ADMIN" "grep -q 'AmbientCapabilities=CAP_NET_ADMIN' infra/systemd/irp-daemon.service"
+check "CapabilityBoundingSet is exactly CAP_NET_ADMIN CAP_NET_RAW (no CAP_SYS_ADMIN)" \
+  "grep -qxF 'CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW' infra/systemd/irp-daemon.service && ! grep -q 'CAP_SYS_ADMIN' infra/systemd/irp-daemon.service"
+check "AmbientCapabilities is exactly CAP_NET_ADMIN CAP_NET_RAW" \
+  "grep -qxF 'AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW' infra/systemd/irp-daemon.service"
 check "NoNewPrivileges=true" "grep -q 'NoNewPrivileges=true' infra/systemd/irp-daemon.service"
 check "ProtectSystem=strict" "grep -q 'ProtectSystem=strict' infra/systemd/irp-daemon.service"
 
