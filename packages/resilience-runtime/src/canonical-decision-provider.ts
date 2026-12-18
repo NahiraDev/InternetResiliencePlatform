@@ -108,7 +108,7 @@ export class CanonicalDecisionProvider implements DecisionProvider {
       recommendation,
       context,
     );
-    const actionable = dropRedundantReprobes(intelligenceAdjusted);
+    const actionable = dropRedundantReprobes(intelligenceAdjusted, context);
     const historicalObservations = await this.historyFor(actionable, incidents, context);
     const candidatesWithHistory = annotateHistory(actionable, historicalObservations);
     const decision = await this.engine.evaluate({
@@ -249,16 +249,28 @@ const applyPathEvidence = (
 };
 /**
  * A health re-probe is the diagnostic fallback for incidents that have no specific remedy.
- * Once a concrete mutation candidate exists, every re-probe is redundant: the mutation's own
- * execution re-observes, and ranking a low-risk re-probe above a confirmed repair would leave
- * the runtime re-checking instead of acting (an unboosted, routing-confirmed route switch used
- * to lose to a re-probe, so opt-in failback and agent-independent failover never executed).
- * With no mutation candidate the re-probes remain: they are then the only honest action.
+ * Once a concrete, policy-permitted mutation candidate exists, every re-probe is redundant:
+ * the mutation's own execution re-observes, and ranking a low-risk re-probe above a confirmed
+ * repair would leave the runtime re-checking instead of acting (an unboosted,
+ * routing-confirmed route switch used to lose to a re-probe, so opt-in failback and
+ * agent-independent failover never executed).
+ * When no mutation is permitted in this context — simulation/safe cycles or observe-only host
+ * trust strip mutation intents from allowedActions — the re-probe is the only honest action
+ * left, so it is kept rather than leaving only a plan policy must block.
  */
 const dropRedundantReprobes = (
   candidates: readonly CandidateAction[],
+  context: RuntimeContext,
 ): readonly CandidateAction[] => {
-  if (!candidates.some((candidate) => intentMutates(candidate.intent))) return candidates;
+  const allowed = context.policySnapshot.policy.allowedActions;
+  const denied = context.policySnapshot.policy.deniedActions;
+  const hasPermittedMutation = candidates.some(
+    (candidate) =>
+      intentMutates(candidate.intent) &&
+      allowed.includes(candidate.intent) &&
+      !denied.includes(candidate.intent),
+  );
+  if (!hasPermittedMutation) return candidates;
   return candidates.filter((candidate) => candidate.intent !== 'health_reprobe');
 };
 
