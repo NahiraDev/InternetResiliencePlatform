@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   LinuxUnderlayGatewayProbe,
+  parseMarkedIcmpOutput,
   parsePingOutput,
   type LinuxPingRunner,
 } from './linux-gateway-probe.js';
@@ -55,6 +56,37 @@ describe('parsePingOutput', () => {
   it('returns undefined for unparseable output', () => {
     expect(parsePingOutput('ping: unknown host')).toBeUndefined();
     expect(parsePingOutput('')).toBeUndefined();
+  });
+});
+
+describe('parseMarkedIcmpOutput', () => {
+  it('parses the marked probe JSON line with and without latency', () => {
+    expect(
+      parseMarkedIcmpOutput(
+        '{"transmitted":3,"received":3,"lossPercent":0.000,"avgLatencyMs":1.5}',
+      ),
+    ).toEqual({ transmitted: 3, received: 3, lossPercent: 0, avgLatencyMs: 1.5 });
+    expect(parseMarkedIcmpOutput('{"transmitted":2,"received":0,"lossPercent":100.000}')).toEqual({
+      transmitted: 2,
+      received: 0,
+      lossPercent: 100,
+    });
+  });
+
+  it('rejects malformed or out-of-range probe output instead of inventing evidence', () => {
+    // The closing-brace-before-latency shape must never parse as a measurement.
+    expect(
+      parseMarkedIcmpOutput(
+        '{"transmitted":3,"received":3,"lossPercent":0.000},"avgLatencyMs":0.0',
+      ),
+    ).toBeUndefined();
+    expect(parseMarkedIcmpOutput('{"transmitted":0,"received":0,"lossPercent":0}')).toBeUndefined();
+    expect(parseMarkedIcmpOutput('{"transmitted":2,"received":3,"lossPercent":0}')).toBeUndefined();
+    expect(
+      parseMarkedIcmpOutput('{"transmitted":2,"received":1,"lossPercent":101}'),
+    ).toBeUndefined();
+    expect(parseMarkedIcmpOutput('not json')).toBeUndefined();
+    expect(parseMarkedIcmpOutput('')).toBeUndefined();
   });
 });
 
