@@ -1,5 +1,6 @@
 import { deepFreeze } from '../domain/ids.js';
 import type { ActionExecution, ActionPlan, RecoveryPlan, RuntimeContext } from '../domain/types.js';
+import { intentMutates } from '../intent/arbitration.js';
 import type { RecoveryProvider } from '../ports/ports.js';
 
 export interface SafetyKernelOptions {
@@ -67,7 +68,10 @@ export class SafetyRollbackRecoveryKernel {
   assess(plan: ActionPlan, context: RuntimeContext): SafetyAssessment {
     const reasons: string[] = [];
     const action = plan.selectedAction;
-    const mutating = action.intent !== 'noop';
+    // Read/advise-class actions (noop, health_reprobe) mutate nothing: they must not be
+    // held to mutation requirements (trusted authorization, simulation-only refusal,
+    // capability presence). Unknown intents stay conservative and count as mutations.
+    const mutating = intentMutates(action.intent);
 
     if (!context.cancelled) {
       const deadline = Date.parse(context.deadline);

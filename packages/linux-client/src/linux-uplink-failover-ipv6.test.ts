@@ -17,11 +17,19 @@ const native: IPv6Route[] = [
 function build(opts: {
   routes?: () => IPv6Route[];
   results?: Record<string, () => TcpProbeResult['outcome']>;
+  /** Outcome of the unbound verification probe used by verifyDefaultRoute. */
+  verification?: () => TcpProbeResult['outcome'];
+  /**
+   * The kernel's route decision for the probe target. Defaults to the lowest-metric current
+   * route (what the kernel would pick); undefined means no usable route.
+   */
+  routeDecision?: () => string | undefined;
   threshold?: number;
   failback?: { successThreshold: number; minDwellMs: number };
 }) {
   const results = opts.results ?? {};
   const probedInterfaces: string[] = [];
+  const verificationProbes: Array<{ host: string; port: number }> = [];
   let clock = 1_000_000;
   const failover = new LinuxUplinkFailoverIPv6({
     uplinks: ['eth0', 'eth1'],
@@ -39,9 +47,29 @@ function build(opts: {
         port: 443,
       } as unknown as TcpProbeResult;
     },
-    ipRunner: async () => ({ stdout: JSON.stringify(opts.routes?.() ?? native), exitCode: 0 }),
+    verificationProbe: async (host, port) => {
+      verificationProbes.push({ host, port });
+      return {
+        outcome: opts.verification?.() ?? 'connected',
+        latencyMs: 3,
+        host,
+        port,
+      } as unknown as TcpProbeResult;
+    },
+    ipRunner: async (args) => {
+      const routes = opts.routes?.() ?? native;
+      if (args.includes('get')) {
+        const dev = opts.routeDecision
+          ? opts.routeDecision()
+          : [...routes].sort((a, b) => a.metric - b.metric)[0]?.dev;
+        return dev === undefined
+          ? { stdout: '', exitCode: 1 }
+          : { stdout: JSON.stringify([{ dev }]), exitCode: 0 };
+      }
+      return { stdout: JSON.stringify(routes), exitCode: 0 };
+    },
   });
-  return { failover, tick: (ms: number) => (clock += ms), probedInterfaces };
+  return { failover, tick: (ms: number) => (clock += ms), probedInterfaces, verificationProbes };
 }
 
 describe('LinuxUplinkFailoverIPv6', () => {
@@ -209,11 +237,13 @@ describe('LinuxUplinkFailoverIPv6', () => {
     });
   });
 
-  it('binds default-route verification to the selected uplink instead of trusting another path', async () => {
-    // eth0 is the active IPv6 default route but cannot reach the target. eth1 can, but a probe
-    // left to the kernel's own route selection could pick the wrong path and falsely succeed.
-    const { failover, probedInterfaces } = build({
+  it('fails default-route verification when ordinary traffic through the active uplink cannot reach the target', async () => {
+    // eth0 is the active IPv6 default route but cannot reach the target. eth1 can, but the
+    // changed default route must be proved the way ordinary traffic uses it: an unbound probe.
+    // A bound probe on eth1 could succeed here while the host still cannot use the new route.
+    const { failover, verificationProbes } = build({
       results: { eth0: () => 'timeout', eth1: () => 'connected' },
+      verification: () => 'timeout',
     });
     const outcome = await failover.verifyDefaultRoute({
       kind: 'default',
@@ -221,12 +251,11 @@ describe('LinuxUplinkFailoverIPv6', () => {
       family: 'ipv6',
     });
     expect(outcome?.status).toBe('failed');
-    expect(probedInterfaces).toEqual(['eth0']);
+    // The verification probe is unbound: one probe to the target, no interface named.
+    expect(verificationProbes).toEqual([{ host: '2001:db8::10', port: 443 }]);
   });
 
   it('verifies the new IPv6 uplink path after failover changes the default route', async () => {
-    const eth0: TcpProbeResult['outcome'] = 'connected';
-    let eth1: TcpProbeResult['outcome'] = 'connected';
     const routes: IPv6Route[] = [
       { dev: 'eth0', gateway: '2001:db8:1::1', metric: 100 },
       {
@@ -236,35 +265,60 @@ describe('LinuxUplinkFailoverIPv6', () => {
         protocol: '251',
       },
     ];
-    const currentRoutes = () => routes;
-    const { failover, probedInterfaces } = build({
-      routes: currentRoutes,
-      results: { eth0: () => eth0, eth1: () => eth1 },
+    let verification: TcpProbeResult['outcome'] = 'connected';
+    const { failover, verificationProbes } = build({
+      routes: () => routes,
+      verification: () => verification,
     });
     await failover.routeProvider.discoverRoutes({} as never);
     expect(failover.activeUplink()).toBe('eth1');
-    probedInterfaces.length = 0;
+    verificationProbes.length = 0;
     const outcome = await failover.verifyDefaultRoute({
       kind: 'default',
       value: 'default',
       family: 'ipv6',
     });
     expect(outcome?.status).toBe('reachable');
-    expect(probedInterfaces).toEqual(['eth1']);
+    expect(verificationProbes).toEqual([{ host: '2001:db8::10', port: 443 }]);
 
-    eth1 = 'timeout';
-    probedInterfaces.length = 0;
+    verification = 'timeout';
     const failed = await failover.verifyDefaultRoute({
       kind: 'default',
       value: 'default',
       family: 'ipv6',
     });
     expect(failed?.status).toBe('failed');
-    expect(probedInterfaces).toEqual(['eth1']);
   });
 
-  it('reports unknown when the selected uplink probe cannot run or route discovery fails', async () => {
-    const { failover } = build({ results: { eth0: () => 'unavailable' } });
+  it('fails verification when the kernel routes the target through another uplink than the active one', async () => {
+    // eth0 is the active IPv6 default route, but the kernel's own route decision for the probe
+    // target leaves through eth1. The change is not carrying ordinary traffic, so no probe can
+    // verify it — not even a probe that would succeed through eth1.
+    const { failover, verificationProbes } = build({ routeDecision: () => 'eth1' });
+    const outcome = await failover.verifyDefaultRoute({
+      kind: 'default',
+      value: 'default',
+      family: 'ipv6',
+    });
+    expect(outcome?.status).toBe('failed');
+    expect(outcome?.reason).toContain('eth1');
+    expect(verificationProbes).toEqual([]);
+  });
+
+  it('fails verification when ordinary routing has no usable route to the target', async () => {
+    const { failover, verificationProbes } = build({ routeDecision: () => undefined });
+    const outcome = await failover.verifyDefaultRoute({
+      kind: 'default',
+      value: 'default',
+      family: 'ipv6',
+    });
+    expect(outcome?.status).toBe('failed');
+    expect(outcome?.reason).toContain('no usable route');
+    expect(verificationProbes).toEqual([]);
+  });
+
+  it('reports unknown when the verification probe cannot run or route discovery fails', async () => {
+    const { failover } = build({ verification: () => 'unavailable' });
     const unavailable = await failover.verifyDefaultRoute({
       kind: 'default',
       value: 'default',
@@ -382,7 +436,7 @@ describe('controlled IPv6 uplink failback', () => {
     ];
     let eth0: TcpProbeResult['outcome'] = 'timeout';
     const eth1: TcpProbeResult['outcome'] = 'connected';
-    const { failover, probedInterfaces } = build({
+    const { failover, probedInterfaces, verificationProbes } = build({
       routes: () => routes,
       failback: { successThreshold: 2, minDwellMs: 0 },
       results: { eth0: () => eth0, eth1: () => eth1 },
@@ -404,16 +458,17 @@ describe('controlled IPv6 uplink failback', () => {
     expect(probedInterfaces).toEqual(['eth0', 'eth1', 'eth0', 'eth1']);
     expect(failover.failbackTarget()).toBe('eth0');
 
-    // The claimed preferred path must still pass a bound probe before any switch.
+    // Before any switch, verification proves the route the kernel actually selects now.
     const outcome = await failover.verifyDefaultRoute({
       kind: 'default',
       value: 'default',
       family: 'ipv6',
     });
-    // The kernel still selects eth1 until the canonical routing edit runs, so verification
-    // probes eth1 (the active path), never the kernel-unrelated eth0 path.
+    // The kernel still selects eth1 (the owned failover route) until the canonical routing edit
+    // runs: the route decision agrees with the active uplink, and the unbound probe to the
+    // target then proves ordinary traffic arrives.
     expect(outcome?.status).toBe('reachable');
-    expect(probedInterfaces.at(-1)).toBe('eth1');
+    expect(verificationProbes).toEqual([{ host: '2001:db8::10', port: 443 }]);
   });
 
   it('requires a fresh preferred-uplink measurement for failback', async () => {

@@ -40,8 +40,13 @@ ProtectControlGroups=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Route mutation needs CAP_NET_ADMIN only when live mode is enabled in /etc/irp/irp.env.
 # The daemon starts in safe (observe-only) mode, which needs no capability.
-CapabilityBoundingSet=CAP_NET_ADMIN
-AmbientCapabilities=CAP_NET_ADMIN
+# CAP_NET_RAW is for the gateway underlay probe only: one raw ICMP socket per measurement,
+# marked with the control-plane probe mark (IRP_PROBE_MARK) so an active nftables kill switch
+# exempts the recovery measurement while every unmarked application packet stays blocked. The
+# stock `ping` binary cannot carry the mark (its file capabilities cap it at cap_net_raw), so
+# the measurement must come from a socket the daemon itself opens.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 
 [Install]
 WantedBy=multi-user.target

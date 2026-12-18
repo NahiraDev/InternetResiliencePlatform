@@ -118,6 +118,11 @@ export interface LinuxUplinkFailoverOptions {
   readonly netns?: string;
   /** Injected for tests; defaults to the real interface-bound probe. */
   readonly probe?: (interfaceName: string, host: string, port: number) => Promise<TcpProbeResult>;
+  /**
+   * Injected for tests; defaults to an unbound destination probe. Verification of a changed
+   * default route probes through ordinary routing, never through a path bound to one uplink.
+   */
+  readonly verificationProbe?: (host: string, port: number) => Promise<TcpProbeResult>;
   /** Injected for tests; defaults to `ip`. */
   readonly ipRunner?: (args: readonly string[]) => Promise<{ stdout: string; exitCode: number }>;
   readonly now?: () => number;
@@ -730,17 +735,20 @@ export class LinuxUplinkFailover {
   };
 
   /**
-   * Destination verification for a change of the default route: the probe target must be reached
-   * through the host's own routing, with no interface binding, so it is the new default route that
-   * is being proved and not an uplink in isolation.
+   * Destination verification for a change of the default route. Two facts must hold together:
+   *
+   *  1. the kernel's own route decision for the probe target leaves through the intended
+   *     uplink (an unbound lookup, so policy rules and competing routes count), and
+   *  2. ordinary, unbound traffic to the probe target then actually arrives.
+   *
+   * A probe bound to one interface proves only that the uplink path is healthy; it can succeed
+   * while the changed default route still cannot carry ordinary traffic, which would verify a
+   * change the host cannot use.
    */
   readonly verifyDefaultRoute = async (
     destination: RoutingDestination,
   ): Promise<CanonicalDestinationOutcome | undefined> => {
     if (!this.isDefaultDestination(destination)) return undefined;
-    // Read the current kernel routes and probe through the selected IPv4 uplink rather than
-    // letting the kernel pick whatever default route happens to win. Otherwise a route change
-    // that failed to install the intended path could still "verify" through the old uplink.
     this.defaults = await this.readDefaults();
     this.updateActiveRoute(this.defaults);
     const active = this.activeUplink();
@@ -750,12 +758,21 @@ export class LinuxUplinkFailover {
         reason: 'no managed IPv4 uplink has an active default route',
       };
     }
-    const result = await new LinuxTcpDestinationProbe({
-      port: this.options.probePort,
-      timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
-      interfaceName: active,
-      ...(this.options.netns ? { netns: this.options.netns } : {}),
-    }).probe(this.options.probeHost);
+    const routeDev = await this.routeDecisionFor(this.options.probeHost);
+    if (routeDev === undefined) {
+      return {
+        status: 'failed',
+        reason:
+          'ordinary routing has no usable route to the probe target; the default-route change is not carrying traffic',
+      };
+    }
+    if (routeDev !== active) {
+      return {
+        status: 'failed',
+        reason: `the kernel routes the probe target through ${routeDev}, not the active uplink ${active}`,
+      };
+    }
+    const result = await this.verifyProbe(this.options.probeHost, this.options.probePort);
     // A refused connection proves the path works; the target answered from the far end.
     const reachable = result.outcome === 'connected' || result.outcome === 'refused';
     return {
@@ -763,7 +780,52 @@ export class LinuxUplinkFailover {
       latencyMs: result.latencyMs,
       reason: reachable
         ? `default route via ${active} reaches the probe target`
-        : `probe via ${active} ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
+        : `unbound probe via the ${active} default route ${result.outcome}${result.code ? ` (${result.code})` : ''}`,
     };
   };
+
+  /** The interface the kernel would use for the host from ordinary routing, or undefined. */
+  private async routeDecisionFor(host: string): Promise<string | undefined> {
+    const args = [
+      ...(this.options.netns ? ['-n', this.options.netns] : []),
+      '-j',
+      '-4',
+      'route',
+      'get',
+      host,
+    ];
+    let stdout: string;
+    let exitCode = 0;
+    if (this.options.ipRunner) {
+      try {
+        ({ stdout, exitCode } = await this.options.ipRunner(args));
+      } catch {
+        return undefined;
+      }
+    } else {
+      try {
+        ({ stdout } = await execFileAsync('ip', args, { timeout: 5_000, maxBuffer: 1024 * 1024 }));
+      } catch {
+        return undefined;
+      }
+    }
+    if (exitCode !== 0) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(stdout || '[]');
+      if (!Array.isArray(parsed)) return undefined;
+      const dev = (parsed[0] as Record<string, unknown> | undefined)?.['dev'];
+      return typeof dev === 'string' ? dev : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private verifyProbe(host: string, port: number): Promise<TcpProbeResult> {
+    if (this.options.verificationProbe) return this.options.verificationProbe(host, port);
+    return new LinuxTcpDestinationProbe({
+      port,
+      timeoutMs: this.options.probeTimeoutMs ?? DEFAULT_FAILOVER_PROBE_TIMEOUT_MS,
+      ...(this.options.netns ? { netns: this.options.netns } : {}),
+    }).probe(host);
+  }
 }

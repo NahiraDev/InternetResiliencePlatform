@@ -16,10 +16,18 @@ const native: Route[] = [
 function build(opts: {
   routes?: () => Route[];
   results?: Record<string, () => TcpProbeResult['outcome']>;
+  /** Outcome of the unbound verification probe used by verifyDefaultRoute. */
+  verification?: () => TcpProbeResult['outcome'];
+  /**
+   * The kernel's route decision for the probe target. Defaults to the lowest-metric current
+   * route (what the kernel would pick); undefined means no usable route.
+   */
+  routeDecision?: () => string | undefined;
   threshold?: number;
   failback?: { successThreshold: number; minDwellMs: number };
 }) {
   const results = opts.results ?? {};
+  const verificationProbes: Array<{ host: string; port: number }> = [];
   let clock = 1_000_000;
   const failover = new LinuxUplinkFailover({
     uplinks: ['eth0', 'eth1'],
@@ -35,9 +43,29 @@ function build(opts: {
         host: '203.0.113.10',
         port: 443,
       }) as unknown as TcpProbeResult,
-    ipRunner: async () => ({ stdout: JSON.stringify(opts.routes?.() ?? native), exitCode: 0 }),
+    verificationProbe: async (host, port) => {
+      verificationProbes.push({ host, port });
+      return {
+        outcome: opts.verification?.() ?? 'connected',
+        latencyMs: 3,
+        host,
+        port,
+      } as unknown as TcpProbeResult;
+    },
+    ipRunner: async (args) => {
+      const routes = opts.routes?.() ?? native;
+      if (args.includes('get')) {
+        const dev = opts.routeDecision
+          ? opts.routeDecision()
+          : [...routes].sort((a, b) => a.metric - b.metric)[0]?.dev;
+        return dev === undefined
+          ? { stdout: '', exitCode: 1 }
+          : { stdout: JSON.stringify([{ dev }]), exitCode: 0 };
+      }
+      return { stdout: JSON.stringify(routes), exitCode: 0 };
+    },
   });
-  return { failover, tick: (ms: number) => (clock += ms) };
+  return { failover, tick: (ms: number) => (clock += ms), verificationProbes };
 }
 
 describe('LinuxUplinkFailover', () => {
@@ -258,6 +286,62 @@ describe('LinuxUplinkFailover', () => {
       value: false,
       metadata: { destination: '0.0.0.0/0', uplink: 'eth0' },
     });
+  });
+});
+
+describe('default route verification', () => {
+  const destination = { kind: 'default', value: 'default', family: 'dual' } as const;
+
+  it('verifies the new default route through ordinary routing after failover', async () => {
+    const routes: Route[] = [
+      { dev: 'eth0', gateway: '10.0.0.1', metric: 100 },
+      { dev: 'eth1', gateway: '10.1.0.1', metric: 10, protocol: '250' },
+    ];
+    const { failover, verificationProbes } = build({ routes: () => routes });
+    await failover.routeProvider.discoverRoutes({} as never);
+    expect(failover.activeUplink()).toBe('eth1');
+    const outcome = await failover.verifyDefaultRoute(destination);
+    expect(outcome?.status).toBe('reachable');
+    // One unbound probe to the target: the changed default route itself is what gets proved.
+    expect(verificationProbes).toEqual([{ host: '203.0.113.10', port: 443 }]);
+  });
+
+  it('fails verification when the kernel routes the target through another uplink than the active one', async () => {
+    // eth0 is the active default route, but the kernel's own route decision for the probe
+    // target leaves through eth1: the change is not carrying ordinary traffic, and no probe
+    // that could succeed through eth1 may verify it.
+    const { failover, verificationProbes } = build({ routeDecision: () => 'eth1' });
+    const outcome = await failover.verifyDefaultRoute(destination);
+    expect(outcome?.status).toBe('failed');
+    expect(outcome?.reason).toContain('eth1');
+    expect(verificationProbes).toEqual([]);
+  });
+
+  it('fails verification when ordinary routing has no usable route to the target', async () => {
+    const { failover, verificationProbes } = build({ routeDecision: () => undefined });
+    const outcome = await failover.verifyDefaultRoute(destination);
+    expect(outcome?.status).toBe('failed');
+    expect(outcome?.reason).toContain('no usable route');
+    expect(verificationProbes).toEqual([]);
+  });
+
+  it('fails verification when the unbound probe cannot reach the target', async () => {
+    const { failover } = build({ verification: () => 'error' });
+    const outcome = await failover.verifyDefaultRoute(destination);
+    expect(outcome?.status).toBe('failed');
+  });
+
+  it('reports unknown when the verification probe cannot run', async () => {
+    const { failover } = build({ verification: () => 'unavailable' });
+    const outcome = await failover.verifyDefaultRoute(destination);
+    expect(outcome?.status).toBe('unknown');
+  });
+
+  it('does not verify a destination it does not manage', async () => {
+    const { failover } = build({});
+    expect(
+      await failover.verifyDefaultRoute({ kind: 'cidr', value: '10.9.0.0/16', family: 'ipv4' }),
+    ).toBeUndefined();
   });
 });
 
