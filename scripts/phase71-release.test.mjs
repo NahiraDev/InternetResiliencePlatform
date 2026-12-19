@@ -108,11 +108,19 @@ describe('Phase 71 release contract', () => {
   });
 
   it('rejects an asset whose name is not exactly the release tag', async () => {
-    const directory = await createInventory({ extra: ['IRP-Android-debug-v1.2.3-extra.apk'] });
+    const directory = await createInventory({ extra: ['IRP-LinuxDaemon-v1.2.3-extra.deb'] });
 
     await expect(
       validateReleaseInventory({ tag: TAG, assetsDir: directory, manifest }),
-    ).rejects.toThrow(/unexpected release assets: IRP-Android-debug-v1\.2\.3-extra\.apk/);
+    ).rejects.toThrow(/unexpected release assets: IRP-LinuxDaemon-v1\.2\.3-extra\.deb/);
+  });
+
+  it('rejects APK artifacts: debug APKs are never published', async () => {
+    const directory = await createInventory({ extra: ['IRP-Android-debug-v1.2.3.apk'] });
+
+    await expect(
+      validateReleaseInventory({ tag: TAG, assetsDir: directory, manifest }),
+    ).rejects.toThrow(/forbidden release assets must not be published: IRP-Android-debug-v1\.2\.3\.apk/);
   });
 
   it('rejects an empty asset', async () => {

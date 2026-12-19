@@ -52,55 +52,15 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Using release tag: $TAG"
 
-  android:
-    name: Android APK
-    needs: [prepare]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: clients/android
-    steps:
-      - name: Checkout release tag
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.release_tag }}
-
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '8.10'
-
-      - name: Build Android debug APK
-        run: gradle :app:assembleDebug --no-daemon
-
-      - name: Normalize Android asset name
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          APK="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
-          test -n "$APK"
-          cp "$APK" "${GITHUB_WORKSPACE}/IRP-Android-debug-${RELEASE_TAG}.apk"
-
-      - name: Publish Android asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: IRP-Android-debug
-          path: ${{ github.workspace }}/IRP-Android-debug-${{ needs.prepare.outputs.release_tag }}.apk
-          if-no-files-found: error
+  # No Android APK asset: the debug build has no configured control-plane URL
+  # and no signing identity, so publishing it would ship a broken artifact
+  # (P1-11). The Phase 71 contract also forbids *.apk outright.
 
   linux:
     name: Linux bundle
     needs: [prepare]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v7
@@ -184,6 +144,30 @@ jobs:
         with:
           name: IRP-Linux
           path: IRP-Linux-${{ needs.prepare.outputs.release_tag }}.tar.gz
+          if-no-files-found: error
+
+      - name: Build Linux daemon package
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          # The published .deb version is derived from the release tag, so it
+          # always matches the tag being published (scripts/build-linux-daemon-deb.sh
+          # writes dist/linux/irp-daemon_<version>_amd64.deb + .sha256 sidecar).
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export IRP_DAEMON_VERSION="${RELEASE_TAG#v}"
+          bash scripts/build-linux-daemon-deb.sh
+          deb="dist/linux/irp-daemon_${IRP_DAEMON_VERSION}_amd64.deb"
+          test -s "$deb"
+          (cd dist/linux && sha256sum -c "$(basename "$deb").sha256")
+          dpkg-deb --info "$deb" >/dev/null
+          cp "$deb" "IRP-LinuxDaemon-${RELEASE_TAG}.deb"
+
+      - name: Publish Linux daemon asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: IRP-LinuxDaemon
+          path: IRP-LinuxDaemon-${{ needs.prepare.outputs.release_tag }}.deb
           if-no-files-found: error
 
   macos:
@@ -342,7 +326,7 @@ jobs:
 
   publish:
     name: Create GitHub Release
-    needs: [prepare, android, linux, macos, windows, ios-source]
+    needs: [prepare, linux, macos, windows, ios-source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -3,12 +3,12 @@
   "name": "Cross-Platform Distribution & GitHub Releases",
   "releaseTagPattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
   "assets": [
-    { "platform": "android", "filename": "IRP-Android-debug-{tag}.apk", "kind": "apk" },
     { "platform": "linux", "filename": "IRP-Linux-{tag}.tar.gz", "kind": "tarball" },
+    { "platform": "linux-daemon", "filename": "IRP-LinuxDaemon-{tag}.deb", "kind": "deb" },
     { "platform": "macos", "filename": "IRP-macOS-{tag}.tar.gz", "kind": "tarball" },
     { "platform": "windows", "filename": "IRP-Windows-{tag}.zip", "kind": "zip" },
     { "platform": "ios", "filename": "IRP-iOS-source-{tag}.zip", "kind": "source" }
   ],
-  "forbidden": ["*.ipa"],
+  "forbidden": ["*.ipa", "*.apk"],
   "checksums": "SHA256SUMS.txt"
 }
