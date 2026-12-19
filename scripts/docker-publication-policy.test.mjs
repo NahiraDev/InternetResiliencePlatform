@@ -74,14 +74,14 @@ test('policy is enforced before pushing; provenance, SBOM, signing and digest re
     .split('      - name: Scan published image by immutable digest (fail-closed)\n')[1]
     .split('\n      - name:')[0];
   const report = workflow
-    .split('      - name: Report Trivy findings\n')[1]
+    .split('      - name: List HIGH/CRITICAL findings in the log\n')[1]
     .split('\n      - name:')[0];
 
   assert.match(scan, /--exit-code 1/);
   assert.doesNotMatch(scan, /continue-on-error:/);
   assert.match(report, /if: always\(\)/);
   assert.match(report, /continue-on-error: true/);
-  assert.match(report, /Trivy report rendering failed/);
+  assert.match(report, /No Trivy report was produced/);
 });
 
 function verifySource({ local = sha, main = sha, gated = sha } = {}) {
