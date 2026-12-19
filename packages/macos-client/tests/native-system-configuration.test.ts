@@ -1,24 +1,36 @@
 import { describe, expect, it } from 'vitest';
-import { openSystemConfiguration } from '../src/native/system-configuration.js';
+import {
+  CORE_FOUNDATION_METHODS,
+  SYSTEM_CONFIGURATION_METHODS,
+  discoverInterfaces,
+  openCoreFoundation,
+  openSystemConfiguration,
+  parseInterfaceArray,
+} from '../src/native/system-configuration.js';
 import type { FfiNapiModule } from '../src/native/ffi.js';
+
+const mockFfi = () => {
+  const opened: Array<{ path: string; mode: number | undefined }> = [];
+  const bound: Array<{ library: unknown; table: Record<string, [string, string[]]> }> = [];
+  class DynamicLibrary {
+    constructor(path: string, mode?: number) {
+      opened.push({ path, mode });
+    }
+    static readonly FLAGS = { RTLD_NOW: 2 };
+  }
+  const ffi = {
+    DynamicLibrary,
+    Library: (library: unknown, table: Record<string, [string, string[]]>) => {
+      bound.push({ library, table });
+      return { bound: true };
+    },
+  } as unknown as FfiNapiModule;
+  return { ffi, opened, bound, DynamicLibrary };
+};
 
 describe('SystemConfiguration native loading', () => {
   it('opens the exact extensionless framework binary instead of appending .dylib', () => {
-    const opened: Array<{ path: string; mode: number | undefined }> = [];
-    class DynamicLibrary {
-      constructor(path: string, mode?: number) {
-        opened.push({ path, mode });
-      }
-      static readonly FLAGS = { RTLD_NOW: 2 };
-    }
-    let bound: unknown;
-    const ffi = {
-      DynamicLibrary,
-      Library: (library: unknown, methods: Record<string, [string, string[]]>) => {
-        bound = { library, methods };
-        return { bound: true };
-      },
-    } as unknown as FfiNapiModule;
+    const { ffi, opened, bound, DynamicLibrary } = mockFfi();
 
     expect(openSystemConfiguration(ffi)).toEqual({ bound: true });
     expect(opened).toEqual([
@@ -27,6 +39,164 @@ describe('SystemConfiguration native loading', () => {
         mode: 2,
       },
     ]);
-    expect(bound).toMatchObject({ library: expect.any(DynamicLibrary) });
+    expect(bound[0]?.library).toBeInstanceOf(DynamicLibrary);
+    expect(bound[0]?.table).toBe(SYSTEM_CONFIGURATION_METHODS);
+  });
+
+  it('opens CoreFoundation with the extensionless framework binary', () => {
+    const { ffi, opened, bound, DynamicLibrary } = mockFfi();
+
+    expect(openCoreFoundation(ffi)).toEqual({ bound: true });
+    expect(opened).toEqual([
+      { path: '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation', mode: 2 },
+    ]);
+    expect(bound[0]?.library).toBeInstanceOf(DynamicLibrary);
+    expect(bound[0]?.table).toBe(CORE_FOUNDATION_METHODS);
+  });
+});
+
+describe('SystemConfiguration binding tables', () => {
+  // Symbols verified against the public macOS SystemConfiguration API.
+  const VERIFIED_SC_SYMBOLS = new Set([
+    'SCNetworkInterfaceCopyAll',
+    'SCNetworkInterfaceGetBSDName',
+    'SCNetworkInterfaceGetInterfaceType',
+    'SCNetworkReachabilityCreateWithName',
+    'SCNetworkReachabilitySetCallback',
+    'SCNetworkReachabilityScheduleWithRunLoop',
+    'SCDynamicStoreCreate',
+    'SCDynamicStoreCopyValue',
+  ]);
+
+  it('binds the real enumeration API and never the nonexistent symbols', () => {
+    expect(SYSTEM_CONFIGURATION_METHODS.SCNetworkInterfaceCopyAll).toEqual(['pointer', []]);
+    // Regression guard: SystemConfiguration does not export
+    // SCNetworkInterfaceGetAllInterfaces. ffi-napi dlsyms every declared
+    // symbol under RTLD_NOW, so binding that name failed the whole Library
+    // and made every subsystem report unavailable (the macOS CI native
+    // command surface failure).
+    expect(SYSTEM_CONFIGURATION_METHODS.SCNetworkInterfaceGetAllInterfaces).toBeUndefined();
+    // The table only carries symbols the client calls;
+    // SCNetworkInterfaceGetConfiguration is not used and not bound.
+    expect(SYSTEM_CONFIGURATION_METHODS.SCNetworkInterfaceGetConfiguration).toBeUndefined();
+  });
+
+  it('only binds verified symbols so one bad dlsym name cannot fail the binding', () => {
+    for (const name of Object.keys(SYSTEM_CONFIGURATION_METHODS)) {
+      expect(VERIFIED_SC_SYMBOLS.has(name), `unverified symbol bound: ${name}`).toBe(true);
+    }
+  });
+
+  it('declares the CoreFoundation array helpers with real signatures', () => {
+    expect(CORE_FOUNDATION_METHODS).toEqual({
+      CFArrayGetCount: ['long', ['pointer']],
+      CFArrayGetValueAtIndex: ['pointer', ['pointer', 'long']],
+      CFRelease: ['void', ['pointer']],
+    });
+  });
+});
+
+describe('parseInterfaceArray', () => {
+  const scBindings = {
+    SCNetworkInterfaceGetBSDName: (item: unknown) =>
+      item !== null && typeof item === 'object' ? (item as Record<string, unknown>).bsd : null,
+    SCNetworkInterfaceGetInterfaceType: (item: unknown) =>
+      item !== null && typeof item === 'object' ? (item as Record<string, unknown>).type : null,
+  };
+
+  const cfBindingsFor = (items: unknown[], released: unknown[], count: unknown) => ({
+    CFArrayGetCount: () => count,
+    CFArrayGetValueAtIndex: (_array: unknown, index: number) => items[index],
+    CFRelease: (value: unknown) => {
+      released.push(value);
+    },
+  });
+
+  it('builds one honest record per array item and releases the +1 array', () => {
+    const released: unknown[] = [];
+    const items: unknown[] = [
+      { bsd: 'en0', type: 'IEEE8021' },
+      { bsd: 'lo0', type: 'lo' },
+    ];
+    const arrayRef = { tag: 'cf-array' };
+
+    const result = parseInterfaceArray(
+      scBindings,
+      cfBindingsFor(items, released, items.length),
+      arrayRef,
+    );
+
+    expect(result).toEqual([
+      { bsdName: 'en0', interfaceType: 'IEEE8021', ipv4Addresses: [], ipv6Addresses: [] },
+      { bsdName: 'lo0', interfaceType: 'lo', ipv4Addresses: [], ipv6Addresses: [] },
+    ]);
+    expect(released).toEqual([arrayRef]);
+  });
+
+  it('skips null items and items without a usable BSD name, keeping the rest honest', () => {
+    const released: unknown[] = [];
+    const items: unknown[] = [
+      null,
+      { bsd: '', type: 'x' },
+      { bsd: null, type: 'y' },
+      { bsd: 'en1', type: 'IEEE8021' },
+      { bsd: 'en2' },
+    ];
+    const arrayRef = { tag: 'cf-array' };
+
+    const result = parseInterfaceArray(
+      scBindings,
+      cfBindingsFor(items, released, items.length),
+      arrayRef,
+    );
+
+    expect(result).toEqual([
+      { bsdName: 'en1', interfaceType: 'IEEE8021', ipv4Addresses: [], ipv6Addresses: [] },
+      { bsdName: 'en2', interfaceType: '', ipv4Addresses: [], ipv6Addresses: [] },
+    ]);
+    expect(released).toEqual([arrayRef]);
+  });
+
+  it('returns an empty list for an empty or invalid count and still releases the array', () => {
+    for (const count of [0, -1, Number.NaN, 'not-a-number']) {
+      const released: unknown[] = [];
+      const arrayRef = { tag: 'cf-array' };
+      const result = parseInterfaceArray(scBindings, cfBindingsFor([], released, count), arrayRef);
+      expect(result).toEqual([]);
+      expect(released).toEqual([arrayRef]);
+    }
+  });
+
+  it('propagates a getter failure but still releases the array', () => {
+    const released: unknown[] = [];
+    const throwingSc = {
+      SCNetworkInterfaceGetBSDName: () => {
+        throw new Error('dlsym failure');
+      },
+      SCNetworkInterfaceGetInterfaceType: () => null,
+    };
+    const arrayRef = { tag: 'cf-array' };
+
+    expect(() =>
+      parseInterfaceArray(throwingSc, cfBindingsFor([{ bsd: 'en0' }], released, 1), arrayRef),
+    ).toThrow('dlsym failure');
+    expect(released).toEqual([arrayRef]);
+  });
+});
+
+describe('discoverInterfaces without a usable native macOS stack', () => {
+  it('reports unavailable instead of fabricating interfaces where the frameworks cannot load', async () => {
+    const result = await discoverInterfaces();
+    expect(Array.isArray(result.interfaces)).toBe(true);
+    if (process.platform !== 'darwin') {
+      // Linux/Windows hosts can never dlopen the macOS frameworks: the honest
+      // result is unavailable with an error, never fabricated records.
+      expect(result.interfaces).toEqual([]);
+      expect(result.available).toBe(false);
+      expect(result.error).toBeTruthy();
+    } else {
+      // On the macOS runner the bindings must load after the symbol fix.
+      expect(result.available).toBe(true);
+    }
   });
 });
