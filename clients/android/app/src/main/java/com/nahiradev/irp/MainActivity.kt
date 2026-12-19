@@ -47,8 +47,17 @@ class MainActivity : ComponentActivity() {
         // The Control Plane base URL is configured via res/values/strings.xml (or
         // build config). It is required: HttpControlPlaneClient.create fails fast
         // with a clear error when blank, so the app never silently connects to
-        // localhost.
+        // localhost. An unconfigured build must still launch and show local
+        // diagnostics instead of crashing in onCreate.
         val baseUrl = resources.getString(R.string.irp_control_plane_base_url).trim()
+        if (baseUrl.isBlank()) {
+            setContent {
+                IrpTheme {
+                    ConfigurationRequiredScreen(diagnostics = diagnostics)
+                }
+            }
+            return
+        }
         val client = HttpControlPlaneClient.create(this, tokenStore, baseUrl)
         val session = ClientSession(
             client,
@@ -67,6 +76,98 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+/**
+ * Shown when no control-plane URL is configured (e.g. a debug build). The app
+ * stays usable for local network diagnostics instead of crashing on startup;
+ * sign-in and enrollment require a configured endpoint.
+ */
+@Composable
+fun ConfigurationRequiredScreen(
+    diagnostics: AndroidNetworkDiagnosticsAdapter,
+) {
+    var snapshot by remember { mutableStateOf<NetworkSnapshot?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun captureSnapshot() {
+        loadingSnapshot(diagnostics) { snap, failure ->
+            snapshot = snap
+            error = failure
+        }
+    }
+
+    LaunchedEffect(Unit) { captureSnapshot() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SectionTitle("Client")
+
+        IrpCard {
+            EmptyState(
+                title = "Not configured",
+                message = "Set the IRP control plane URL (irp_control_plane_base_url) to sign in and enroll this device.",
+            )
+        }
+
+        snapshot?.let { snap ->
+            SectionTitle("Network")
+            IrpCard {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CheckRow(
+                        name = "Connection",
+                        status = connectionPresentation(snap.connection),
+                    )
+                    CheckRow(
+                        name = "Default route",
+                        status = checkPresentation(
+                            snap.defaultRouteAvailable,
+                            "Available",
+                            "Missing",
+                            StatusTone.DANGER,
+                        ),
+                    )
+                    CheckRow(
+                        name = "DNS reachable",
+                        status = checkPresentation(
+                            snap.dnsReachable,
+                            "Reachable",
+                            "Unreachable",
+                            StatusTone.DANGER,
+                        ),
+                    )
+                    if (snap.interfaceCount > 0) {
+                        KeyValueRow("Interfaces", formatCount(snap.interfaceCount))
+                    }
+                }
+            }
+        }
+
+        error?.let { msg ->
+            ErrorBanner(
+                message = msg,
+                onRetry = { captureSnapshot() },
+                onDismiss = { error = null },
+            )
+        }
+    }
+}
+
+/** Shared snapshot read for the diagnostics screens; never throws to the UI. */
+private fun loadingSnapshot(
+    diagnostics: AndroidNetworkDiagnosticsAdapter,
+    onResult: (NetworkSnapshot?, String?) -> Unit,
+) {
+    runCatching { diagnostics.snapshot() }
+        .onSuccess { onResult(it, null) }
+        .onFailure { onResult(null, it.message ?: "Android could not read the network state.") }
 }
 
 @Composable

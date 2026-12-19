@@ -8,7 +8,7 @@
  * - the release tag must be an exact semantic `vX.Y.Z` tag;
  * - every supported platform must contribute exactly one asset, named exactly
  *   as the contract requires for that tag (no near-miss versions such as
- *   `IRP-Android-debug-v1.2.3-extra.apk`);
+ *   `IRP-LinuxDaemon-v1.2.3-extra.deb`);
  * - assets must be non-empty regular files;
  * - `SHA256SUMS.txt` must exist, must cover exactly the published assets, and
  *   every recorded digest must match the asset contents;
