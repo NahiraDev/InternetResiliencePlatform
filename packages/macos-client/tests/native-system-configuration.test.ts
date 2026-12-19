@@ -204,6 +204,8 @@ describe('interface enumeration child script', () => {
     expect(script).toContain('parseInterfaceArray');
     expect(script).toContain('SCNetworkInterfaceGetBSDName');
     // Failure diagnostics depend on these markers.
+    expect(script).toContain('phase:child-started');
+    expect(script).toContain('phase:ffi-imported');
     expect(script).toContain('phase:systemconfiguration-opened');
     expect(script).toContain('phase:corefoundation-opened');
     expect(script).toContain('phase:copyall-returned');
@@ -225,7 +227,12 @@ describe('discoverInterfaces without a usable native macOS stack', () => {
       expect(result.error).toBeTruthy();
     } else {
       // On the macOS runner the bindings must load after the symbol fix.
-      expect(result.available).toBe(true);
+      // The error text is part of the assertion so a runner failure carries
+      // its own child-process diagnostics (phase markers, signals, messages).
+      expect(
+        result.available,
+        `discoverInterfaces must enumerate on darwin; error: ${result.error ?? '(none)'}`,
+      ).toBe(true);
     }
   });
 });

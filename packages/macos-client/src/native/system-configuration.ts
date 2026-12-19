@@ -218,12 +218,14 @@ export function parseInterfaceArray(
  */
 export function buildInterfaceEnumerationScript(ffiPath: string): string {
   return [
-    `const ffiModule = await import(${JSON.stringify(ffiPath)});`,
-    `const ffi = ffiModule.default ?? ffiModule;`,
     `const mark = (message) => process.stderr.write(message + '\\n');`,
+    `mark('phase:child-started');`,
     `const parseInterfaceArray = (${parseInterfaceArray.toString()});`,
     `let result;`,
     `try {`,
+    `  const ffiModule = await import(${JSON.stringify(ffiPath)});`,
+    `  const ffi = ffiModule.default ?? ffiModule;`,
+    `  mark('phase:ffi-imported');`,
     `  const scBindings = ffi.Library(new ffi.DynamicLibrary(${JSON.stringify(SYSTEM_CONFIGURATION_LIBRARY)}, ffi.DynamicLibrary.FLAGS.RTLD_NOW), ${JSON.stringify(SYSTEM_CONFIGURATION_METHODS)});`,
     `  mark('phase:systemconfiguration-opened');`,
     `  const cfBindings = ffi.Library(new ffi.DynamicLibrary(${JSON.stringify(CORE_FOUNDATION_LIBRARY)}, ffi.DynamicLibrary.FLAGS.RTLD_NOW), ${JSON.stringify(CORE_FOUNDATION_METHODS)});`,
@@ -300,8 +302,17 @@ async function runInterfaceEnumerationChild(): Promise<InterfaceEnumerationOutco
     available: false,
     error,
   });
+  let ffiPath: string;
   try {
-    const ffiPath = createRequire(import.meta.url).resolve('ffi-napi');
+    ffiPath = createRequire(import.meta.url).resolve('ffi-napi');
+  } catch (error) {
+    return blocked(
+      `ffi-napi path resolution failed for the enumeration child: ${String(
+        error instanceof Error ? error.message : error,
+      )}`,
+    );
+  }
+  try {
     const { stdout } = await execFileAsync(
       process.execPath,
       ['--input-type=module', '-e', buildInterfaceEnumerationScript(ffiPath)],
@@ -309,7 +320,9 @@ async function runInterfaceEnumerationChild(): Promise<InterfaceEnumerationOutco
     );
     const parsed = parseChildResult(stdout);
     if (!parsed) {
-      return blocked('interface enumeration child returned an unreadable result');
+      return blocked(
+        `interface enumeration child returned an unreadable result: ${stdout.slice(0, 300)}`,
+      );
     }
     if (!parsed.ok) {
       return blocked(`interface enumeration child failed: ${parsed.error}`);
