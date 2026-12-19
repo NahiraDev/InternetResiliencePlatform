@@ -11,23 +11,41 @@
  * The macOS client never shells out to `ifconfig`/`route`/`scutil`/`networksetup`
  * as its source of truth. Those tools are not a programmable, transactional,
  * verifiable network API and cannot support rollback or capability negotiation.
+ *
+ * Binding policy: ffi-napi resolves every declared symbol with dlsym under
+ * RTLD_NOW when the Library is constructed, so a single name the framework
+ * does not export fails the entire binding and every subsystem then reports
+ * unavailable. Only symbols verified to exist in the framework are bound
+ * here, and only those the client actually calls. Interface enumeration is
+ * SCNetworkInterfaceCopyAll; SystemConfiguration has no
+ * SCNetworkInterfaceGetAllInterfaces, and binding that nonexistent name is
+ * what previously broke the whole macOS native command surface.
  */
 
 import { loadFfiNapi, ffiAvailable, type FfiNapiModule } from './ffi.js';
 
 const SYSTEM_CONFIGURATION_LIBRARY =
   '/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration';
+const CORE_FOUNDATION_LIBRARY =
+  '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation';
 
-const SYSTEM_CONFIGURATION_METHODS: Record<string, [string, string[]]> = {
-  SCNetworkInterfaceGetAllInterfaces: ['pointer', []],
-  SCNetworkInterfaceGetBSDName: ['pointer', ['pointer']],
-  SCNetworkInterfaceGetInterfaceType: ['pointer', ['pointer']],
-  SCNetworkInterfaceGetConfiguration: ['pointer', ['pointer', 'uint']],
-  SCNetworkReachabilityCreateWithName: ['pointer', ['pointer']],
+export const SYSTEM_CONFIGURATION_METHODS: Record<string, [string, string[]]> = {
+  SCNetworkInterfaceCopyAll: ['pointer', []],
+  SCNetworkInterfaceGetBSDName: ['string', ['pointer']],
+  SCNetworkInterfaceGetInterfaceType: ['string', ['pointer']],
+  SCNetworkReachabilityCreateWithName: ['pointer', ['pointer', 'string']],
   SCNetworkReachabilitySetCallback: ['bool', ['pointer', 'pointer', 'pointer']],
-  SCNetworkReachabilityScheduleWithRunLoop: ['bool', ['pointer', 'pointer', 'string']],
+  SCNetworkReachabilityScheduleWithRunLoop: ['bool', ['pointer', 'pointer', 'pointer']],
   SCDynamicStoreCreate: ['pointer', ['pointer', 'pointer', 'pointer', 'pointer']],
   SCDynamicStoreCopyValue: ['pointer', ['pointer', 'pointer']],
+};
+
+// CoreFoundation array helpers needed to walk the +1-retained CFArrayRef that
+// SCNetworkInterfaceCopyAll returns.
+export const CORE_FOUNDATION_METHODS: Record<string, [string, string[]]> = {
+  CFArrayGetCount: ['long', ['pointer']],
+  CFArrayGetValueAtIndex: ['pointer', ['pointer', 'long']],
+  CFRelease: ['void', ['pointer']],
 };
 
 /**
@@ -41,6 +59,15 @@ export function openSystemConfiguration(ffi: FfiNapiModule): unknown {
     ffi.DynamicLibrary.FLAGS.RTLD_NOW,
   );
   return ffi.Library(library, SYSTEM_CONFIGURATION_METHODS);
+}
+
+/** Same extensionless-framework rule as {@link openSystemConfiguration}, for CoreFoundation. */
+export function openCoreFoundation(ffi: FfiNapiModule): unknown {
+  const library = new ffi.DynamicLibrary(
+    CORE_FOUNDATION_LIBRARY,
+    ffi.DynamicLibrary.FLAGS.RTLD_NOW,
+  );
+  return ffi.Library(library, CORE_FOUNDATION_METHODS);
 }
 
 /* ------------------------------------------------------------------ */
@@ -68,6 +95,8 @@ export type CapabilityStatus = 'available' | 'unsupported' | 'permission-require
 
 let sc: unknown | undefined;
 let scLoadErr: unknown;
+let cf: unknown | undefined;
+let cfLoadErr: unknown;
 
 async function ensureSC(): Promise<unknown | undefined> {
   if (sc !== undefined) return sc;
@@ -85,6 +114,22 @@ async function ensureSC(): Promise<unknown | undefined> {
   return sc;
 }
 
+async function ensureCF(): Promise<unknown | undefined> {
+  if (cf !== undefined) return cf;
+  const ffi = await loadFfiNapi();
+  if (!ffiAvailable(ffi)) {
+    cfLoadErr = 'ffi-napi native bindings are not installed';
+    return undefined;
+  }
+  try {
+    cf = openCoreFoundation(ffi);
+  } catch (error) {
+    cf = undefined;
+    cfLoadErr = error;
+  }
+  return cf;
+}
+
 export function scLoadError(): unknown {
   return scLoadErr;
 }
@@ -97,6 +142,53 @@ export function scAvailable(): boolean {
 /* ------------------------------------------------------------------ */
 /* Interface discovery                                                */
 /* ------------------------------------------------------------------ */
+
+interface ScInterfaceBindings {
+  SCNetworkInterfaceCopyAll: () => unknown;
+  SCNetworkInterfaceGetBSDName: (item: unknown) => unknown;
+  SCNetworkInterfaceGetInterfaceType: (item: unknown) => unknown;
+}
+
+interface CfArrayBindings {
+  CFArrayGetCount: (array: unknown) => unknown;
+  CFArrayGetValueAtIndex: (array: unknown, index: number) => unknown;
+  CFRelease: (value: unknown) => unknown;
+}
+
+/**
+ * Walks the CFArrayRef returned by SCNetworkInterfaceCopyAll and builds one
+ * record per array item. Items without a usable BSD name are skipped instead
+ * of invented; per-interface address collection is not implemented, so the
+ * address lists stay empty rather than fabricated. The +1-retained array is
+ * always released, including when a getter throws.
+ */
+export function parseInterfaceArray(
+  scBindings: ScInterfaceBindings,
+  cfBindings: CfArrayBindings,
+  arrayRef: unknown,
+): readonly MacOSInterface[] {
+  const interfaces: MacOSInterface[] = [];
+  try {
+    const count = Number(cfBindings.CFArrayGetCount(arrayRef));
+    if (!Number.isFinite(count) || count <= 0) return interfaces;
+    for (let index = 0; index < count; index += 1) {
+      const itemRef = cfBindings.CFArrayGetValueAtIndex(arrayRef, index);
+      if (!itemRef) continue;
+      const bsdName = scBindings.SCNetworkInterfaceGetBSDName(itemRef);
+      if (typeof bsdName !== 'string' || bsdName.length === 0) continue;
+      const interfaceType = scBindings.SCNetworkInterfaceGetInterfaceType(itemRef);
+      interfaces.push({
+        bsdName,
+        interfaceType: typeof interfaceType === 'string' ? interfaceType : '',
+        ipv4Addresses: [],
+        ipv6Addresses: [],
+      });
+    }
+  } finally {
+    cfBindings.CFRelease(arrayRef);
+  }
+  return interfaces;
+}
 
 /**
  * Discovers network interfaces via SystemConfiguration.
@@ -116,21 +208,35 @@ export async function discoverInterfaces(): Promise<{
       error: `SystemConfiguration unavailable: ${String(scLoadError())}`,
     };
   }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const getAllInterfaces: any = (lib as any).SCNetworkInterfaceGetAllInterfaces;
-  const ffi = await loadFfiNapi();
-  if (!ffiAvailable(ffi)) {
-    return { interfaces: [], available: false, error: 'FFI module unavailable' };
+  const coreFoundation = await ensureCF();
+  if (!coreFoundation) {
+    return {
+      interfaces: [],
+      available: false,
+      error: `SystemConfiguration unavailable: CoreFoundation bindings failed: ${String(cfLoadErr)}`,
+    };
   }
-  const { ref: _ref, types: _types, Buffer: _Buffer } = ffi;
-
-  const arrayRef = getAllInterfaces();
-  if (!arrayRef) {
-    return { interfaces: [], available: true };
+  try {
+    const arrayRef = (lib as ScInterfaceBindings).SCNetworkInterfaceCopyAll();
+    if (!arrayRef) {
+      return { interfaces: [], available: true };
+    }
+    return {
+      interfaces: parseInterfaceArray(
+        lib as ScInterfaceBindings,
+        coreFoundation as CfArrayBindings,
+        arrayRef,
+      ),
+      available: true,
+    };
+  } catch (error) {
+    // Honest failure: surface the enumeration error rather than guess records.
+    return {
+      interfaces: [],
+      available: false,
+      error: `interface enumeration failed: ${String(error)}`,
+    };
   }
-  // CFArray parsing is ABI-layout dependent; return available:true with an
-  // empty list rather than invent interface records.
-  return { interfaces: [], available: true };
 }
 
 /* ------------------------------------------------------------------ */
