@@ -18,7 +18,10 @@
         "daemon uplink failover in a disposable network namespace returns to the preferred uplink only after opt-in failback stability gates pass",
         "daemon uplink failover in a disposable network namespace rolls back a default-route change that was applied but never verified when the process died",
         "daemon uplink failover in a disposable network namespace does not touch a default route it did not install, and says why",
-        "daemon uplink failover in a disposable network namespace adds no route when an uplink loses its link, because the kernel already moved the traffic"
+        "daemon uplink failover in a disposable network namespace adds no route when an uplink loses its link, because the kernel already moved the traffic",
+        "daemon IPv6 uplink failover in a disposable network namespace moves the IPv6 default route to the working uplink when the preferred one loses upstream",
+        "daemon IPv6 uplink failover in a disposable network namespace rolls back an unverifiable IPv6 default-route change and keeps cycling",
+        "daemon IPv6 uplink failover in a disposable network namespace returns to the preferred IPv6 uplink only after opt-in failback stability gates pass"
       ]
     },
     { "file": "packages/resilience-runtime/tests/gateway-operator-revert.test.ts", "minTests": 22 },

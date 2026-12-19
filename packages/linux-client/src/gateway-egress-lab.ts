@@ -53,6 +53,13 @@ export interface GatewayEgressLabSupport {
 }
 
 export interface GatewayEgressLabOptions {
+  /**
+   * Address family of the dual-uplink lab topology. Defaults to `ipv4`, preserving the existing
+   * gateway and local-failover lab. `ipv6` builds two IPv6 veth uplinks and a single IPv6 target
+   * that lives behind the peer; it is intended for the `dualUplink` + `uplinksOnly` local IPv6
+   * failover scenarios.
+   */
+  readonly addressFamily?: 'ipv4' | 'ipv6';
   /** Tunnel interface in the client namespace. */
   readonly tunnelInterface?: string;
   /** Tunnel interface in the peer namespace. */
@@ -107,6 +114,8 @@ export interface GatewayEgressUplink {
   readonly interfaceName: string;
   readonly nextHop: string;
   readonly metric: number;
+  /** Address family of the uplink addresses and default route. */
+  readonly family?: 'ipv4' | 'ipv6';
 }
 
 export interface GatewayEgressLab {
@@ -176,6 +185,15 @@ const SECOND_UPLINK = {
 };
 /** The endpoint address used with two uplinks: on neither uplink's own subnet. */
 const REMOTE_ENDPOINT = '203.0.113.10';
+const SECOND_UPLINK_IPV6 = {
+  client: 'irpu2',
+  peer: 'irpu3',
+  clientAddress: '2001:db8:2001::1',
+  peerAddress: '2001:db8:2001::2',
+};
+const REMOTE_ENDPOINT_IPV6 = '2001:db8:203::10';
+const DEFAULT_CLIENT_UNDERLAY_IPV6 = '2001:db8:2000::1';
+const DEFAULT_PEER_UNDERLAY_IPV6 = '2001:db8:2000::2';
 
 /**
  * Listener that records the remote address of every accepted connection and echoes
@@ -316,16 +334,29 @@ export async function detectGatewayEgressLabSupport(
 export async function createGatewayEgressLab(
   options: GatewayEgressLabOptions = {},
 ): Promise<GatewayEgressLab> {
+  const addressFamily = options.addressFamily ?? 'ipv4';
+  if (addressFamily === 'ipv6' && (!options.dualUplink || !options.uplinksOnly)) {
+    throw new Error(
+      'the IPv6 lab topology is supported only for dualUplink + uplinksOnly scenarios',
+    );
+  }
+  const ipFamilyArgs = addressFamily === 'ipv6' ? ['-6'] : [];
+  const clientUnderlayAddressDefault =
+    addressFamily === 'ipv6' ? DEFAULT_CLIENT_UNDERLAY_IPV6 : DEFAULT_CLIENT_UNDERLAY;
+  const peerUnderlayAddressDefault =
+    addressFamily === 'ipv6' ? DEFAULT_PEER_UNDERLAY_IPV6 : DEFAULT_PEER_UNDERLAY;
+  const secondUplink = addressFamily === 'ipv6' ? SECOND_UPLINK_IPV6 : SECOND_UPLINK;
+  const remoteEndpoint = addressFamily === 'ipv6' ? REMOTE_ENDPOINT_IPV6 : REMOTE_ENDPOINT;
   const tunnelInterface = options.tunnelInterface ?? DEFAULT_TUNNEL_INTERFACE;
   const peerTunnelInterface = options.peerTunnelInterface ?? DEFAULT_PEER_TUNNEL_INTERFACE;
   const underlayInterface = options.underlayInterface ?? DEFAULT_UNDERLAY_INTERFACE;
   const peerUnderlayInterface = options.peerUnderlayInterface ?? DEFAULT_PEER_UNDERLAY_INTERFACE;
-  const clientUnderlayAddress = options.clientUnderlayAddress ?? DEFAULT_CLIENT_UNDERLAY;
-  const peerUnderlayAddress = options.peerUnderlayAddress ?? DEFAULT_PEER_UNDERLAY;
+  const clientUnderlayAddress = options.clientUnderlayAddress ?? clientUnderlayAddressDefault;
+  const peerUnderlayAddress = options.peerUnderlayAddress ?? peerUnderlayAddressDefault;
   const clientTunnelAddress = options.clientTunnelAddress ?? DEFAULT_CLIENT_TUNNEL;
   const peerTunnelAddress = options.peerTunnelAddress ?? DEFAULT_PEER_TUNNEL;
   const destination =
-    options.destination ?? (options.uplinksOnly ? REMOTE_ENDPOINT : DEFAULT_DESTINATION);
+    options.destination ?? (options.uplinksOnly ? remoteEndpoint : DEFAULT_DESTINATION);
   const destinationPort = options.destinationPort ?? DEFAULT_DESTINATION_PORT;
   const allowedDestinationCidr = options.allowedDestinationCidr ?? DEFAULT_ALLOWED_CIDR;
   const peerPort = options.peerPort ?? DEFAULT_PEER_PORT;
@@ -364,7 +395,7 @@ export async function createGatewayEgressLab(
     peerProcess = undefined;
     await quietly('ip', ['link', 'del', 'dev', tunnelInterface]);
     await quietly('ip', ['link', 'del', 'dev', underlayInterface]);
-    await quietly('ip', ['link', 'del', 'dev', SECOND_UPLINK.client]);
+    await quietly('ip', ['link', 'del', 'dev', secondUplink.client]);
     // A daemon that applied its kill switch leaves the table behind by design; the lab owns this
     // namespace, so it must not outlive the lab and block the next scenario's traffic.
     await quietly('nft', ['delete', 'table', 'inet', 'irp_killswitch']);
@@ -402,9 +433,26 @@ export async function createGatewayEgressLab(
     await new Promise((resolve) => setTimeout(resolve, 300));
     if (!peerProcess.pid) throw new Error('the peer namespace process has no pid');
     await run('ip', ['link', 'set', peerUnderlayInterface, 'netns', String(peerProcess.pid)]);
-    await run('ip', ['addr', 'add', `${clientUnderlayAddress}/24`, 'dev', underlayInterface]);
+    await run('ip', [
+      ...ipFamilyArgs,
+      'addr',
+      'add',
+      `${clientUnderlayAddress}/${addressFamily === 'ipv6' ? '64' : '24'}`,
+      'dev',
+      underlayInterface,
+      ...(addressFamily === 'ipv6' ? ['nodad'] : []),
+    ]);
     await run('ip', ['link', 'set', underlayInterface, 'up']);
-    await peer(['ip', 'addr', 'add', `${peerUnderlayAddress}/24`, 'dev', peerUnderlayInterface]);
+    await peer([
+      'ip',
+      ...ipFamilyArgs,
+      'addr',
+      'add',
+      `${peerUnderlayAddress}/${addressFamily === 'ipv6' ? '64' : '24'}`,
+      'dev',
+      peerUnderlayInterface,
+      ...(addressFamily === 'ipv6' ? ['nodad'] : []),
+    ]);
     await peer(['ip', 'link', 'set', peerUnderlayInterface, 'up']);
     await peer(['ip', 'link', 'set', 'lo', 'up']);
 
@@ -413,38 +461,62 @@ export async function createGatewayEgressLab(
       await run('ip', [
         'link',
         'add',
-        SECOND_UPLINK.client,
+        secondUplink.client,
         'type',
         'veth',
         'peer',
         'name',
-        SECOND_UPLINK.peer,
+        secondUplink.peer,
       ]);
-      await run('ip', ['link', 'set', SECOND_UPLINK.peer, 'netns', String(peerProcess.pid)]);
+      await run('ip', ['link', 'set', secondUplink.peer, 'netns', String(peerProcess.pid)]);
       await run('ip', [
+        ...ipFamilyArgs,
         'addr',
         'add',
-        `${SECOND_UPLINK.clientAddress}/24`,
+        `${secondUplink.clientAddress}/${addressFamily === 'ipv6' ? '64' : '24'}`,
         'dev',
-        SECOND_UPLINK.client,
+        secondUplink.client,
+        ...(addressFamily === 'ipv6' ? ['nodad'] : []),
       ]);
-      await run('ip', ['link', 'set', SECOND_UPLINK.client, 'up']);
+      await run('ip', ['link', 'set', secondUplink.client, 'up']);
       await peer([
         'ip',
+        ...ipFamilyArgs,
         'addr',
         'add',
-        `${SECOND_UPLINK.peerAddress}/24`,
+        `${secondUplink.peerAddress}/${addressFamily === 'ipv6' ? '64' : '24'}`,
         'dev',
-        SECOND_UPLINK.peer,
+        secondUplink.peer,
+        ...(addressFamily === 'ipv6' ? ['nodad'] : []),
       ]);
-      await peer(['ip', 'link', 'set', SECOND_UPLINK.peer, 'up']);
-      await peer(['ip', 'addr', 'add', `${REMOTE_ENDPOINT}/32`, 'dev', 'lo']);
+      await peer(['ip', 'link', 'set', secondUplink.peer, 'up']);
+      await peer([
+        'ip',
+        ...ipFamilyArgs,
+        'addr',
+        'add',
+        `${remoteEndpoint}/${addressFamily === 'ipv6' ? '128' : '32'}`,
+        'dev',
+        'lo',
+        ...(addressFamily === 'ipv6' ? ['nodad'] : []),
+      ]);
       uplinks.push(
-        { interfaceName: underlayInterface, nextHop: peerUnderlayAddress, metric: 100 },
-        { interfaceName: SECOND_UPLINK.client, nextHop: SECOND_UPLINK.peerAddress, metric: 200 },
+        {
+          interfaceName: underlayInterface,
+          nextHop: peerUnderlayAddress,
+          metric: 100,
+          family: addressFamily,
+        },
+        {
+          interfaceName: secondUplink.client,
+          nextHop: secondUplink.peerAddress,
+          metric: 200,
+          family: addressFamily,
+        },
       );
       for (const uplink of uplinks)
         await run('ip', [
+          ...ipFamilyArgs,
           'route',
           'add',
           'default',
@@ -457,7 +529,7 @@ export async function createGatewayEgressLab(
         ]);
     }
     const peerInterfaceFor = (name: string) =>
-      name === SECOND_UPLINK.client ? SECOND_UPLINK.peer : peerUnderlayInterface;
+      name === secondUplink.client ? secondUplink.peer : peerUnderlayInterface;
     const failUpstream = async (interfaceName: string): Promise<void> => {
       await peer(['nft', 'add', 'table', 'inet', 'irplab']);
       await peer([
@@ -529,7 +601,15 @@ export async function createGatewayEgressLab(
       // The gateway peer: a real WireGuard interface that accepts the client's tunnel address.
       // The client interface itself is owned by the production provider and is therefore not
       // created here — the provider creates it, configures it and removes it again.
-      await peer(['ip', 'link', 'add', peerTunnelInterface, 'type', 'wireguard']);
+      await peer([
+        'ip',
+        ...ipFamilyArgs,
+        'link',
+        'add',
+        peerTunnelInterface,
+        'type',
+        'wireguard',
+      ]);
       // The key goes in on stdin: it never touches the disk, and does not depend on the permissions or
       // security-module rules of a temporary path (a GitHub runner refused `wg` reading a root-owned
       // 0600 file in /tmp with "fopen: Permission denied").
@@ -555,15 +635,41 @@ export async function createGatewayEgressLab(
           'peer',
           clientPublicKey,
           'allowed-ips',
-          `${clientTunnelAddress}/32`,
+          `${clientTunnelAddress}/${addressFamily === 'ipv6' ? '128' : '32'}`,
         ],
         `${peerPrivateKey}\n`,
       );
-      await peer(['ip', 'addr', 'add', `${peerTunnelAddress}/32`, 'dev', peerTunnelInterface]);
+      await peer([
+        'ip',
+        ...ipFamilyArgs,
+        'addr',
+        'add',
+        `${peerTunnelAddress}/${addressFamily === 'ipv6' ? '128' : '32'}`,
+        'dev',
+        peerTunnelInterface,
+        ...(addressFamily === 'ipv6' ? ['nodad'] : []),
+      ]);
       await peer(['ip', 'link', 'set', peerTunnelInterface, 'up']);
-      await peer(['ip', 'route', 'add', `${clientTunnelAddress}/32`, 'dev', peerTunnelInterface]);
+      await peer([
+        'ip',
+        ...ipFamilyArgs,
+        'route',
+        'add',
+        `${clientTunnelAddress}/${addressFamily === 'ipv6' ? '128' : '32'}`,
+        'dev',
+        peerTunnelInterface,
+      ]);
       // The external destination only exists behind the tunnel peer.
-      await peer(['ip', 'addr', 'add', `${destination}/32`, 'dev', 'lo']);
+      await peer([
+        'ip',
+        ...ipFamilyArgs,
+        'addr',
+        'add',
+        `${destination}/${addressFamily === 'ipv6' ? '128' : '32'}`,
+        'dev',
+        'lo',
+        ...(addressFamily === 'ipv6' ? ['nodad'] : []),
+      ]);
     }
 
     // The client credential: a systemd-style private credential file.
@@ -575,17 +681,21 @@ export async function createGatewayEgressLab(
     }
 
     const environment: Record<string, string> = {
-      IRP_TUNNEL_ENABLED: '1',
-      IRP_WIREGUARD_ENDPOINT_HOST: options.dualUplink ? REMOTE_ENDPOINT : peerUnderlayAddress,
-      IRP_WIREGUARD_ENDPOINT_PORT: String(peerPort),
-      IRP_WIREGUARD_PEER_PUBLIC_KEY: peerPublicKey,
-      IRP_WIREGUARD_CREDENTIAL_REF: options.credentialRef ?? CREDENTIAL_REF,
-      IRP_WIREGUARD_INTERFACE_NAME: tunnelInterface,
-      IRP_WIREGUARD_ADDRESS_CIDR: `${clientTunnelAddress}/32`,
-      IRP_WIREGUARD_ALLOWED_IPS: allowedDestinationCidr,
-      IRP_WIREGUARD_KEEPALIVE_SECONDS: '25',
-      IRP_WIREGUARD_AUTOCONNECT: '0',
-      IRP_WIREGUARD_ROUTING_MODE: 'splitTunnel',
+      ...(options.uplinksOnly
+        ? {}
+        : {
+            IRP_TUNNEL_ENABLED: '1',
+            IRP_WIREGUARD_ENDPOINT_HOST: options.dualUplink ? remoteEndpoint : peerUnderlayAddress,
+            IRP_WIREGUARD_ENDPOINT_PORT: String(peerPort),
+            IRP_WIREGUARD_PEER_PUBLIC_KEY: peerPublicKey,
+            IRP_WIREGUARD_CREDENTIAL_REF: options.credentialRef ?? CREDENTIAL_REF,
+            IRP_WIREGUARD_INTERFACE_NAME: tunnelInterface,
+            IRP_WIREGUARD_ADDRESS_CIDR: `${clientTunnelAddress}/${addressFamily === 'ipv6' ? '128' : '32'}`,
+            IRP_WIREGUARD_ALLOWED_IPS: allowedDestinationCidr,
+            IRP_WIREGUARD_KEEPALIVE_SECONDS: '25',
+            IRP_WIREGUARD_AUTOCONNECT: '0',
+            IRP_WIREGUARD_ROUTING_MODE: 'splitTunnel',
+          }),
       ...(clientPrivateKey !== undefined ? { CREDENTIALS_DIRECTORY: credentialsDirectory } : {}),
     };
 
@@ -666,7 +776,7 @@ export async function createGatewayEgressLab(
       peerWireguard: async (args) => await peer(['wg', 'show', peerTunnelInterface, ...args]),
       routeGet: async (target) => {
         try {
-          return (await run('ip', ['route', 'get', target])).stdout.trim();
+          return (await run('ip', [...ipFamilyArgs, 'route', 'get', target])).stdout.trim();
         } catch {
           // `ip route get` exits non-zero when the destination has no route at all.
           return '';

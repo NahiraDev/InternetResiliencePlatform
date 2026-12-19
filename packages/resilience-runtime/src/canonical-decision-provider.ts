@@ -12,6 +12,7 @@ import { nextId, nowIso } from './domain/ids.js';
 import type {
   CandidateAction,
   Incident,
+  Observation,
   ObservationBatch,
   RuntimeContext,
 } from './domain/types.js';
@@ -63,16 +64,7 @@ export class CanonicalDecisionProvider implements DecisionProvider {
       context.compiledIntent,
     );
     const hasObservedRouteChangeSignal =
-      context.observationSnapshot?.observations.some((observation) => {
-        const hasDestination =
-          typeof observation.metadata.destination === 'string' &&
-          observation.metadata.destination.length > 0;
-        return (
-          hasDestination &&
-          ((observation.metric === 'destination_egress_reachable' && observation.value === false) ||
-            (observation.metric === 'uplink_failback_available' && observation.value === true))
-        );
-      }) ?? false;
+      context.observationSnapshot?.observations.some(isRouteChangeSignal) ?? false;
     if (
       (!incidents.length && !context.compiledIntent && !hasObservedRouteChangeSignal) ||
       !context.observationSnapshot
@@ -246,6 +238,27 @@ const applyPathEvidence = (
     rejectionReasons: [],
   };
   return [...actionableCandidates, candidate];
+};
+
+/**
+ * The local failover providers publish one signal per address family. Both families use the
+ * same canonical routing engine, so both must reach the decision loop even when the runtime has
+ * no incident for them: the IPv4 probes use the base metric names and IPv6 probes suffix them
+ * with `_ipv6`.
+ */
+const isRouteChangeSignal = (observation: Observation): boolean => {
+  const hasDestination =
+    typeof observation.metadata.destination === 'string' &&
+    observation.metadata.destination.length > 0;
+  if (!hasDestination) return false;
+  return (
+    ((observation.metric === 'destination_egress_reachable' ||
+      observation.metric === 'destination_egress_reachable_ipv6') &&
+      observation.value === false) ||
+    ((observation.metric === 'uplink_failback_available' ||
+      observation.metric === 'uplink_failback_available_ipv6') &&
+      observation.value === true)
+  );
 };
 /**
  * A health re-probe is the diagnostic fallback for incidents that have no specific remedy.
@@ -529,7 +542,11 @@ const toInternetEvidence = (batch: ObservationBatch): InternetEvidence => {
     gatewayReachable,
     internetReachable,
     ...(batch.observations.some(
-      (item) => item.metric === 'destination_egress_reachable' && item.value === false,
+      (item) =>
+        isRouteChangeSignal(item) &&
+        (item.metric === 'destination_egress_reachable' ||
+          item.metric === 'destination_egress_reachable_ipv6') &&
+        item.value === false,
     )
       ? { destinationEgressReachable: false }
       : {}),

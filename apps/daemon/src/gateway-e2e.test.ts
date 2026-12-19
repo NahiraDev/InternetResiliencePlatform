@@ -13,7 +13,15 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +30,7 @@ import {
   detectGatewayEgressLabSupport,
   type GatewayEgressLab,
 } from '@irp/linux-client/dist/gateway-egress-lab.js';
+import { IPV6_UPLINK_RESERVED_METRIC } from '@irp/linux-client/dist/linux-uplink-failover-ipv6.js';
 import { controlRequest } from '@irp/resilience-runtime';
 import { LinuxTcpDestinationProbe } from '@irp/linux-client/dist/linux-destination-probe.js';
 
@@ -37,7 +46,8 @@ const CYCLE_WAIT_MS = 75_000;
  */
 const isolated = (): boolean => {
   try {
-    const ip = (args: string[]) => JSON.parse(execFileSync('ip', ['-j', ...args], { encoding: 'utf8' }) || '[]');
+    const ip = (args: string[]) =>
+      JSON.parse(execFileSync('ip', ['-j', ...args], { encoding: 'utf8' }) || '[]');
     const routes = ip(['route', 'show', 'table', 'main']) as unknown[];
     const links = ip(['link', 'show']) as { ifname: string; flags: string[] }[];
     return routes.length === 0 && links.every((l) => l.ifname === 'lo' || !l.flags.includes('UP'));
@@ -85,7 +95,10 @@ async function setUp(
   // Never let this test reach a real systemd-resolved, even by accident.
   const bin = join(dir, 'bin');
   mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, 'resolvectl'), `#!/bin/sh\necho "$@" >> '${join(dir, 'resolvectl.calls')}'\nexit 1\n`);
+  writeFileSync(
+    join(bin, 'resolvectl'),
+    `#!/bin/sh\necho "$@" >> '${join(dir, 'resolvectl.calls')}'\nexit 1\n`,
+  );
   chmodSync(join(bin, 'resolvectl'), 0o755);
   const env: NodeJS.ProcessEnv = {
     PATH: `${bin}:${process.env.PATH ?? ''}`,
@@ -105,7 +118,10 @@ async function setUp(
 }
 
 async function startDaemon(env: NodeJS.ProcessEnv) {
-  const child: ChildProcess = spawn(process.execPath, [DAEMON], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child: ChildProcess = spawn(process.execPath, [DAEMON], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   let logs = '';
   child.stdout?.on('data', (chunk) => (logs += String(chunk)));
   child.stderr?.on('data', (chunk) => (logs += String(chunk)));
@@ -116,9 +132,14 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
   };
   cleanup.push(() => stop('SIGKILL'));
   const socket = env.IRP_CONTROL_SOCKET!;
-  const get = <T>(path: string) => controlRequest(socket, 'GET', path, undefined, 10_000) as Promise<T>;
+  const get = <T>(path: string) =>
+    controlRequest(socket, 'GET', path, undefined, 10_000) as Promise<T>;
   const health = () => get<Health>('/v1/health');
-  const until = async <T>(what: string, probe: () => Promise<T | undefined>, ms: number): Promise<T> => {
+  const until = async <T>(
+    what: string,
+    probe: () => Promise<T | undefined>,
+    ms: number,
+  ): Promise<T> => {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
       if (child.exitCode !== null) break;
@@ -138,18 +159,25 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
         const text = JSON.stringify(Array.isArray(value) ? value.slice(-3) : value);
         parts.push(`--- ${label}: ${text.slice(0, 3000)}`);
       } catch (error) {
-        parts.push(`--- ${label}: unavailable (${error instanceof Error ? error.message : String(error)})`);
+        parts.push(
+          `--- ${label}: unavailable (${error instanceof Error ? error.message : String(error)})`,
+        );
       }
     };
     await tryJson('GET /v1/gateway', '/v1/gateway');
     try {
       const current = await health();
-      const uplink = (current as Health & { uplinkFailover?: Record<string, unknown> }).uplinkFailover;
+      const uplink = (current as Health & { uplinkFailover?: Record<string, unknown> })
+        .uplinkFailover;
       parts.push(`--- runtime scheduler: ${JSON.stringify(current.scheduler)}`);
-      parts.push(`--- runtime authorization: ${JSON.stringify((current as Health & { authorization?: unknown }).authorization)}`);
+      parts.push(
+        `--- runtime authorization: ${JSON.stringify((current as Health & { authorization?: unknown }).authorization)}`,
+      );
       parts.push(`--- uplink failover status: ${JSON.stringify(uplink)}`);
     } catch (error) {
-      parts.push(`--- runtime health: unavailable (${error instanceof Error ? error.message : String(error)})`);
+      parts.push(
+        `--- runtime health: unavailable (${error instanceof Error ? error.message : String(error)})`,
+      );
     }
     try {
       const records = await get<Decision[]>('/v1/decisions');
@@ -167,9 +195,12 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
           runtimeStateAfter: value.runtimeStateAfter,
           egressObservations: observations
             .map(asRecord)
-            .filter((entry) =>
-              typeof entry.metric === 'string' &&
-              ['destination_egress_reachable', 'quality_score', 'internet_connectivity'].includes(entry.metric),
+            .filter(
+              (entry) =>
+                typeof entry.metric === 'string' &&
+                ['destination_egress_reachable', 'quality_score', 'internet_connectivity'].includes(
+                  entry.metric,
+                ),
             )
             .map((entry) => ({
               metric: entry.metric,
@@ -179,21 +210,25 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
               metadata: entry.metadata,
               freshnessMs: entry.freshnessMs,
             })),
-          incidents: asArray(value.incidents).map(asRecord).map((incident) => ({
-            rootCause: incident.rootCause,
-            classification: incident.classification,
-            confidence: incident.confidence,
-            evidence: incident.evidence,
-          })),
-          candidates: asArray(value.candidates).map(asRecord).map((candidate) => ({
-            intent: candidate.intent,
-            source: candidate.source,
-            confidence: candidate.confidence,
-            expectedBenefit: candidate.expectedBenefit,
-            risk: candidate.risk,
-            metadata: candidate.metadata,
-            rejectionReasons: candidate.rejectionReasons,
-          })),
+          incidents: asArray(value.incidents)
+            .map(asRecord)
+            .map((incident) => ({
+              rootCause: incident.rootCause,
+              classification: incident.classification,
+              confidence: incident.confidence,
+              evidence: incident.evidence,
+            })),
+          candidates: asArray(value.candidates)
+            .map(asRecord)
+            .map((candidate) => ({
+              intent: candidate.intent,
+              source: candidate.source,
+              confidence: candidate.confidence,
+              expectedBenefit: candidate.expectedBenefit,
+              risk: candidate.risk,
+              metadata: candidate.metadata,
+              rejectionReasons: candidate.rejectionReasons,
+            })),
           selectedPlan: (() => {
             const plan = asRecord(value.selectedPlan);
             const action = asRecord(plan.selectedAction);
@@ -214,7 +249,9 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
       });
       parts.push(`--- recent runtime decisions: ${JSON.stringify(projected)}`);
     } catch (error) {
-      parts.push(`--- runtime decisions: unavailable (${error instanceof Error ? error.message : String(error)})`);
+      parts.push(
+        `--- runtime decisions: unavailable (${error instanceof Error ? error.message : String(error)})`,
+      );
     }
     for (const [file, args] of [
       ['ip', ['-br', 'addr']],
@@ -222,14 +259,30 @@ async function startDaemon(env: NodeJS.ProcessEnv) {
       ['wg', ['show', 'all']],
     ] as const) {
       const result = spawnSync(file, [...args], { encoding: 'utf8', timeout: 5000 });
-      const text = `${result.stdout ?? ''}${result.stderr ?? ''}`.replace(/^[A-Za-z0-9+/]{43}=\s/gm, '<key>');
+      const text = `${result.stdout ?? ''}${result.stderr ?? ''}`.replace(
+        /^[A-Za-z0-9+/]{43}=\s/gm,
+        '<key>',
+      );
       parts.push(`--- ${file} ${args.join(' ')}: ${text.trim().slice(0, 1500)}`);
     }
     return parts.join('\n');
   };
-  await until('the daemon to run', async () => ((await health()).lifecycle === 'running' ? true : undefined), 40_000);
-  const post = <T>(path: string, body: unknown) => controlRequest(socket, 'POST', path, body, 60_000) as Promise<T>;
-  return { stop, health, until, get, post, decisions: () => get<Decision[]>('/v1/decisions'), logs: () => logs };
+  await until(
+    'the daemon to run',
+    async () => ((await health()).lifecycle === 'running' ? true : undefined),
+    40_000,
+  );
+  const post = <T>(path: string, body: unknown) =>
+    controlRequest(socket, 'POST', path, body, 60_000) as Promise<T>;
+  return {
+    stop,
+    health,
+    until,
+    get,
+    post,
+    decisions: () => get<Decision[]>('/v1/decisions'),
+    logs: () => logs,
+  };
 }
 
 describe('daemon gateway execution in a disposable network namespace', () => {
@@ -265,7 +318,8 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     const gateway = `linux-host:${lab.underlayInterface}`;
     await first.until(
       'a committed gateway',
-      async () => ((await first.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined),
+      async () =>
+        (await first.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined,
       CYCLE_WAIT_MS,
     );
     const after = await first.health();
@@ -277,7 +331,8 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     // The decision is recorded just after the commit becomes visible, so wait for it (bounded).
     await first.until(
       'a success decision',
-      async () => ((await first.decisions()).some((d) => d.outcome === 'success') ? true : undefined),
+      async () =>
+        (await first.decisions()).some((d) => d.outcome === 'success') ? true : undefined,
       15_000,
     );
     // Facts from outside the daemon: kernel route and the source address the destination saw.
@@ -297,7 +352,9 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     await second.stop('SIGTERM');
     expect(await lab.routeGet(lab.destination)).toContain(`dev ${lab.tunnelInterface}`);
     const third = await startDaemon(env);
-    expect((await third.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'restored' });
+    expect((await third.health()).recovery.lastStartupGatewayRecovery).toMatchObject({
+      outcome: 'restored',
+    });
     expect(existsSync(join(dir, 'resolvectl.calls'))).toBe(false);
     await third.stop('SIGTERM');
   }, 300_000);
@@ -312,7 +369,9 @@ describe('daemon gateway execution in a disposable network namespace', () => {
       'two scheduled cycles',
       async () => {
         const health = await daemon.health();
-        return health.scheduler.runsTotal >= 2 && (await daemon.decisions()).length >= 2 ? true : undefined;
+        return health.scheduler.runsTotal >= 2 && (await daemon.decisions()).length >= 2
+          ? true
+          : undefined;
       },
       CYCLE_WAIT_MS + 45_000,
     );
@@ -347,7 +406,10 @@ describe('daemon gateway execution in a disposable network namespace', () => {
       process.kill(process.pid, 'SIGKILL');
     `;
     const signal = await new Promise<NodeJS.Signals | number | null>((resolve) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: 'ignore' });
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        env,
+        stdio: 'ignore',
+      });
       child.once('exit', (code, killed) => resolve(killed ?? code));
     });
     expect(signal).toBe('SIGKILL');
@@ -374,7 +436,10 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     // address; it clears by itself and says nothing about what the daemon changed.
     const snapshot = () =>
       ['link', 'addr', 'route'].map((object) =>
-        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(' tentative', ''),
+        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(
+          ' tentative',
+          '',
+        ),
       );
     const before = snapshot();
     const daemon = await startDaemon({ ...env, IRP_RUNTIME_MODE: 'simulation' });
@@ -401,7 +466,8 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     const live = await startDaemon(env);
     await live.until(
       'a committed gateway',
-      async () => ((await live.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined),
+      async () =>
+        (await live.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined,
       CYCLE_WAIT_MS,
     );
     await live.stop('SIGTERM');
@@ -410,7 +476,10 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     // address; it clears by itself and says nothing about what the daemon changed.
     const snapshot = () =>
       ['link', 'addr', 'route'].map((object) =>
-        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(' tentative', ''),
+        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }).replaceAll(
+          ' tentative',
+          '',
+        ),
       );
     const committed = snapshot();
     const written = readFileSync(record, 'utf8');
@@ -429,7 +498,9 @@ describe('daemon gateway execution in a disposable network namespace', () => {
       IRP_RUNTIME_ENABLED: '0',
       IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:not-this-one',
     });
-    expect((await revoked.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'reverted' });
+    expect((await revoked.health()).recovery.lastStartupGatewayRecovery).toMatchObject({
+      outcome: 'reverted',
+    });
     expect(await lab.routeGet(lab.destination)).toBe(before);
     expect(await lab.clientWireguard(['dump']).catch(() => 'absent')).toBe('absent');
     expect(existsSync(record)).toBe(false);
@@ -441,24 +512,38 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     const { lab, dir, env } = await setUp();
     await lab.startDestinationListener();
     const gateway = `linux-host:${lab.underlayInterface}`;
-    const record = () => JSON.parse(readFileSync(join(dir, 'state', 'gateway-transaction.json'), 'utf8')) as { state: string };
+    const record = () =>
+      JSON.parse(readFileSync(join(dir, 'state', 'gateway-transaction.json'), 'utf8')) as {
+        state: string;
+      };
     const hostState = () =>
-      ['link', 'route'].map((object) => execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }));
+      ['link', 'route'].map((object) =>
+        execFileSync('ip', ['-o', object, 'show'], { encoding: 'utf8' }),
+      );
     const before = await lab.routeGet(lab.destination);
     const clean = hostState();
     const committed = (daemon: Awaited<ReturnType<typeof startDaemon>>) =>
       daemon.until(
         'a committed gateway',
-        async () => ((await daemon.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined),
+        async () =>
+          (await daemon.health()).gatewaySelection.committedGatewayId === gateway
+            ? true
+            : undefined,
         CYCLE_WAIT_MS,
       );
     // A cycle may hold the runtime; the daemon says so and the operator retries.
-    const revert = (daemon: Awaited<ReturnType<typeof startDaemon>>, body: object = { gatewayId: gateway }) =>
+    const revert = (
+      daemon: Awaited<ReturnType<typeof startDaemon>>,
+      body: object = { gatewayId: gateway },
+    ) =>
       daemon.until(
         'the revert to run',
         async () => {
           try {
-            return await daemon.post<{ outcome: string; remaining: string[] }>('/v1/gateway/revert', body);
+            return await daemon.post<{ outcome: string; remaining: string[] }>(
+              '/v1/gateway/revert',
+              body,
+            );
           } catch (error) {
             if (String(error).includes('busy:')) return undefined;
             return { outcome: String(error), remaining: [] };
@@ -480,14 +565,22 @@ describe('daemon gateway execution in a disposable network namespace', () => {
       record: { state: 'committed', gatewayId: gateway, interfaceName: lab.tunnelInterface },
       interface: 'owned',
       destinationUsesTunnel: true,
-      routes: expect.arrayContaining([expect.objectContaining({ role: 'tunnel', state: 'present-or-unproven' })]),
+      routes: expect.arrayContaining([
+        expect.objectContaining({ role: 'tunnel', state: 'present-or-unproven' }),
+      ]),
     });
     const live = hostState();
-    expect((await revert(first, { gatewayId: 'linux-host:nope' })).outcome).toContain('gateway-mismatch');
-    expect((await revert(first, { gatewayId: gateway, revision: 'stale' })).outcome).toContain('stale-revision');
+    expect((await revert(first, { gatewayId: 'linux-host:nope' })).outcome).toContain(
+      'gateway-mismatch',
+    );
+    expect((await revert(first, { gatewayId: gateway, revision: 'stale' })).outcome).toContain(
+      'stale-revision',
+    );
     expect(hostState()).toEqual(live);
 
-    expect(await revert(first, { gatewayId: gateway, revision: inspected.record.revision })).toMatchObject({
+    expect(
+      await revert(first, { gatewayId: gateway, revision: inspected.record.revision }),
+    ).toMatchObject({
       outcome: 'reverted',
       remaining: [],
     });
@@ -506,7 +599,9 @@ describe('daemon gateway execution in a disposable network namespace', () => {
 
     await first.stop('SIGKILL');
     const second = await startDaemon(env);
-    expect((await second.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'held' });
+    expect((await second.health()).recovery.lastStartupGatewayRecovery).toMatchObject({
+      outcome: 'held',
+    });
     expect((await revert(second)).outcome).toBe('already-reverted');
     await expectClean();
     await second.post('/v1/gateway/resume', { gatewayId: gateway });
@@ -515,7 +610,9 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     // A gateway adopted by a new process can be reverted just the same.
     await second.stop('SIGKILL');
     const third = await startDaemon(env);
-    expect((await third.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'restored' });
+    expect((await third.health()).recovery.lastStartupGatewayRecovery).toMatchObject({
+      outcome: 'restored',
+    });
     expect((await revert(third)).outcome).toBe('reverted');
     await expectClean();
     await third.stop('SIGTERM');
@@ -529,7 +626,8 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     const first = await startDaemon(env);
     await first.until(
       'a committed gateway',
-      async () => ((await first.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined),
+      async () =>
+        (await first.health()).gatewaySelection.committedGatewayId === gateway ? true : undefined,
       CYCLE_WAIT_MS,
     );
     await first.stop('SIGTERM');
@@ -538,12 +636,26 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     execFileSync('ip', ['link', 'add', lab.tunnelInterface, 'type', 'bridge']);
     cleanup.push(() => execFileSync('ip', ['link', 'del', 'dev', lab.tunnelInterface]));
     execFileSync('ip', ['link', 'set', lab.tunnelInterface, 'up']);
-    execFileSync('ip', ['route', 'add', `${lab.destination}/32`, 'dev', lab.tunnelInterface, 'metric', '10']);
+    execFileSync('ip', [
+      'route',
+      'add',
+      `${lab.destination}/32`,
+      'dev',
+      lab.tunnelInterface,
+      'metric',
+      '10',
+    ]);
 
     const second = await startDaemon({ ...env, IRP_RUNTIME_ENABLED: '0' });
-    await expect(second.post('/v1/gateway/revert', { gatewayId: gateway })).rejects.toThrow(/foreign-interface/);
-    expect(execFileSync('ip', ['-o', 'link', 'show', lab.tunnelInterface], { encoding: 'utf8' })).toContain(lab.tunnelInterface);
-    expect(execFileSync('ip', ['route', 'show', lab.destination], { encoding: 'utf8' })).toContain(lab.tunnelInterface);
+    await expect(second.post('/v1/gateway/revert', { gatewayId: gateway })).rejects.toThrow(
+      /foreign-interface/,
+    );
+    expect(
+      execFileSync('ip', ['-o', 'link', 'show', lab.tunnelInterface], { encoding: 'utf8' }),
+    ).toContain(lab.tunnelInterface);
+    expect(execFileSync('ip', ['route', 'show', lab.destination], { encoding: 'utf8' })).toContain(
+      lab.tunnelInterface,
+    );
     await second.stop('SIGTERM');
   }, 300_000);
 
@@ -558,7 +670,8 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     const committedOn = (id: string, ms: number) =>
       daemon.until(
         `a gateway committed on ${id}`,
-        async () => ((await daemon.health()).gatewaySelection.operationalGatewayId === id ? true : undefined),
+        async () =>
+          (await daemon.health()).gatewaySelection.operationalGatewayId === id ? true : undefined,
         ms,
       );
 
@@ -575,13 +688,24 @@ describe('daemon gateway execution in a disposable network namespace', () => {
 
     // A restart keeps the choice, including the endpoint route.
     await daemon.stop('SIGKILL');
-    const second = await startDaemon({ ...env, IRP_GATEWAY_TRUSTED_SOURCE_IDS: ids.join(','), IRP_RUNTIME_ENABLED: '0' });
-    expect((await second.health()).recovery.lastStartupGatewayRecovery).toMatchObject({ outcome: 'restored', operational: true });
+    const second = await startDaemon({
+      ...env,
+      IRP_GATEWAY_TRUSTED_SOURCE_IDS: ids.join(','),
+      IRP_RUNTIME_ENABLED: '0',
+    });
+    expect((await second.health()).recovery.lastStartupGatewayRecovery).toMatchObject({
+      outcome: 'restored',
+      operational: true,
+    });
     expect(await lab.routeGet(endpoint)).toContain(`dev ${secondary.interfaceName}`);
     await second.stop('SIGTERM');
 
     // Revoking trust removes the tunnel route, the interface and the endpoint route.
-    const revoked = await startDaemon({ ...env, IRP_RUNTIME_ENABLED: '0', IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:none' });
+    const revoked = await startDaemon({
+      ...env,
+      IRP_RUNTIME_ENABLED: '0',
+      IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:none',
+    });
     expect(execFileSync('ip', ['route', 'show', endpoint], { encoding: 'utf8' }).trim()).toBe('');
     expect(await lab.clientWireguard(['dump']).catch(() => 'absent')).toBe('absent');
     await revoked.stop('SIGTERM');
@@ -598,7 +722,8 @@ describe('daemon gateway execution in a disposable network namespace', () => {
     const committedOn = (id: string) =>
       daemon.until(
         `a gateway committed on ${id}`,
-        async () => ((await daemon.health()).gatewaySelection.operationalGatewayId === id ? true : undefined),
+        async () =>
+          (await daemon.health()).gatewaySelection.operationalGatewayId === id ? true : undefined,
         3 * CYCLE_WAIT_MS,
       );
     await committedOn(ids[0]!);
@@ -653,7 +778,9 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       IRP_UPLINK_FAILOVER_PROBE_TIMEOUT_MS: '2000',
     };
     const defaultRoutes = () =>
-      JSON.parse(execFileSync('ip', ['-j', '-4', 'route', 'show', 'default'], { encoding: 'utf8' }) || '[]') as {
+      JSON.parse(
+        execFileSync('ip', ['-j', '-4', 'route', 'show', 'default'], { encoding: 'utf8' }) || '[]',
+      ) as {
         dev: string;
         gateway?: string;
         metric: number;
@@ -683,8 +810,16 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     const owned = defaultRoutes().find((r) => r.protocol === '250');
     expect(owned).toMatchObject({ dev: secondary.interfaceName, metric: 10 });
     // Both native routes are untouched.
-    expect(defaultRoutes().filter((r) => r.protocol !== '250').map((r) => [r.dev, r.metric]).sort()).toEqual(
-      [[primary.interfaceName, 100], [secondary.interfaceName, 200]].sort(),
+    expect(
+      defaultRoutes()
+        .filter((r) => r.protocol !== '250')
+        .map((r) => [r.dev, r.metric])
+        .sort(),
+    ).toEqual(
+      [
+        [primary.interfaceName, 100],
+        [secondary.interfaceName, 200],
+      ].sort(),
     );
     // Proven from outside: the target is reachable through the host's own routing.
     expect(await lab.routeGet(lab.destination)).toContain(`dev ${secondary.interfaceName}`);
@@ -701,11 +836,15 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       failback?: { enabled: boolean; preferredUplink: string; eligible: boolean };
     };
   };
-  const ownedRoutes = (routes: { protocol?: string }[]) => routes.filter((r) => r.protocol === '250');
+  const ownedRoutes = (routes: { protocol?: string }[]) =>
+    routes.filter((r) => r.protocol === '250');
   const intentOf = (d: Decision) =>
-    (d as { selectedPlan?: { selectedAction?: { intent?: string } } }).selectedPlan?.selectedAction?.intent;
+    (d as { selectedPlan?: { selectedAction?: { intent?: string } } }).selectedPlan?.selectedAction
+      ?.intent;
   const routeChangesApplied = async (daemon: Awaited<ReturnType<typeof startDaemon>>) =>
-    (await daemon.decisions()).filter((d) => intentOf(d) === 'route_change' && d.outcome === 'success');
+    (await daemon.decisions()).filter(
+      (d) => intentOf(d) === 'route_change' && d.outcome === 'success',
+    );
 
   it('rolls the default route back when the new path cannot be verified, and keeps cycling', async (ctx) => {
     if (!(await guard(() => ctx.skip()))) return;
@@ -725,16 +864,58 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     // A bound probe names its output interface, so it can be steered by an `oif` rule, whereas the
     // verification of the changed default route is not bound. Bound probes through the secondary
     // succeed; unbound traffic to the target is prohibited, so the new default route cannot be proved.
-    execFileSync('ip', ['route', 'add', 'default', 'via', secondary.nextHop, 'dev', secondary.interfaceName, 'table', '102']);
-    execFileSync('ip', ['rule', 'add', 'priority', '10', 'oif', secondary.interfaceName, 'lookup', '102']);
+    execFileSync('ip', [
+      'route',
+      'add',
+      'default',
+      'via',
+      secondary.nextHop,
+      'dev',
+      secondary.interfaceName,
+      'table',
+      '102',
+    ]);
+    execFileSync('ip', [
+      'rule',
+      'add',
+      'priority',
+      '10',
+      'oif',
+      secondary.interfaceName,
+      'lookup',
+      '102',
+    ]);
     // Replies arrive on the secondary. A strict reverse-path filter (rp_filter=2, the default on
     // GitHub runners) looks the reply's source up with the local address as the lookup source and
     // would hit the prohibit rule below, silently dropping the reply. Lookups made from the
     // secondary's own address use the same table; the unbound verification has no source yet.
-    execFileSync('ip', ['rule', 'add', 'priority', '9', 'from', secondaryAddress, 'to', `${lab.destination}/32`, 'lookup', '102']);
-    execFileSync('ip', ['rule', 'add', 'priority', '50', 'to', `${lab.destination}/32`, 'prohibit']);
+    execFileSync('ip', [
+      'rule',
+      'add',
+      'priority',
+      '9',
+      'from',
+      secondaryAddress,
+      'to',
+      `${lab.destination}/32`,
+      'lookup',
+      '102',
+    ]);
+    execFileSync('ip', [
+      'rule',
+      'add',
+      'priority',
+      '50',
+      'to',
+      `${lab.destination}/32`,
+      'prohibit',
+    ]);
     cleanup.push(() => {
-      for (const args of [['rule', 'del', 'priority', '9'], ['rule', 'del', 'priority', '10'], ['rule', 'del', 'priority', '50']])
+      for (const args of [
+        ['rule', 'del', 'priority', '9'],
+        ['rule', 'del', 'priority', '10'],
+        ['rule', 'del', 'priority', '50'],
+      ])
         spawnSync('ip', args);
     });
 
@@ -761,13 +942,19 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       mainRoutes: diagnostic('ip', ['-4', 'route', 'show', 'table', 'main']),
       probeRoutes: diagnostic('ip', ['-4', 'route', 'show', 'table', '102']),
       boundRouteLookup: diagnostic('ip', [
-        '-4', 'route', 'get', lab.destination, 'oif', secondary.interfaceName,
+        '-4',
+        'route',
+        'get',
+        lab.destination,
+        'oif',
+        secondary.interfaceName,
       ]),
       unboundRouteLookup: diagnostic('ip', ['-4', 'route', 'get', lab.destination]),
       rpFilterAll: diagnostic('sysctl', ['-n', 'net.ipv4.conf.all.rp_filter']),
       rpFilterDefault: diagnostic('sysctl', ['-n', 'net.ipv4.conf.default.rp_filter']),
       rpFilterSecondary: diagnostic('sysctl', [
-        '-n', `net.ipv4.conf.${secondary.interfaceName}.rp_filter`,
+        '-n',
+        `net.ipv4.conf.${secondary.interfaceName}.rp_filter`,
       ]),
       neighbors: diagnostic('ip', ['neigh', 'show', 'dev', secondary.interfaceName]),
       linkCounters: diagnostic('ip', ['-s', 'link', 'show', 'dev', secondary.interfaceName]),
@@ -782,8 +969,9 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       peerListeningSockets: await lab.peer(['ss', '-ltnp']),
       peerTcpStates: await lab.peer(['ss', '-tn']),
     };
-    expect(['connected', 'refused'], JSON.stringify(secondaryProbeDiagnostics))
-      .toContain(secondaryProbe.outcome);
+    expect(['connected', 'refused'], JSON.stringify(secondaryProbeDiagnostics)).toContain(
+      secondaryProbe.outcome,
+    );
     const unboundProbe = await new LinuxTcpDestinationProbe({
       port: lab.destinationPort,
       timeoutMs: 2_000,
@@ -808,7 +996,10 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     await daemon.until(
       'a route change that failed verification',
       async () =>
-        (await daemon.decisions()).some((d) => intentOf(d) === 'route_change' && d.outcome !== 'success' && d.outcome !== 'simulated')
+        (await daemon.decisions()).some(
+          (d) =>
+            intentOf(d) === 'route_change' && d.outcome !== 'success' && d.outcome !== 'simulated',
+        )
           ? true
           : undefined,
       4 * CYCLE_WAIT_MS,
@@ -818,7 +1009,11 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     expect(ownedRoutes(defaultRoutes())).toEqual([]);
     // The daemon keeps cycling and did not report a change it could not prove.
     const runs = (await daemon.health()).scheduler.runsTotal;
-    await daemon.until('another scheduler cycle', async () => ((await daemon.health()).scheduler.runsTotal > runs ? true : undefined), 2 * CYCLE_WAIT_MS);
+    await daemon.until(
+      'another scheduler cycle',
+      async () => ((await daemon.health()).scheduler.runsTotal > runs ? true : undefined),
+      2 * CYCLE_WAIT_MS,
+    );
     expect(await routeChangesApplied(daemon)).toEqual([]);
     expect(ownedRoutes(defaultRoutes())).toEqual([]);
     await daemon.stop('SIGTERM');
@@ -871,7 +1066,6 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     await second.stop('SIGTERM');
   }, 900_000);
 
-
   it('returns to the preferred uplink only after opt-in failback stability gates pass', async (ctx) => {
     if (!(await guard(() => ctx.skip()))) return;
     const { lab, env, primary, secondary, defaultRoutes, preferredDev } = await setUpUplinks();
@@ -912,7 +1106,9 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     });
     expect(await lab.routeGet(lab.destination)).toContain(`dev ${primary.interfaceName}`);
     const decisions = await daemon.decisions();
-    const appliedRouteChanges = decisions.filter((decision) => intentOf(decision) === 'route_change' && decision.outcome === 'success');
+    const appliedRouteChanges = decisions.filter(
+      (decision) => intentOf(decision) === 'route_change' && decision.outcome === 'success',
+    );
     const decisionAudit = decisions.map((decision) => {
       const record = decision as Decision & {
         executionResult?: { status?: string };
@@ -971,7 +1167,10 @@ describe('daemon uplink failover in a disposable network namespace', () => {
       process.kill(process.pid, 'SIGKILL');
     `;
     const signal = await new Promise<NodeJS.Signals | number | null>((resolve) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: 'inherit' });
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        env,
+        stdio: 'inherit',
+      });
       child.once('exit', (code, killed) => resolve(killed ?? code));
     });
     expect(signal).toBe('SIGKILL');
@@ -990,7 +1189,17 @@ describe('daemon uplink failover in a disposable network namespace', () => {
     if (!(await guard(() => ctx.skip()))) return;
     const { lab, env, primary, defaultRoutes } = await setUpUplinks();
     // Someone else owns a default route at the metric IRP would need, through the preferred uplink.
-    execFileSync('ip', ['route', 'add', 'default', 'via', primary.nextHop, 'dev', primary.interfaceName, 'metric', '10']);
+    execFileSync('ip', [
+      'route',
+      'add',
+      'default',
+      'via',
+      primary.nextHop,
+      'dev',
+      primary.interfaceName,
+      'metric',
+      '10',
+    ]);
     const before = JSON.stringify(defaultRoutes());
     const daemon = await startDaemon(env);
     await lab.failUpstream(primary.interfaceName);
@@ -1024,4 +1233,232 @@ describe('daemon uplink failover in a disposable network namespace', () => {
   }, 600_000);
 });
 
+/**
+ * Local IPv6 uplink failover: two real IPv6 uplinks, an IPv6 target reachable through either
+ * one, the host's IPv6 default route moved by the production daemon, and the same
+ * journal/verification/rollback path as IPv4.
+ */
+describe('daemon IPv6 uplink failover in a disposable network namespace', () => {
+  const intentOf = (decision: Decision) =>
+    (decision as { selectedPlan?: { selectedAction?: { intent?: string } } }).selectedPlan
+      ?.selectedAction?.intent;
+  const guard = async (skip: () => void): Promise<boolean> => {
+    const support = await detectGatewayEgressLabSupport({ tunnel: false });
+    const reasons = [
+      ...(requested ? [] : ['IRP_GATEWAY_E2E=1 was not set']),
+      ...(isolated() ? [] : ['not inside an empty network namespace (run under `unshare -n`)']),
+      ...(existsSync(DAEMON) ? [] : ['the daemon is not built']),
+      ...(requested && isolated() ? support.reasons : []),
+    ];
+    if (reasons.length === 0) return true;
+    if (required)
+      throw new Error(`required IPv6 uplink failover E2E cannot run: ${reasons.join('; ')}`);
+    console.warn(`[daemon IPv6 uplink failover e2e] skipped: ${reasons.join('; ')}`);
+    skip();
+    return false;
+  };
 
+  async function setUpIpv6Uplinks(failback = false) {
+    const lab = await createGatewayEgressLab({
+      dualUplink: true,
+      uplinksOnly: true,
+      addressFamily: 'ipv6',
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-uplink6-'));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    cleanup.push(() => lab.teardown());
+    await lab.startDestinationListener();
+    const [primary, secondary] = lab.uplinks as [Uplink, Uplink];
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? '',
+      HOME: dir,
+      IRP_RUNTIME_MODE: 'live',
+      IRP_ENABLE_LIVE_ROUTE_MUTATION: 'true',
+      IRP_RUNTIME_ENABLED: '1',
+      IRP_STATE_DIR: join(dir, 'state'),
+      IRP_CONTROL_SOCKET: join(dir, 'run', 'irp.sock'),
+      IRP_UPLINK_FAILOVER_IPV6_ENABLED: '1',
+      IRP_UPLINK_FAILOVER_IPV6_INTERFACES: `${primary.interfaceName},${secondary.interfaceName}`,
+      IRP_UPLINK_FAILOVER_IPV6_PROBE_HOST: lab.destination,
+      IRP_UPLINK_FAILOVER_IPV6_PROBE_PORT: String(lab.destinationPort),
+      IRP_UPLINK_FAILOVER_IPV6_PROBE_TIMEOUT_MS: '2000',
+      ...(failback
+        ? {
+            IRP_UPLINK_FAILBACK_IPV6_ENABLED: '1',
+            IRP_UPLINK_FAILBACK_IPV6_SUCCESS_THRESHOLD: '2',
+            IRP_UPLINK_FAILBACK_IPV6_MIN_DWELL_MS: '0',
+          }
+        : {}),
+    };
+    const defaultRoutes = () =>
+      JSON.parse(
+        execFileSync('ip', ['-j', '-6', 'route', 'show', 'default'], { encoding: 'utf8' }) || '[]',
+      ) as { dev: string; gateway?: string; metric: number; protocol?: string }[];
+    const preferredDev = () => [...defaultRoutes()].sort((a, b) => a.metric - b.metric)[0]?.dev;
+    const routeGet = (target: string) =>
+      execFileSync('ip', ['-6', 'route', 'get', target], { encoding: 'utf8' }).trim();
+    return { lab, env, primary, secondary, defaultRoutes, preferredDev, routeGet };
+  }
+
+  type IPv6UplinkHealth = Health & {
+    uplinkFailoverIPv6: {
+      configured: boolean;
+      activeUplink?: string;
+      owned?: { interfaceName: string; metric: number };
+      blocker?: string;
+      uplinks?: { interfaceName: string; reachable?: boolean; consecutiveSuccesses?: number }[];
+      failback?: { enabled: boolean; preferredUplink: string; eligible: boolean };
+    };
+  };
+
+  it('moves the IPv6 default route to the working uplink when the preferred one loses upstream', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env, primary, secondary, defaultRoutes, preferredDev, routeGet } =
+      await setUpIpv6Uplinks();
+    expect(preferredDev()).toBe(primary.interfaceName);
+    const daemon = await startDaemon(env);
+    expect((await daemon.health()).configurationErrors).toEqual([]);
+    await delay(CYCLE_WAIT_MS);
+    expect(defaultRoutes().filter((route) => route.protocol === '251')).toEqual([]);
+
+    await lab.failUpstream(primary.interfaceName);
+    await daemon.until(
+      'the IPv6 default route to move to the secondary uplink',
+      async () => (preferredDev() === secondary.interfaceName ? true : undefined),
+      4 * CYCLE_WAIT_MS,
+    );
+    expect(defaultRoutes().find((route) => route.protocol === '251')).toMatchObject({
+      dev: secondary.interfaceName,
+      metric: IPV6_UPLINK_RESERVED_METRIC,
+    });
+    expect(
+      defaultRoutes()
+        .filter((route) => route.protocol !== '251')
+        .map((route) => [route.dev, route.metric])
+        .sort(),
+    ).toEqual(
+      [
+        [primary.interfaceName, 100],
+        [secondary.interfaceName, 200],
+      ].sort(),
+    );
+    expect(routeGet(lab.destination)).toContain(`dev ${secondary.interfaceName}`);
+    const health = (await daemon.health()) as IPv6UplinkHealth;
+    expect(health.uplinkFailoverIPv6).toMatchObject({
+      configured: true,
+      activeUplink: secondary.interfaceName,
+      owned: { interfaceName: secondary.interfaceName, metric: 60 },
+    });
+    await daemon.stop('SIGTERM');
+  }, 600_000);
+
+  it('rolls back an unverifiable IPv6 default-route change and keeps cycling', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env, primary, secondary, defaultRoutes } = await setUpIpv6Uplinks();
+    const before = JSON.stringify(defaultRoutes());
+    // Steer verification traffic to a prohibit rule while the interface-bound probes still work.
+    execFileSync('ip', [
+      '-6',
+      'route',
+      'add',
+      'default',
+      'via',
+      secondary.nextHop,
+      'dev',
+      secondary.interfaceName,
+      'table',
+      '102',
+    ]);
+    execFileSync('ip', [
+      '-6',
+      'rule',
+      'add',
+      'priority',
+      '10',
+      'oif',
+      secondary.interfaceName,
+      'lookup',
+      '102',
+    ]);
+    execFileSync('ip', [
+      '-6',
+      'rule',
+      'add',
+      'priority',
+      '50',
+      'to',
+      `${lab.destination}/128`,
+      'prohibit',
+    ]);
+    cleanup.push(() => {
+      for (const args of [
+        ['-6', 'rule', 'del', 'priority', '10'],
+        ['-6', 'rule', 'del', 'priority', '50'],
+      ])
+        spawnSync('ip', args);
+    });
+    const secondaryProbe = await new LinuxTcpDestinationProbe({
+      port: lab.destinationPort,
+      timeoutMs: 2_000,
+      interfaceName: secondary.interfaceName,
+    }).probe(lab.destination);
+    expect(['connected', 'refused']).toContain(secondaryProbe.outcome);
+
+    await lab.failUpstream(primary.interfaceName);
+    const daemon = await startDaemon(env);
+    await daemon.until(
+      'the IPv6 route change to be rejected as unverifiable',
+      async () =>
+        (await daemon.decisions()).some(
+          (decision) =>
+            intentOf(decision) === 'route_change' &&
+            decision.outcome !== 'success' &&
+            decision.outcome !== 'simulated',
+        )
+          ? true
+          : undefined,
+      4 * CYCLE_WAIT_MS,
+    );
+    expect(JSON.stringify(defaultRoutes())).toBe(before);
+    expect(defaultRoutes().filter((route) => route.protocol === '251')).toEqual([]);
+    const health = (await daemon.health()) as IPv6UplinkHealth;
+    expect(health.scheduler.failedTotal).toBe(0);
+    await daemon.stop('SIGTERM');
+  }, 600_000);
+
+  it('returns to the preferred IPv6 uplink only after opt-in failback stability gates pass', async (ctx) => {
+    if (!(await guard(() => ctx.skip()))) return;
+    const { lab, env, primary, secondary, defaultRoutes, preferredDev } =
+      await setUpIpv6Uplinks(true);
+    const daemon = await startDaemon(env);
+    expect((await daemon.health()).configurationErrors).toEqual([]);
+    await lab.failUpstream(primary.interfaceName);
+    await daemon.until(
+      'the IPv6 default route to fail over to the secondary uplink',
+      async () => (preferredDev() === secondary.interfaceName ? true : undefined),
+      4 * CYCLE_WAIT_MS,
+    );
+    await lab.restoreUpstream();
+    await daemon.until(
+      'the IPv6 default route to fail back to the recovered preferred uplink',
+      async () => (preferredDev() === primary.interfaceName ? true : undefined),
+      6 * CYCLE_WAIT_MS,
+    );
+    const health = (await daemon.health()) as IPv6UplinkHealth;
+    expect(health.uplinkFailoverIPv6).toMatchObject({
+      configured: true,
+      activeUplink: primary.interfaceName,
+      owned: { interfaceName: primary.interfaceName, metric: IPV6_UPLINK_RESERVED_METRIC },
+      failback: {
+        enabled: true,
+        preferredUplink: primary.interfaceName,
+        eligible: false,
+      },
+    });
+    expect(defaultRoutes().find((route) => route.protocol === '251')).toMatchObject({
+      dev: primary.interfaceName,
+      metric: IPV6_UPLINK_RESERVED_METRIC,
+    });
+    await daemon.stop('SIGTERM');
+  }, 900_000);
+});
