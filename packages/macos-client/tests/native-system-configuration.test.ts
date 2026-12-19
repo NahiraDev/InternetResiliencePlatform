@@ -82,17 +82,35 @@ describe('SystemConfiguration binding tables', () => {
     expect(SYSTEM_CONFIGURATION_METHODS.SCNetworkInterfaceGetConfiguration).toBeUndefined();
   });
 
+  it('binds the CFStringRef getters as opaque pointers, never as C strings', () => {
+    // Regression guard: SCNetworkInterfaceGetBSDName and GetInterfaceType
+    // return CFStringRef objects. Declaring 'string' made ffi-napi read the
+    // CFString object's memory as a char*, which crashed the enumeration walk
+    // on the macos-15 runner after SCNetworkInterfaceCopyAll succeeded.
+    expect(SYSTEM_CONFIGURATION_METHODS.SCNetworkInterfaceGetBSDName).toEqual([
+      'pointer',
+      ['pointer'],
+    ]);
+    expect(SYSTEM_CONFIGURATION_METHODS.SCNetworkInterfaceGetInterfaceType).toEqual([
+      'pointer',
+      ['pointer'],
+    ]);
+  });
+
   it('only binds verified symbols so one bad dlsym name cannot fail the binding', () => {
     for (const name of Object.keys(SYSTEM_CONFIGURATION_METHODS)) {
       expect(VERIFIED_SC_SYMBOLS.has(name), `unverified symbol bound: ${name}`).toBe(true);
     }
   });
 
-  it('declares the CoreFoundation array helpers with real signatures', () => {
+  it('declares the CoreFoundation array and CFString helpers with real signatures', () => {
     expect(CORE_FOUNDATION_METHODS).toEqual({
       CFArrayGetCount: ['long', ['pointer']],
       CFArrayGetValueAtIndex: ['pointer', ['pointer', 'long']],
       CFRelease: ['void', ['pointer']],
+      CFStringGetLength: ['long', ['pointer']],
+      CFStringGetMaximumSizeForEncoding: ['long', ['long', 'uint32']],
+      CFStringGetCString: ['bool', ['pointer', 'pointer', 'long', 'uint32']],
     });
   });
 });
@@ -110,6 +128,16 @@ describe('parseInterfaceArray', () => {
     CFArrayGetValueAtIndex: (_array: unknown, index: number) => items[index],
     CFRelease: (value: unknown) => {
       released.push(value);
+    },
+    CFStringGetLength: (value: unknown) => (typeof value === 'string' ? value.length : -1),
+    CFStringGetMaximumSizeForEncoding: (length: number) => length * 4,
+    CFStringGetCString: (value: unknown, buffer: Buffer, bufferSize: number) => {
+      if (typeof value !== 'string') return false;
+      const bytes = Buffer.from(value, 'utf8');
+      if (bytes.length + 1 > bufferSize) return false;
+      bytes.copy(buffer);
+      buffer.writeUInt8(0, bytes.length);
+      return true;
     },
   });
 
@@ -183,6 +211,83 @@ describe('parseInterfaceArray', () => {
     ).toThrow('dlsym failure');
     expect(released).toEqual([arrayRef]);
   });
+
+  it('converts CFStringRef results through CoreFoundation UTF-8 APIs', () => {
+    const released: unknown[] = [];
+    const calls: string[] = [];
+    const items = [{ bsd: 'en0', type: 'Wi‑Fi' }];
+    const cf = {
+      ...cfBindingsFor(items, released, items.length),
+      CFStringGetLength: (value: unknown) => {
+        calls.push(`length:${String(value)}`);
+        return typeof value === 'string' ? value.length : -1;
+      },
+      CFStringGetMaximumSizeForEncoding: (length: number, encoding: number) => {
+        calls.push(`max:${length}:${encoding}`);
+        return length * 4;
+      },
+      CFStringGetCString: (
+        value: unknown,
+        buffer: Buffer,
+        bufferSize: number,
+        encoding: number,
+      ) => {
+        calls.push(`cstring:${String(value)}:${bufferSize}:${encoding}`);
+        if (typeof value !== 'string') return false;
+        const bytes = Buffer.from(value, 'utf8');
+        if (bytes.length + 1 > bufferSize) return false;
+        bytes.copy(buffer);
+        buffer.writeUInt8(0, bytes.length);
+        return true;
+      },
+    };
+
+    const result = parseInterfaceArray(scBindings, cf, { tag: 'cf-array' });
+
+    expect(result).toEqual([
+      {
+        bsdName: 'en0',
+        interfaceType: 'Wi‑Fi',
+        ipv4Addresses: [],
+        ipv6Addresses: [],
+      },
+    ]);
+    // Every string goes through the three CoreFoundation conversion calls with
+    // kCFStringEncodingUTF8; none is read as a raw C string.
+    expect(calls).toContain(`length:en0`);
+    expect(calls).toContain(`length:Wi‑Fi`);
+    expect(calls).toContain('max:3:134217984');
+    expect(calls.filter((call) => call.startsWith('cstring:'))).toHaveLength(2);
+    expect(calls.filter((call) => call.endsWith(':134217984'))).toHaveLength(4);
+    expect(calls.some((call) => call.includes('undefined'))).toBe(false);
+  });
+
+  it('falls back honestly when CFString conversion fails', () => {
+    const released: unknown[] = [];
+    const items = [
+      { bsd: 'en0', type: 'IEEE8021' },
+      { bsd: 'en1', type: 'AirPort' },
+    ];
+    const cf = {
+      ...cfBindingsFor(items, released, items.length),
+      CFStringGetCString: (value: unknown, buffer: Buffer, bufferSize: number) => {
+        // Fail conversion only for the en1 BSD name, and for all types.
+        if (value === 'en1' || value === 'IEEE8021' || value === 'AirPort') return false;
+        const bytes = Buffer.from(String(value), 'utf8');
+        if (bytes.length + 1 > bufferSize) return false;
+        bytes.copy(buffer);
+        buffer.writeUInt8(0, bytes.length);
+        return true;
+      },
+    };
+
+    const result = parseInterfaceArray(scBindings, cf, { tag: 'cf-array' });
+
+    expect(result).toEqual([
+      { bsdName: 'en0', interfaceType: '', ipv4Addresses: [], ipv6Addresses: [] },
+    ]);
+    expect(released).toEqual([{ tag: 'cf-array' }]);
+  });
 });
 
 describe('interface enumeration child script', () => {
@@ -202,7 +307,13 @@ describe('interface enumeration child script', () => {
     expect(script).toContain('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation');
     // The single-source-of-truth walk is embedded verbatim, not duplicated.
     expect(script).toContain('parseInterfaceArray');
+    expect(script).toContain(parseInterfaceArray.toString());
     expect(script).toContain('SCNetworkInterfaceGetBSDName');
+    expect(script).toContain('CFStringGetLength');
+    expect(script).toContain('CFStringGetMaximumSizeForEncoding');
+    expect(script).toContain('CFStringGetCString');
+    // Every native call is traced so a crash pinpoints the exact function.
+    expect(script).toContain(`mark('call:' + label + ':' + name)`);
     // Failure diagnostics depend on these markers.
     expect(script).toContain('phase:child-started');
     expect(script).toContain('phase:ffi-imported');
