@@ -14,6 +14,7 @@ NON-DURABLE warning.
 | users, sessions, refresh/reset/verification tokens, audit | `identity/postgres.ts` | `identity-postgres.integration.test.ts` |
 | device credentials, refresh tokens, enrollment requests, remote audit | `remote-client-store.ts` | `durable-state-postgres.integration.test.ts` |
 | cloud-to-device command queue (allowlisted commands, leases, acknowledgements) | `device-command-store.ts` | `device-command-api.test.ts` (real PostgreSQL: concurrent pollers, restart, lease retry) |
+| latest device-reported network telemetry (one report per device, replaced on each report) | `device-telemetry-store.ts` | `device-telemetry-store.test.ts` (memory + real PostgreSQL contract, DB constraints, rollback/re-apply) and `device-data-plane.test.ts` |
 | organizations, projects, workspaces, memberships and roles | `identity/postgres.ts` | `tenancy-postgres.integration.test.ts` |
 | platform settings (zero-cost mode) | `PlatformSetting` via `durability.ts` | `durable-state-postgres.integration.test.ts` |
 | incidents and notifications | `notifications.ts` | `durable-state-postgres.integration.test.ts` |
@@ -28,7 +29,8 @@ federation store is injected.
 
 - Event bus: in-process fan-out of runtime events inside one instance. It is not a source of truth and carries no
   state that must survive a restart.
-- Network monitor measurements: ephemeral probe samples, rebuilt on start.
+- Network monitor measurements: ephemeral probe samples, rebuilt on start. They serve the API server's
+  own network status; device snapshot/analytics read the durable `DeviceTelemetry` report of that device.
 - API simulation runtime decisions and incidents: simulation output, never production authority.
 
 `ResilienceRuntime` stays the only mutation authority; none of these stores is a second control plane.

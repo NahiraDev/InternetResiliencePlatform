@@ -545,3 +545,18 @@ model DeviceCommand {
   @@index([deviceId, status, createdAt])
   @@index([status, leaseExpiresAt])
 }
+
+model DeviceTelemetry {
+  deviceId              String   @id
+  connection            String
+  interfaceCount        Int
+  defaultRouteAvailable Boolean
+  dnsReachable          Boolean
+  sampleCount           Int
+  availabilityPercent   Float
+  medianLatencyMs       Float?
+  packetLossPercent     Float
+  capturedAt            DateTime @db.Timestamptz(3)
+  reportedAt            DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+  @@index([reportedAt])
+}

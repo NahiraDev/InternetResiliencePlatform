@@ -16,6 +16,7 @@ import { NotificationIncidentCenter } from './notifications.js';
 import { registerRemoteClientRoutes } from './remote-client-api.js';
 import { createPostgresRemoteClientStore } from './remote-client-store.js';
 import { createPostgresDeviceCommandStore } from './device-command-store.js';
+import { createPostgresDeviceTelemetryStore } from './device-telemetry-store.js';
 
 /**
  * Real-PostgreSQL evidence for issue #410 (state that used to live in process memory): remote-client
@@ -304,7 +305,8 @@ maybe('PostgreSQL durable API state (real database)', () => {
         mailer,
         remoteClientStore: createPostgresRemoteClientStore(sql, keys),
         settings: createPostgresSettingsStore(sql),
-      deviceCommandStore: createPostgresDeviceCommandStore(sql),
+        deviceCommandStore: createPostgresDeviceCommandStore(sql),
+        deviceTelemetryStore: createPostgresDeviceTelemetryStore(sql),
       });
       return { app, identity, sql };
     };

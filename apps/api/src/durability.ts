@@ -8,6 +8,11 @@ import {
   type DeviceCommandStore,
 } from './device-command-store.js';
 import {
+  createMemoryDeviceTelemetryStore,
+  createPostgresDeviceTelemetryStore,
+  type DeviceTelemetryStore,
+} from './device-telemetry-store.js';
+import {
   createMemoryRemoteClientStore,
   createPostgresRemoteClientStore,
   type RemoteClientKeys,
@@ -87,6 +92,7 @@ export interface DurableStores {
   readonly identity: IdentityRepositories;
   readonly remoteClient: RemoteClientStore;
   readonly deviceCommands: DeviceCommandStore;
+  readonly deviceTelemetry: DeviceTelemetryStore;
   readonly settings: SettingsStore;
 }
 
@@ -107,6 +113,7 @@ export const resolveDurableStores = (
       identity: createPostgresIdentityRepositories(sql),
       remoteClient: createPostgresRemoteClientStore(sql, keys),
       deviceCommands: createPostgresDeviceCommandStore(sql),
+      deviceTelemetry: createPostgresDeviceTelemetryStore(sql),
       settings: createPostgresSettingsStore(sql),
     };
   }
@@ -122,6 +129,7 @@ export const resolveDurableStores = (
     identity: createMemoryIdentityRepositories(),
     remoteClient: createMemoryRemoteClientStore(keys),
     deviceCommands: createMemoryDeviceCommandStore(),
+    deviceTelemetry: createMemoryDeviceTelemetryStore(),
     settings: createMemorySettingsStore(),
   };
 };
