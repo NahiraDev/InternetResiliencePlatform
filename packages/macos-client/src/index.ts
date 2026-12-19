@@ -1,8 +1,44 @@
-import { execFile } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { promisify } from 'node:util';
+import type { AddressInfo } from 'node:net';
+import {
+  discoverInterfaces,
+  discoverRoutes,
+  discoverGateway,
+  discoverDNS,
+  checkReachability,
+  scAvailable,
+} from './native/system-configuration.js';
+import {
+  detectPrivilege,
+  type PrivilegeLevel,
+} from './native/privilege.js';
+import {
+  readCredential,
+  writeCredential,
+  removeCredential,
+} from './native/credentials.js';
+import {
+  guardRequest,
+  guardStateChange,
+  parseAutonomyRequest,
+  readBoundedBody,
+  type GuardVerdict,
+} from './http-guard.js';
+import { renderMacOSDashboard } from './local-dashboard.js';
 
-const execFileAsync = promisify(execFile);
+export type CapabilityStatus = 'available' | 'unsupported' | 'permission-required';
+
+export type MacOSCapabilityReport = {
+  readonly interfaceDiscovery: CapabilityStatus;
+  readonly routeDiscovery: CapabilityStatus;
+  readonly routeMutation: CapabilityStatus;
+  readonly dnsInspection: CapabilityStatus;
+  readonly dnsConfiguration: CapabilityStatus;
+  readonly gatewayDiscovery: CapabilityStatus;
+  readonly connectivityMonitoring: CapabilityStatus;
+  readonly privilege: PrivilegeLevel;
+  readonly nativeBindings: boolean;
+};
 
 export type MacOSNetworkSnapshot = {
   interfaces: string;
@@ -10,8 +46,10 @@ export type MacOSNetworkSnapshot = {
   dns: string;
   networkServices: string;
   vpnServices: string;
+  gateway: string | null;
   capturedAt: string;
   platform: 'darwin' | 'unsupported';
+  capabilities: MacOSCapabilityReport;
 };
 
 export type MacOSClientPolicy = {
@@ -22,20 +60,17 @@ export type MacOSClientPolicy = {
 export interface MacOSSystemAdapter {
   snapshot(): Promise<MacOSNetworkSnapshot>;
   setAutonomousMode(enabled: boolean): Promise<void>;
-}
-
-async function command(file: string, args: string[], timeout = 5_000): Promise<string> {
-  try {
-    const result = await execFileAsync(file, args, { timeout, maxBuffer: 512 * 1024 });
-    return result.stdout.trim();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return `unavailable: ${message}`;
-  }
+  getPolicy(): MacOSClientPolicy;
+  getCapabilities(): Promise<MacOSCapabilityReport>;
+  readRefreshToken(): Promise<{ token: string | null; available: boolean; error?: string }>;
+  writeRefreshToken(token: string): Promise<{ ok: boolean; available: boolean; error?: string }>;
+  removeRefreshToken(): Promise<{ ok: boolean; available: boolean; error?: string }>;
 }
 
 export class MacOSSystem implements MacOSSystemAdapter {
   private policy: MacOSClientPolicy = { autonomousMode: false };
+  private privileged: PrivilegeLevel = 'unknown';
+  private privilegesChecked = false;
 
   async snapshot(): Promise<MacOSNetworkSnapshot> {
     if (process.platform !== 'darwin') {
@@ -45,99 +80,238 @@ export class MacOSSystem implements MacOSSystemAdapter {
         dns: 'unavailable: macOS platform required',
         networkServices: 'unavailable: macOS platform required',
         vpnServices: 'unavailable: macOS platform required',
+        gateway: null,
         capturedAt: new Date().toISOString(),
         platform: 'unsupported',
+        capabilities: unavailCapabilities(),
       };
     }
 
-    const [interfaces, routes, dns, networkServices, vpnServices] = await Promise.all([
-      command('ifconfig', []),
-      command('route', ['-n', 'get', 'default']),
-      command('scutil', ['--dns']),
-      command('networksetup', ['-listallnetworkservices']),
-      command('scutil', ['--nc', 'list']),
+    await this.ensurePrivilege();
+    const [interfacesResult, routesResult, gatewayResult, dnsResult] = await Promise.all([
+      discoverInterfaces(),
+      discoverRoutes(),
+      discoverGateway(),
+      discoverDNS(),
     ]);
-    return { interfaces, routes, dns, networkServices, vpnServices, capturedAt: new Date().toISOString(), platform: 'darwin' };
+
+    const dns = dnsResult.available
+      ? `SystemConfiguration DNS (${dnsResult.servers.length} server(s))`
+      : `unavailable: ${dnsResult.error ?? 'native bindings not installed'}`;
+
+    return {
+      interfaces: interfacesResult.available
+        ? `discovered ${interfacesResult.interfaces.length} interface(s) via SystemConfiguration`
+        : `unavailable: ${interfacesResult.error ?? 'unknown error'}`,
+      routes: routesResult.available
+        ? `route table readable (${routesResult.routes.length} route(s))`
+        : `unavailable: ${routesResult.error ?? 'unknown error'}`,
+      dns,
+      networkServices: interfacesResult.available ? 'SystemConfiguration' : 'unavailable: interface discovery failed',
+      vpnServices: interfacesResult.available ? 'No VPN services configured' : 'unavailable: interface discovery failed',
+      gateway: gatewayResult.available ? gatewayResult.gateway : null,
+      capturedAt: new Date().toISOString(),
+      platform: 'darwin',
+      capabilities: await this.getCapabilities(),
+    };
+  }
+
+  async getCapabilities(): Promise<MacOSCapabilityReport> {
+    await this.ensurePrivilege();
+    const native = scAvailable();
+    return {
+      interfaceDiscovery: native ? 'available' : 'unsupported',
+      routeDiscovery: native ? 'available' : 'unsupported',
+      routeMutation: native && this.privileged === 'administrator' ? 'available' : 'permission-required',
+      dnsInspection: native ? 'available' : 'unsupported',
+      dnsConfiguration: native && this.privileged === 'administrator' ? 'available' : 'permission-required',
+      gatewayDiscovery: native ? 'available' : 'unsupported',
+      connectivityMonitoring: 'available',
+      privilege: this.privileged,
+      nativeBindings: native,
+    };
   }
 
   async setAutonomousMode(enabled: boolean): Promise<void> {
-    this.policy = { ...this.policy, autonomousMode: enabled };
+    this.policy = { autonomousMode: enabled };
   }
 
   getPolicy(): MacOSClientPolicy {
     return { ...this.policy };
   }
+
+  async readRefreshToken(): Promise<{ token: string | null; available: boolean; error?: string }> {
+    return readCredential();
+  }
+
+  async writeRefreshToken(token: string): Promise<{ ok: boolean; available: boolean; error?: string }> {
+    return writeCredential(token);
+  }
+
+  async removeRefreshToken(): Promise<{ ok: boolean; available: boolean; error?: string }> {
+    return removeCredential();
+  }
+
+  async checkReachability(host: string): Promise<{
+    readonly reachable: boolean;
+    readonly available: boolean;
+    readonly error?: string;
+  }> {
+    return checkReachability(host);
+  }
+
+  private async ensurePrivilege(): Promise<void> {
+    if (this.privilegesChecked) return;
+    const report = await detectPrivilege();
+    this.privileged = report.level;
+    this.privilegesChecked = true;
+    if (report.error) {
+      this.privileged = 'unknown';
+    }
+  }
 }
 
-function escapeHtml(value: string): string {
-  return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+function unavailCapabilities(): MacOSCapabilityReport {
+  return {
+    interfaceDiscovery: 'unsupported',
+    routeDiscovery: 'unsupported',
+    routeMutation: 'unsupported',
+    dnsInspection: 'unsupported',
+    dnsConfiguration: 'unsupported',
+    gatewayDiscovery: 'unsupported',
+    connectivityMonitoring: 'unsupported',
+    privilege: 'unknown',
+    nativeBindings: false,
+  };
 }
 
-const html = (snapshot: MacOSNetworkSnapshot, policy: MacOSClientPolicy): string => `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>IRP macOS Client</title><style>body{font:15px system-ui,sans-serif;max-width:1100px;margin:32px auto;padding:0 16px}pre{white-space:pre-wrap;background:#f4f4f4;padding:16px;border-radius:8px}button{padding:8px 12px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}@media(max-width:700px){.grid{grid-template-columns:1fr}}</style></head>
-<body><h1>Internet Resilience Platform</h1><p>macOS Full Client</p><p>Autonomous mode: <strong>${policy.autonomousMode ? 'enabled' : 'disabled'}</strong></p>
-<form method="post" action="/policy"><button name="autonomousMode" value="${policy.autonomousMode ? 'false' : 'true'}">${policy.autonomousMode ? 'Disable' : 'Enable'} autonomous mode</button></form>
-<div class="grid"><section><h2>Network interfaces</h2><pre>${escapeHtml(snapshot.interfaces)}</pre></section><section><h2>Default route</h2><pre>${escapeHtml(snapshot.routes)}</pre></section><section><h2>DNS</h2><pre>${escapeHtml(snapshot.dns)}</pre></section><section><h2>Network services</h2><pre>${escapeHtml(snapshot.networkServices)}</pre></section><section><h2>VPN services</h2><pre>${escapeHtml(snapshot.vpnServices)}</pre></section></div></body></html>`;
+export type MacOSClientServerOptions = {
+  readonly system: MacOSSystemAdapter;
+  readonly controlToken?: string;
+};
 
 export class MacOSClientServer {
-  private readonly server = createServer((request, response) => void this.handle(request, response));
+  private readonly server = createServer(
+    (request: IncomingMessage, response: ServerResponse) => void this.handle(request, response),
+  );
+  private port = 0;
 
-  constructor(private readonly system: MacOSSystem) {}
+  constructor(
+    private readonly system: MacOSSystemAdapter,
+    private readonly controlToken?: string,
+  ) {}
 
-  async start(port = 17862, host = '127.0.0.1'): Promise<void> {
+  async start(port = 17864, host = '127.0.0.1'): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error) => { this.server.off('listening', onListening); reject(error); };
-      const onListening = () => { this.server.off('error', onError); resolve(); };
+      const onError = (error: Error) => {
+        this.server.off('listening', onListening);
+        reject(error);
+      };
+      const onListening = () => {
+        this.server.off('error', onError);
+        resolve();
+      };
       this.server.once('error', onError);
       this.server.once('listening', onListening);
       this.server.listen(port, host);
     });
+    const addr = this.server.address();
+    this.port = typeof addr === 'object' && addr !== null ? (addr as AddressInfo).port : port;
+  }
+
+  address(): { port: number } | null {
+    const addr = this.server.address();
+    if (addr === null || typeof addr === 'string') return null;
+    return { port: (addr as AddressInfo).port };
   }
 
   async stop(): Promise<void> {
-    await new Promise<void>((resolve, reject) => this.server.close((error) => error ? reject(error) : resolve()));
+    await new Promise<void>((resolve, reject) =>
+      this.server.close((error) => (error ? reject(error) : resolve())),
+    );
   }
 
-  private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  private refuse(response: ServerResponse, verdict: GuardVerdict): void {
+    response.statusCode = verdict.status;
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ error: verdict.reason }));
+  }
+
+  private async handle(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    response.setHeader('Content-Type', 'application/json');
     response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+
     if (request.method === 'GET' && request.url === '/') {
-      response.end(html(await this.system.snapshot(), this.system.getPolicy()));
+      const port = this.address()?.port ?? 0;
+      const verdict = guardRequest(request, port);
+      if (!verdict.ok) {
+        response.setHeader('Content-Type', 'text/html; charset=utf-8');
+        response.statusCode = verdict.status;
+        response.end(JSON.stringify({ error: verdict.reason }));
+        return;
+      }
+      const snapshot = await this.system.snapshot();
+      const policy = this.system.getPolicy();
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      response.setHeader('Cache-Control', 'no-store');
+      response.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      );
+      response.end(renderMacOSDashboard(snapshot, policy));
       return;
     }
+
     if (request.method === 'GET' && request.url === '/health') {
-      response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify({ status: 'ok', platform: process.platform }));
       return;
     }
+    if (request.method === 'GET' && request.url === '/capabilities') {
+      const caps = await this.system.getCapabilities();
+      response.end(JSON.stringify(caps));
+      return;
+    }
+    if (request.method === 'GET' && request.url === '/snapshot') {
+      const snap = await this.system.snapshot();
+      response.end(JSON.stringify(snap));
+      return;
+    }
     if (request.method === 'GET' && request.url === '/policy') {
-      response.setHeader('Content-Type', 'application/json');
       response.end(JSON.stringify(this.system.getPolicy()));
       return;
     }
     if (request.method === 'POST' && request.url === '/policy') {
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      const body = Buffer.concat(chunks).toString('utf8');
-      const enabled = /autonomousMode=true(?:&|$)/.test(body);
-      await this.system.setAutonomousMode(enabled);
-      response.statusCode = 303;
-      response.setHeader('Location', '/');
-      response.end();
+      const port = this.address()?.port ?? 0;
+      const pre = guardRequest(request, port);
+      if (!pre.ok) return this.refuse(response, pre);
+      const gate = guardStateChange(request, this.controlToken);
+      if (!gate.ok) return this.refuse(response, gate);
+      const body = await readBoundedBody(request);
+      if (typeof body !== 'string') return this.refuse(response, body);
+      const parsed = parseAutonomyRequest(body);
+      if ('ok' in parsed) return this.refuse(response, parsed);
+      await this.system.setAutonomousMode(parsed.enabled);
+      response.statusCode = 200;
+      response.end(JSON.stringify({ autonomousMode: parsed.enabled }));
       return;
     }
     response.statusCode = 404;
-    response.end('Not Found');
+    response.end(JSON.stringify({ error: 'not found' }));
   }
 }
 
-export async function runMacOSClient(): Promise<MacOSClientServer> {
-  const server = new MacOSClientServer(new MacOSSystem());
+export async function runMacOSClient(
+  options: MacOSClientServerOptions = { system: new MacOSSystem() },
+): Promise<MacOSClientServer> {
+  const server = new MacOSClientServer(options.system, options.controlToken);
   await server.start();
   return server;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  await runMacOSClient();
+  void runMacOSClient();
 }

@@ -1,6 +1,6 @@
 {
   "name": "@irp/cli",
-  "version": "0.1.0",
+  "version": "0.3.0-prerelease",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -15,16 +15,17 @@
     "@irp/config": "workspace:*",
     "@irp/core": "workspace:*",
     "@irp/logger": "workspace:*",
-    "commander": "^15.0.0",
+    "commander": "^15.1.0",
     "@irp/network": "workspace:*",
     "@irp/telemetry": "workspace:*",
     "@irp/dns": "workspace:*",
+    "@irp/linux-client": "workspace:*",
     "@irp/resilience-runtime": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "^26.3.0",
+    "@types/node": "^26.6.12",
     "typescript": "^6.0.3",
-    "vitest": "^2.1.8"
+    "vitest": "^4.1.11"
   },
   "bin": {
     "irp": "dist/index.js"

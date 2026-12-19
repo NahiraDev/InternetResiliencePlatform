@@ -2,10 +2,11 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { findConflictMarkers, scanCommittedConflictMarkers } from './conflict-markers.mjs';
 
 const root = process.cwd();
 const errors = [];
-const skip = new Set(['.git', 'node_modules', 'dist', '.turbo', 'coverage']);
+const skip = new Set(['.git', 'node_modules', 'dist', 'dist.disabled', '.turbo', 'coverage']);
 const files = [];
 
 const walk = (dir) => {
@@ -27,8 +28,7 @@ const readJson = (file) => {
 };
 
 const isGitHubTokenRelevantPath = (rel) =>
-  rel.startsWith('.github/') ||
-  /\.(?:cjs|js|mjs|ts|tsx|json|ya?ml|sql|prisma|sh)$/.test(rel);
+  rel.startsWith('.github/') || /\.(?:cjs|js|mjs|ts|tsx|json|ya?ml|sql|prisma|sh)$/.test(rel);
 
 const githubTokenLegacyAssumptions = [
   /(?:GITHUB_TOKEN|GH_TOKEN|github.{0,40}token|installation.{0,40}token)[^\n]{0,160}\.length\s*(?:===|!==|==|!=)\s*40\b/i,
@@ -76,11 +76,14 @@ const validateMarkdownLinks = () => {
 
 walk(root);
 
+const conflictMarkerFiles = new Set();
+
 for (const file of files) {
   const rel = relative(root, file);
   const text = readFileSync(file, 'utf8');
 
-  if (/(^|\r?\n)(?:<{7}|={7}|>{7})(?:\r?\n|$)/.test(text)) {
+  if (findConflictMarkers(text).length > 0) {
+    conflictMarkerFiles.add(rel);
     errors.push(`${rel} contains merge-conflict markers`);
   }
 
@@ -89,7 +92,9 @@ for (const file of files) {
   if (isGitHubTokenRelevantPath(rel)) {
     for (const pattern of githubTokenLegacyAssumptions) {
       if (pattern.test(text)) {
-        errors.push(`${rel} contains a legacy GitHub token length/truncation assumption; treat GitHub tokens as opaque values`);
+        errors.push(
+          `${rel} contains a legacy GitHub token length/truncation assumption; treat GitHub tokens as opaque values`,
+        );
         break;
       }
     }
@@ -97,6 +102,22 @@ for (const file of files) {
 }
 
 validateMarkdownLinks();
+
+// Committed-tree scan: the working-tree walk above only sees what is on disk.
+// A conflict marker that was committed and then locally cleaned up must still
+// fail validation, so the committed content of HEAD is inspected as well.
+const committedConflictMarkers = scanCommittedConflictMarkers(root);
+
+if (!committedConflictMarkers.scanned) {
+  console.warn(
+    `warning: committed merge-conflict scan skipped (${committedConflictMarkers.reason ?? 'unknown reason'})`,
+  );
+} else {
+  for (const rel of committedConflictMarkers.files) {
+    if (conflictMarkerFiles.has(rel)) continue;
+    errors.push(`${rel} contains committed merge-conflict markers`);
+  }
+}
 
 const workspace = readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8');
 for (const expected of ['apps/*', 'packages/*']) {
@@ -114,6 +135,21 @@ const noTestExceptionNames = new Set(noTestExceptions.map((entry) => entry.packa
 for (const artifact of ['package-lock.json', 'yarn.lock', 'bun.lockb']) {
   if (existsSync(join(root, artifact))) {
     errors.push(`forbidden package-manager artifact present: ${artifact}`);
+  }
+}
+
+// Check for package-manager stores tracked in git (e.g., .pnpm-store/, node_modules/.pnpm-store, etc.)
+const packageManagerStores = [
+  '.pnpm-store/',
+  'node_modules/.pnpm-store/',
+  '.yarn/',
+  '.bun/',
+];
+for (const store of packageManagerStores) {
+  // Check if any tracked file matches this pattern
+  const check = spawnSync('git', ['ls-files', store], { cwd: root, encoding: 'utf8' });
+  if (check.status === 0 && check.stdout.trim()) {
+    errors.push(`package-manager store tracked in git: ${store}`);
   }
 }
 
@@ -197,8 +233,9 @@ if (existsSync(examplesRoot)) {
       errors.push(`examples/${name} is missing README.md`);
     }
 
-    const executableFiles = readdirSync(exampleRoot, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && /\.(?:mjs|cjs|js|sh)$/.test(entry.name));
+    const executableFiles = readdirSync(exampleRoot, { withFileTypes: true }).filter(
+      (entry) => entry.isFile() && /\.(?:mjs|cjs|js|sh)$/.test(entry.name),
+    );
     if (executableFiles.length === 0) {
       errors.push(`examples/${name} has no executable entry point`);
     }
@@ -236,7 +273,9 @@ for (const file of workflows) {
     /irp-source-\$\{\{\s*github\.event\.workflow_run\.head_sha\s*\}\}/m.test(text);
 
   if (!hasCheckout && !hasTrustedArtifactHandoff) {
-    errors.push(`${rel} missing supported actions/checkout action or approved trusted artifact handoff`);
+    errors.push(
+      `${rel} missing supported actions/checkout action or approved trusted artifact handoff`,
+    );
   }
 
   if (!/uses:\s*actions\/setup-node@v(?:4|5|6|7)(?:\b|$)/m.test(text)) {
@@ -259,6 +298,17 @@ for (const required of [
   }
 }
 
+const architecture = spawnSync('node', ['scripts/architecture/validate-architecture.mjs'], {
+  cwd: root,
+  encoding: 'utf8',
+});
+
+if (architecture.status !== 0) {
+  errors.push(
+    `architecture contract validation failed: ${architecture.stderr || architecture.stdout}`,
+  );
+}
+
 const turbo = spawnSync('pnpm', ['exec', 'turbo', 'run', 'build', '--dry=json'], {
   cwd: root,
   encoding: 'utf8',
@@ -266,6 +316,19 @@ const turbo = spawnSync('pnpm', ['exec', 'turbo', 'run', 'build', '--dry=json'],
 
 if (turbo.status !== 0) {
   errors.push(`turbo graph validation failed: ${turbo.stderr || turbo.stdout}`);
+}
+
+// Issue #273 task 10: gate CI on the architecture archaeology/drift register.
+// CRITICAL findings (missing or bypassed canonical authority) fail validation.
+const archaeology = spawnSync('node', ['scripts/archaeology.mjs'], {
+  cwd: root,
+  encoding: 'utf8',
+});
+
+if (archaeology.status !== 0) {
+  errors.push(
+    `architecture archaeology found CRITICAL drift: ${archaeology.stderr || archaeology.stdout}`,
+  );
 }
 
 if (errors.length) {

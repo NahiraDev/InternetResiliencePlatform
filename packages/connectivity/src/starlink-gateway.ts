@@ -53,13 +53,13 @@ export interface StarlinkGatewayProbe {
 }
 
 /**
- * Adapts externally managed Starlink egress gateways into the normal
- * ConnectivityProvider/ConnectivityManager pipeline.
+ * Observes externally managed Starlink gateway endpoints.
  *
- * The adapter deliberately does not contain credentials, public endpoints,
- * or provider-specific configuration. Operators supply a reachable gateway
- * endpoint through their own configuration/secret management and implement
- * the probe/activation boundary appropriate to their tunnel runtime.
+ * This adapter is intentionally probe-only: it does not create, connect, activate,
+ * route through or tear down a tunnel. A healthy probe is not proof that this host
+ * has an active egress path. The source therefore never advertises activation or
+ * tunnelling capabilities and cannot be selected by ConnectivityManager failover.
+ * A production integration must compose the real tunnel lifecycle separately.
  */
 export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
   readonly id = 'starlink-external-gateways';
@@ -68,10 +68,7 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
   private readonly profiles: readonly StarlinkGatewayProfile[];
   private readonly probeGateway: StarlinkGatewayProbe;
 
-  constructor(
-    profiles: readonly StarlinkGatewayProfile[],
-    probeGateway: StarlinkGatewayProbe,
-  ) {
+  constructor(profiles: readonly StarlinkGatewayProfile[], probeGateway: StarlinkGatewayProbe) {
     this.validateProfiles(profiles);
     this.profiles = profiles.map((profile) => ({
       ...profile,
@@ -82,19 +79,7 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
   }
 
   capabilities(): ConnectivityCapability[] {
-    return [
-      'connect',
-      'disconnect',
-      'activate',
-      'deactivate',
-      'monitor',
-      'health-check',
-      'supports-ipv4',
-      'supports-ipv6',
-      'supports-default-route',
-      'supports-dns',
-      'supports-tunneling',
-    ];
+    return ['monitor', 'health-check'];
   }
 
   async discover(): Promise<ConnectivityResource[]> {
@@ -111,10 +96,10 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
     const profile = this.requireProfile(resourceId);
     const health = await this.probeGateway.probe(profile);
     return health.status === 'healthy'
-      ? 'active'
+      ? 'available'
       : health.status === 'degraded'
         ? 'degraded'
-        : 'failed';
+        : 'unavailable';
   }
 
   async getHealth(resourceId?: string): Promise<ConnectivityHealth> {
@@ -122,11 +107,12 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
   }
 
   async connect(resourceId: string): Promise<ConnectivityOperationResult> {
-    const profile = this.requireProfile(resourceId);
-    const health = await this.probeGateway.probe(profile);
-    return health.status === 'unhealthy'
-      ? { ok: false, resourceId, state: 'failed', error: 'Starlink gateway health check failed' }
-      : { ok: true, resourceId, state: health.status === 'healthy' ? 'active' : 'degraded', metadata: { operation: 'verify-external-gateway' } };
+    this.requireProfile(resourceId);
+    return {
+      ok: false,
+      resourceId,
+      error: 'External gateway adapter is probe-only; a separate tunnel runtime must establish connectivity',
+    };
   }
 
   async disconnect(resourceId: string): Promise<ConnectivityOperationResult> {
@@ -134,8 +120,7 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
     return {
       ok: false,
       resourceId,
-      state: 'active',
-      error: 'External Starlink gateway lifecycle is managed by its tunnel runtime',
+      error: 'External gateway adapter is probe-only and owns no active connection to disconnect',
     };
   }
 
@@ -155,7 +140,12 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
       providerId: this.id,
       id: profile.id,
       type: this.type,
-      state: health.status === 'healthy' ? 'active' : health.status === 'degraded' ? 'degraded' : 'unavailable',
+      state:
+        health.status === 'healthy'
+          ? 'available'
+          : health.status === 'degraded'
+            ? 'degraded'
+            : 'unavailable',
       addresses: [],
       dnsServers: [],
       capabilities: this.capabilities(),
@@ -167,6 +157,8 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
         source: profile.source,
         protocol: profile.protocol,
         endpointConfigured: true,
+        observationOnly: true,
+        lifecycleOwner: 'external-tunnel-runtime',
         ...profile.metadata,
         tags: [...(profile.tags ?? [])],
       },
@@ -175,7 +167,9 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
 
   private requireProfile(resourceId?: string): StarlinkGatewayProfile {
     if (!resourceId) throw new Error('Starlink gateway resourceId is required');
-    const profile = this.profiles.find((candidate) => candidate.id === resourceId && candidate.enabled !== false);
+    const profile = this.profiles.find(
+      (candidate) => candidate.id === resourceId && candidate.enabled !== false,
+    );
     if (!profile) throw new Error(`Unknown Starlink gateway resource: ${resourceId}`);
     return profile;
   }
@@ -187,8 +181,12 @@ export class ExternalStarlinkGatewayProvider implements ConnectivityProvider {
       if (ids.has(profile.id)) throw new Error(`Duplicate Starlink gateway id: ${profile.id}`);
       ids.add(profile.id);
       if (!profile.name.trim()) throw new Error(`Starlink gateway ${profile.id} name is required`);
-      if (!profile.endpoint.trim()) throw new Error(`Starlink gateway ${profile.id} endpoint is required`);
-      if (profile.priority !== undefined && (!Number.isInteger(profile.priority) || profile.priority < 0)) {
+      if (!profile.endpoint.trim())
+        throw new Error(`Starlink gateway ${profile.id} endpoint is required`);
+      if (
+        profile.priority !== undefined &&
+        (!Number.isInteger(profile.priority) || profile.priority < 0)
+      ) {
         throw new Error(`Starlink gateway ${profile.id} priority must be a non-negative integer`);
       }
     }
