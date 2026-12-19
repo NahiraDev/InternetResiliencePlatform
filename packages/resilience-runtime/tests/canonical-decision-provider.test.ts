@@ -177,6 +177,41 @@ describe('CanonicalDecisionProvider', () => {
     });
   });
 
+  it('synthesizes gateway failover from an unreachable egress observation that carries no destination', async () => {
+    const provider = new CanonicalDecisionProvider();
+    for (const metric of ['destination_egress_reachable', 'destination_egress_reachable_ipv6']) {
+      const observationBatch = batch({ [metric]: false });
+      const observationSnapshot = {
+        ...observationBatch,
+        observations: observationBatch.observations.map((observation) => ({
+          ...observation,
+          metadata: { egressTarget: '198.51.100.10:18080' },
+          status: 'failed' as const,
+        })),
+      };
+      const result = await provider.decide(
+        [
+          {
+            id: `incident-${metric}`,
+            schemaVersion: 1,
+            createdAt: new Date().toISOString(),
+            correlationId: 'test-correlation',
+            source: 'test',
+            metadata: {},
+            rootCause: `connectivity_${metric}`,
+            affectedComponents: ['connectivity'],
+            confidence: 0.95,
+            evidence: [metric],
+            correlationReason: 'test',
+            classification: 'independent_failure',
+          },
+        ],
+        context(observationSnapshot),
+      );
+      expect(result.some((candidate) => candidate.intent === 'connectivity_failover')).toBe(true);
+    }
+  });
+
   it('routes IPv6 failover and failback observations through the same decision loop', async () => {
     let evaluations = 0;
     const provider = new CanonicalDecisionProvider(undefined, {
