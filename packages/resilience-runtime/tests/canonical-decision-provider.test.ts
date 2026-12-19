@@ -177,6 +177,102 @@ describe('CanonicalDecisionProvider', () => {
     });
   });
 
+  it('synthesizes gateway failover from an unreachable egress observation that carries no destination', async () => {
+    const provider = new CanonicalDecisionProvider();
+    for (const metric of ['destination_egress_reachable', 'destination_egress_reachable_ipv6']) {
+      const observationBatch = batch({ [metric]: false });
+      const observationSnapshot = {
+        ...observationBatch,
+        observations: observationBatch.observations.map((observation) => ({
+          ...observation,
+          metadata: { egressTarget: '198.51.100.10:18080' },
+          status: 'failed' as const,
+        })),
+      };
+      const result = await provider.decide(
+        [
+          {
+            id: `incident-${metric}`,
+            schemaVersion: 1,
+            createdAt: new Date().toISOString(),
+            correlationId: 'test-correlation',
+            source: 'test',
+            metadata: {},
+            rootCause: `connectivity_${metric}`,
+            affectedComponents: ['connectivity'],
+            confidence: 0.95,
+            evidence: [metric],
+            correlationReason: 'test',
+            classification: 'independent_failure',
+          },
+        ],
+        context(observationSnapshot),
+      );
+      expect(result.some((candidate) => candidate.intent === 'connectivity_failover')).toBe(true);
+    }
+  });
+
+  it('routes IPv6 failover and failback observations through the same decision loop', async () => {
+    let evaluations = 0;
+    const provider = new CanonicalDecisionProvider(undefined, {
+      pathEvidence: {
+        evaluate: async () => {
+          evaluations += 1;
+          return {
+            destination: '::/0',
+            recommendation: 'switch',
+            currentPathId: 'path:ipv6-primary',
+            selectedPathId: 'path:ipv6-secondary',
+            currentScore: 0,
+            selectedScore: 90,
+            candidatePaths: [
+              {
+                id: 'path:ipv6-primary',
+                type: 'direct',
+                score: 0,
+                state: 'failed',
+                failureDomains: ['isp-a'],
+              },
+              {
+                id: 'path:ipv6-secondary',
+                type: 'direct',
+                score: 90,
+                state: 'available',
+                failureDomains: ['isp-b'],
+              },
+            ],
+            diverseAlternativeCount: 1,
+            confidence: 0.9,
+            expectedBenefit: 0.9,
+            risk: 0.1,
+            explanation: ['the active IPv6 uplink failed and a healthy alternative is available'],
+          };
+        },
+      },
+    });
+
+    for (const [metric, value] of [
+      ['destination_egress_reachable_ipv6', false],
+      ['uplink_failback_available_ipv6', true],
+    ] as const) {
+      const observationBatch = batch({ [metric]: value });
+      const observationSnapshot = {
+        ...observationBatch,
+        observations: observationBatch.observations.map((observation) => ({
+          ...observation,
+          metadata: { destination: '::/0' },
+        })),
+      };
+      const result = await provider.decide([], context(observationSnapshot));
+      expect(result[0]?.intent).toBe('route_change');
+      expect(result[0]?.metadata).toMatchObject({
+        destination: '::/0',
+        pathEvidence: { recommendation: 'switch' },
+      });
+    }
+    expect(evaluations).toBe(2);
+  });
+
   it('carries a compiled intent into candidate metadata without granting execution authority', async () => {
     const intent = {
       ...createNetworkIntent({

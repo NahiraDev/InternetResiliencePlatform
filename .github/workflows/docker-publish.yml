@@ -153,6 +153,7 @@ jobs:
 
       - name: List HIGH/CRITICAL findings in the log
         if: always()
+        continue-on-error: true
         run: |
           # Diagnostic only: the gate above already decided pass or fail. Printing the findings
           # makes a failed scan actionable without downloading the artifact.
