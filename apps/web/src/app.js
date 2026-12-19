@@ -341,6 +341,7 @@
     try {
       const data = await apiJson('/api/v1/subscriptions/plans');
       const plans = data.data.plans || [];
+      const selfServe = data.data.selfServePayments === true;
       const node = $('#member-plans');
       if (plans.length === 0) {
         node.innerHTML = '<p class="muted">No plans available.</p>';
@@ -352,12 +353,15 @@
           .filter(([k, v]) => v === true)
           .map(([k]) => escapeHtml(k))
           .join(', ') || 'None';
+        const action = selfServe
+          ? `<button class="button button-primary" onclick="appPurchasePlan('${p.slug}')">Subscribe</button>`
+          : '<p class="muted">An administrator activates this plan for your account.</p>';
         return `<article class="plan-card ${p.slug === 'starter' ? '' : 'featured'}">
           <div><strong>${escapeHtml(p.name)}</strong><span class="plan-price">$${(p.priceUsd / 100).toFixed(2)}<span>/mo</span></span></div>
           <p style="color:var(--muted);font-size:13px;margin:0">${escapeHtml(p.description)}</p>
           <ul class="plan-features">${featureList.split(',').map(f => `<li>${f}</li>`).join('')}</ul>
           <div class="button-group">
-            <button class="button button-primary" onclick="appPurchasePlan('${p.slug}')">Subscribe</button>
+            ${action}
           </div>
         </article>`;
       }).join('');
