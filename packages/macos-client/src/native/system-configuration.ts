@@ -44,8 +44,11 @@ const CORE_FOUNDATION_LIBRARY =
 
 export const SYSTEM_CONFIGURATION_METHODS: Record<string, [string, string[]]> = {
   SCNetworkInterfaceCopyAll: ['pointer', []],
-  SCNetworkInterfaceGetBSDName: ['string', ['pointer']],
-  SCNetworkInterfaceGetInterfaceType: ['string', ['pointer']],
+  // CFStringRef return values are opaque CoreFoundation pointers. Binding them
+  // as 'string' makes ffi-napi read the CFString object's memory as a C char*
+  // (garbage or SIGSEGV); they are converted via CoreFoundation below.
+  SCNetworkInterfaceGetBSDName: ['pointer', ['pointer']],
+  SCNetworkInterfaceGetInterfaceType: ['pointer', ['pointer']],
   SCNetworkReachabilityCreateWithName: ['pointer', ['pointer', 'string']],
   SCNetworkReachabilitySetCallback: ['bool', ['pointer', 'pointer', 'pointer']],
   SCNetworkReachabilityScheduleWithRunLoop: ['bool', ['pointer', 'pointer', 'pointer']],
@@ -53,12 +56,17 @@ export const SYSTEM_CONFIGURATION_METHODS: Record<string, [string, string[]]> = 
   SCDynamicStoreCopyValue: ['pointer', ['pointer', 'pointer']],
 };
 
-// CoreFoundation array helpers needed to walk the +1-retained CFArrayRef that
-// SCNetworkInterfaceCopyAll returns.
+// CoreFoundation helpers needed to walk the +1-retained CFArrayRef that
+// SCNetworkInterfaceCopyAll returns and to read the CFStringRefs returned by
+// the interface getters. CFStringEncoding is UInt32; kCFStringEncodingUTF8 is
+// 0x08000100. Boolean is unsigned char, matching ffi-napi's 'bool'.
 export const CORE_FOUNDATION_METHODS: Record<string, [string, string[]]> = {
   CFArrayGetCount: ['long', ['pointer']],
   CFArrayGetValueAtIndex: ['pointer', ['pointer', 'long']],
   CFRelease: ['void', ['pointer']],
+  CFStringGetLength: ['long', ['pointer']],
+  CFStringGetMaximumSizeForEncoding: ['long', ['long', 'uint32']],
+  CFStringGetCString: ['bool', ['pointer', 'pointer', 'long', 'uint32']],
 };
 
 const ENUMERATION_CHILD_TIMEOUT_MS = 10_000;
@@ -169,6 +177,14 @@ interface CfArrayBindings {
   CFArrayGetCount: (array: unknown) => unknown;
   CFArrayGetValueAtIndex: (array: unknown, index: number) => unknown;
   CFRelease: (value: unknown) => unknown;
+  CFStringGetLength: (value: unknown) => unknown;
+  CFStringGetMaximumSizeForEncoding: (length: number, encoding: number) => unknown;
+  CFStringGetCString: (
+    value: unknown,
+    buffer: Buffer,
+    bufferSize: number,
+    encoding: number,
+  ) => unknown;
 }
 
 /**
@@ -178,6 +194,12 @@ interface CfArrayBindings {
  * address lists stay empty rather than fabricated. The +1-retained array is
  * always released, including when a getter throws.
  *
+ * CFStringRef getters return CoreFoundation objects, not C strings. Each one is
+ * converted by asking CoreFoundation for its UTF-16 length, allocating the
+ * worst-case UTF-8 size, and calling CFStringGetCString — never by reading the
+ * object's memory as a char*. All conversion state lives inside this function
+ * so its embedded child-process copy stays fully self-contained.
+ *
  * This function is the single source of truth for the walk: the same source
  * text is embedded verbatim into the enumeration child script below.
  */
@@ -186,6 +208,29 @@ export function parseInterfaceArray(
   cfBindings: CfArrayBindings,
   arrayRef: unknown,
 ): readonly MacOSInterface[] {
+  const CF_STRING_ENCODING_UTF8 = 0x08000100;
+  const MAX_STRING_BYTES = 1_048_576;
+  const readString = (stringRef: unknown): string | null => {
+    if (!stringRef) return null;
+    const length = Number(cfBindings.CFStringGetLength(stringRef));
+    if (!Number.isFinite(length) || length < 0) return null;
+    if (length === 0) return '';
+    const maxSize = Number(
+      cfBindings.CFStringGetMaximumSizeForEncoding(length, CF_STRING_ENCODING_UTF8),
+    );
+    if (!Number.isFinite(maxSize) || maxSize <= 0 || maxSize > MAX_STRING_BYTES) return null;
+    const buffer = Buffer.alloc(maxSize + 1);
+    const ok = cfBindings.CFStringGetCString(
+      stringRef,
+      buffer,
+      buffer.length,
+      CF_STRING_ENCODING_UTF8,
+    );
+    if (!ok) return null;
+    const nul = buffer.indexOf(0);
+    return buffer.subarray(0, nul === -1 ? buffer.length : nul).toString('utf8');
+  };
+
   const interfaces: MacOSInterface[] = [];
   try {
     const count = Number(cfBindings.CFArrayGetCount(arrayRef));
@@ -193,12 +238,12 @@ export function parseInterfaceArray(
     for (let index = 0; index < count; index += 1) {
       const itemRef = cfBindings.CFArrayGetValueAtIndex(arrayRef, index);
       if (!itemRef) continue;
-      const bsdName = scBindings.SCNetworkInterfaceGetBSDName(itemRef);
+      const bsdName = readString(scBindings.SCNetworkInterfaceGetBSDName(itemRef));
       if (typeof bsdName !== 'string' || bsdName.length === 0) continue;
-      const interfaceType = scBindings.SCNetworkInterfaceGetInterfaceType(itemRef);
+      const interfaceType = readString(scBindings.SCNetworkInterfaceGetInterfaceType(itemRef));
       interfaces.push({
         bsdName,
-        interfaceType: typeof interfaceType === 'string' ? interfaceType : '',
+        interfaceType: interfaceType ?? '',
         ipv4Addresses: [],
         ipv6Addresses: [],
       });
@@ -221,6 +266,7 @@ export function buildInterfaceEnumerationScript(ffiPath: string): string {
     `const mark = (message) => process.stderr.write(message + '\\n');`,
     `mark('phase:child-started');`,
     `const parseInterfaceArray = (${parseInterfaceArray.toString()});`,
+    `const trace = (label, bindings) => Object.fromEntries(Object.entries(bindings).map(([name, fn]) => [name, (...args) => { mark('call:' + label + ':' + name); return fn(...args); }]));`,
     `let result;`,
     `try {`,
     `  const ffiModule = await import(${JSON.stringify(ffiPath)});`,
@@ -230,11 +276,13 @@ export function buildInterfaceEnumerationScript(ffiPath: string): string {
     `  mark('phase:systemconfiguration-opened');`,
     `  const cfBindings = ffi.Library(new ffi.DynamicLibrary(${JSON.stringify(CORE_FOUNDATION_LIBRARY)}, ffi.DynamicLibrary.FLAGS.RTLD_NOW), ${JSON.stringify(CORE_FOUNDATION_METHODS)});`,
     `  mark('phase:corefoundation-opened');`,
-    `  const arrayRef = scBindings.SCNetworkInterfaceCopyAll();`,
+    `  const tracedSc = trace('sc', scBindings);`,
+    `  const tracedCf = trace('cf', cfBindings);`,
+    `  const arrayRef = tracedSc.SCNetworkInterfaceCopyAll();`,
     `  mark('phase:copyall-returned');`,
     `  if (arrayRef) {`,
-    `    mark('phase:count=' + String(Number(cfBindings.CFArrayGetCount(arrayRef))));`,
-    `    result = { ok: true, interfaces: parseInterfaceArray(scBindings, cfBindings, arrayRef) };`,
+    `    mark('phase:count=' + String(Number(tracedCf.CFArrayGetCount(arrayRef))));`,
+    `    result = { ok: true, interfaces: parseInterfaceArray(tracedSc, tracedCf, arrayRef) };`,
     `  } else {`,
     `    result = { ok: true, interfaces: [] };`,
     `  }`,
