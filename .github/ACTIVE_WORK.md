@@ -6,7 +6,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `7049cd96bf059d81ca494e224f10106bddc35141` (includes PR #658 lockfile + network-intelligence repair, merged). Exact-SHA CI on `7049cd96` is queued (runner backlog); not yet green on GitHub. The `ERR_PNPM_BROKEN_LOCKFILE` (duplicated `minimatch@11.0.13` + orphaned `eslint@10.16.0` snapshot refs) that failed every `pnpm install --frozen-lockfile` job on `05693673` (System Assurance run 50381309061) is fixed by #658 and verified locally: `pnpm install --frozen-lockfile` PASS, `pnpm production:assure` (System Assurance) PASS 6/6, typecheck 82/82, lint 82/82, daemon/linux-client/resilience-runtime/network-intelligence test suites all pass.
+- Reviewed main SHA: `baa91479e436e33d3f36a4c3f4d8a35fda7ae976` (merge of PR #659 feature/linux-dns-polkit-integration; includes PR #658). DNS/Polkit real D-Bus integration suite and acceptance evidence tooling are on main. Exact-SHA CI for this SHA is pending or in progress; prior branch evidence remains attached to its SHA.
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
