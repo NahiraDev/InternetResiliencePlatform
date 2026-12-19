@@ -112,7 +112,7 @@ const MAX_RESULT_BYTES = 12 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const MAX_BACKOFF_MS = 5 * 60_000;
 
-const defaultReadSecret = async (config: CloudCommandConfig): Promise<string> => {
+export const readCloudCredentialSecret = async (config: CloudCommandConfig): Promise<string> => {
   const value = (
     await readFile(join(config.credentialsDirectory, config.credentialRef), 'utf8')
   ).trim();
@@ -294,7 +294,7 @@ export class CloudCommandPoller {
 
   constructor(private readonly deps: CloudCommandPollerDeps) {
     this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
-    this.readSecret = deps.readSecret ?? defaultReadSecret;
+    this.readSecret = deps.readSecret ?? readCloudCredentialSecret;
     this.now = deps.now ?? Date.now;
     this.journal = new CommandJournal(deps.journalPath, this.now, deps.log);
   }

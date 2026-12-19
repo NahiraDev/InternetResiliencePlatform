@@ -150,8 +150,10 @@ Admin → API: POST /auth/remote/devices/requests/:id/approve
                                       → create device credentials → return to user
 Device → API: POST /auth/remote/token (credentialId + secret)
                                       → access + refresh tokens
+Device → API: PUT /remote/devices/:id/telemetry (real measurements from the device's probes)
+                                      → latest report stored per device (DeviceTelemetry)
 Device → API: GET/POST /remote/devices/:id/{snapshot,analytics,policy}
-                                      → device-scoped operations
+                                      → snapshot/analytics read that device's latest stored report (404 until reported)
 ```
 
 - **API Implementation**: `apps/api/src/auth-remote.ts` — endpoints for request, approve, token exchange
