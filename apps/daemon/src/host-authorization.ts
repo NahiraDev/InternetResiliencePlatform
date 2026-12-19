@@ -6,13 +6,13 @@
  *
  *   1. The operator asked for it: `IRP_RUNTIME_MODE=live` AND `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`.
  *   2. The host permits it: this process really holds CAP_NET_ADMIN (from /proc/self/status CapEff),
- *      the `ip` binary exists, and — for DNS — the process is root or the dedicated `irp` account with the exact root-owned Polkit rule and `resolvectl` present.
+ *      the `ip` binary exists, and — for DNS — the process is root or the dedicated `irp` account with the exact root-owned Polkit rule, `resolvectl`, the system D-Bus socket and the running systemd-resolved socket present.
  *   3. The platform supports it: Linux only.
  *
  * Anything missing fails closed: the runtime is granted observe-only trust and the missing
  * requirement is reported as a blocker, so an operator can see exactly why live mode is not active.
  */
-import { accessSync, constants, lstatSync, readFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ActionIntent, HostTrust } from '@irp/resilience-runtime';
 import type { DaemonModeResolution } from './daemon-config.js';
@@ -27,6 +27,10 @@ export interface HostFacts {
   readonly effectiveCapabilities: bigint | undefined;
   readonly hasIp: boolean;
   readonly hasResolvectl: boolean;
+  /** True only when the system D-Bus socket exists and is a Unix socket. */
+  readonly hasDbusSystemBus: boolean;
+  /** True only when systemd-resolved's runtime socket exists and is a Unix socket. */
+  readonly hasResolvedRuntime: boolean;
   /** True only for the dedicated local irp account used by the shipped systemd unit. */
   readonly isIrpServiceUser: boolean;
   /** True only when the root-owned IRP Polkit rule and polkitd are installed. */
@@ -47,6 +51,8 @@ export interface HostAuthorization {
     readonly capNetAdmin: boolean | null;
     readonly ipBinary: boolean;
     readonly resolvectl: boolean;
+    readonly dbusSystemBus: boolean;
+    readonly resolvedRuntime: boolean;
     readonly irpServiceUser: boolean;
     readonly polkitDnsAuthorization: boolean;
   };
@@ -74,6 +80,17 @@ export const onPath = (name: string, pathVariable: string = process.env.PATH ?? 
 const IRP_PASSWD = '/etc/passwd';
 const IRP_POLKIT_RULE = '/usr/share/polkit-1/rules.d/49-irp-dns.rules';
 const POLKITD_BINARIES = ['/usr/lib/polkit-1/polkitd', '/usr/libexec/polkitd'] as const;
+const DBUS_SYSTEM_BUS_SOCKET = '/run/dbus/system_bus_socket';
+const SYSTEMD_RESOLVED_RUNTIME_SOCKET = '/run/systemd/resolve/io.systemd.Resolve';
+
+/** True only for an existing Unix domain socket; never creates or connects to it. */
+export const isUnixSocket = (path: string): boolean => {
+  try {
+    return statSync(path).isSocket();
+  } catch {
+    return false;
+  }
+};
 
 const EXPECTED_IRP_DNS_POLKIT_RULE = `// IRP daemon: permit only per-link DNS server updates for the dedicated service account.
 // This does not grant route, firewall, DNS-domain, DNSSEC, DNS-over-TLS, or service-management rights.
@@ -150,6 +167,9 @@ export const probeHostFacts = (): HostFacts => {
     effectiveCapabilities,
     hasIp: process.platform === 'linux' && onPath('ip'),
     hasResolvectl: process.platform === 'linux' && onPath('resolvectl'),
+    hasDbusSystemBus: process.platform === 'linux' && isUnixSocket(DBUS_SYSTEM_BUS_SOCKET),
+    hasResolvedRuntime:
+      process.platform === 'linux' && isUnixSocket(SYSTEMD_RESOLVED_RUNTIME_SOCKET),
     isIrpServiceUser,
     hasPolkitDnsAuthorization: probePolkitDnsAuthorization(),
   };
@@ -178,6 +198,8 @@ export const authorizeHost = (
     capNetAdmin,
     ipBinary: facts.hasIp,
     resolvectl: facts.hasResolvectl,
+    dbusSystemBus: facts.hasDbusSystemBus,
+    resolvedRuntime: facts.hasResolvedRuntime,
     irpServiceUser: facts.isIrpServiceUser,
     polkitDnsAuthorization: facts.hasPolkitDnsAuthorization,
   };
@@ -209,16 +231,26 @@ export const authorizeHost = (
     // Root remains valid; the dedicated service account is granted only by IRP's exact rule.
     const dnsIdentityAllowed =
       facts.euid === 0 || (facts.isIrpServiceUser && facts.hasPolkitDnsAuthorization);
-    if (routingAllowed && facts.hasResolvectl && dnsIdentityAllowed) {
+    if (
+      routingAllowed &&
+      facts.hasResolvectl &&
+      facts.hasDbusSystemBus &&
+      facts.hasResolvedRuntime &&
+      dnsIdentityAllowed
+    ) {
       capabilities.push('dns.write');
       actions.push('dns_switch');
     } else if (routingAllowed) {
       blockers.push(
         !facts.hasResolvectl
           ? 'dns.write not granted: `resolvectl` (systemd-resolved) is not available'
-          : !facts.isIrpServiceUser
-            ? 'dns.write not granted: only root or the dedicated irp service account may change DNS'
-            : 'dns.write not granted: the root-owned IRP Polkit rule and polkitd are required',
+          : !facts.hasDbusSystemBus
+            ? 'dns.write not granted: the system D-Bus socket is not available'
+            : !facts.hasResolvedRuntime
+              ? 'dns.write not granted: systemd-resolved is not running (runtime socket unavailable)'
+              : !facts.isIrpServiceUser && facts.euid !== 0
+                ? 'dns.write not granted: only root or the dedicated irp service account may change DNS'
+                : 'dns.write not granted: the root-owned IRP Polkit rule and polkitd are required',
       );
     }
   }

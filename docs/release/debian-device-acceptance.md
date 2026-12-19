@@ -19,7 +19,7 @@ This runbook concerns the packaged daemon (`irp-daemon`). The separate _Linux Pr
 Keep these evidence classes separate:
 
 1. **Linux Primary Device CI:** Debian 13 build-container checks for the Linux client, its package contract, typecheck/lint/tests/build and smoke test.
-2. **Linux Daemon Package CI:** builds the self-contained daemon `.deb`; a disposable Debian 13 systemd container runs the package acceptance helper (install, service lifecycle, same-artifact package replacement/reinstall including a simulated earlier symlinked layout, removal and purge). This does not establish a version-to-version production upgrade or hardware acceptance.
+2. **Linux Daemon Package CI:** builds the self-contained daemon `.deb`; a disposable Debian 13 systemd container runs the package acceptance helper (install, service lifecycle, same-artifact package replacement/reinstall including a simulated earlier symlinked layout, removal and purge). The helper defaults to a read-only preflight that captures baseline JSON; host mutation requires explicit `--authorize-destructive` (or `IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1`), and CI passes that flag and uploads the resulting evidence JSON. This does not establish a version-to-version production upgrade or hardware acceptance.
 3. **Network-namespace E2E/soak:** tests route and tunnel behavior in disposable namespaces. The packaged daemon soak deliberately refuses to run outside an isolated network namespace.
 4. **Physical device:** still pending. Only this runbook's real-device evidence can close the device-level release gate.
 
@@ -101,7 +101,7 @@ With the daemon still in safe mode:
 - verify normal connectivity observation remains available;
 - verify unavailable capabilities are reported as blockers, not as successful operations.
 
-The shipped service runs as `User=irp`; DNS write under that identity is limited to the exact packaged root-owned Polkit rule (`org.freedesktop.resolve1.set-dns-servers` only) and stays fail-closed without it. Do not work around this by running the entire daemon as root.
+The shipped service runs as `User=irp`; DNS write under that identity is limited to the exact packaged root-owned Polkit rule (`org.freedesktop.resolve1.set-dns-servers` only) and stays fail-closed without it. Readiness also requires `resolvectl`, the system D-Bus socket (`/run/dbus/system_bus_socket`) and the systemd-resolved runtime socket (`/run/systemd/resolve/io.systemd.Resolve`); a missing socket is reported as an authorization blocker and no DNS mutation is attempted. Do not work around this by running the entire daemon as root.
 
 ## 5. Real two-uplink failover/failback (controlled maintenance window)
 
@@ -136,7 +136,7 @@ Only after reviewing the original routes and the recovery plan:
 7. Confirm no foreign default route in either family is removed/modified, only one IRP-owned route exists per enabled family, and status reports the owned routes accurately. Local uplink failover has no operator revert command; after stopping the daemon, remove an IRP-owned route manually as described in [Uplink failover](../operations/linux-uplink-failover.md).
 8. Restore the original configuration and confirm final route and DNS state.
 
-Stop immediately and use local console recovery if route state differs from the expected transaction or connectivity cannot be independently verified. Do not test NetworkManager/systemd-networkd interactions on a host where losing connectivity would strand the operator.
+Stop immediately and use local console recovery if route state differs from the expected transaction or connectivity cannot be independently verified. IRP never stops, disables or reconfigures NetworkManager or systemd-networkd; Direct Mode reports an active route manager as a note, and acceptance evidence records their before/after active states under `managerPreservation`. Do not test NetworkManager/systemd-networkd interactions on a host where losing connectivity would strand the operator.
 
 ## 6. Upgrade, removal and reinstall
 
@@ -149,7 +149,26 @@ On the disposable acceptance target:
 - reinstall and verify the package returns to a clean working state;
 - test purge only after preserving any configuration/state that must be retained.
 
-`scripts/accept-linux-daemon-deb.sh` is a **destructive package acceptance helper**: it installs, exercises, removes and purges the package on the machine. Run it only on a disposable target with a recoverable image, as root, and with `IRP_ACCEPT_REQUIRE_SYSTEMD=1`. Its gateway checks use a namespace lab; they do not prove physical uplink failover.
+`scripts/accept-linux-daemon-deb.sh` has two modes:
+
+- **Read-only preflight (default):** validates the target, package identity, host cleanliness, required tools and DNS/Polkit prerequisites, and prints/writes baseline JSON (OS/kernel/architecture, interfaces, routes, DNS including D-Bus/resolved sockets, NetworkManager/systemd-networkd/systemd-resolved states, installed packages and tools). It changes nothing and exits 0 for `READY` or 1 for `BLOCKED`:
+
+  ```bash
+  bash scripts/accept-linux-daemon-deb.sh \
+    --evidence-json /tmp/irp-accept-preflight.json \
+    irp-daemon_<version>_amd64.deb
+  ```
+
+- **Destructive package acceptance (explicit opt-in):** requires `--authorize-destructive` or `IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1`; it installs, exercises, removes and purges the package, and writes JSON evidence (`preflight` baseline, `events`, `summary`, `hostAfter`, `managerPreservation`) to `--evidence-json <path>` (default `/tmp/irp-accept-evidence-<epoch>.json`). Run it only on a disposable target with a recoverable image, as root, with `IRP_ACCEPT_REQUIRE_SYSTEMD=1` (and, for CI-style gateway coverage, `IRP_ACCEPT_REQUIRE_GATEWAY=1`):
+
+  ```bash
+  sudo IRP_ACCEPT_REQUIRE_SYSTEMD=1 IRP_ACCEPT_REQUIRE_GATEWAY=1 \
+    bash scripts/accept-linux-daemon-deb.sh --authorize-destructive \
+    --evidence-json /tmp/irp-accept-evidence.json \
+    irp-daemon_<version>_amd64.deb
+  ```
+
+Its gateway checks use a namespace lab; they do not prove physical uplink failover. It never stops, disables or reconfigures NetworkManager or systemd-networkd, and records their before/after state separately from systemd-resolved.
 
 ## 7. Physical host soak
 
@@ -177,6 +196,8 @@ A manually observed host soak must be labelled as such and must not be represent
 - Physical uplinks and their independent upstreams:
 - Original and final route/DNS snapshots:
 - Install / reboot / restart / diagnostics / upgrade / remove results:
+- Acceptance JSON evidence (preflight baseline, events, summary, hostAfter, managerPreservation):
+- NetworkManager/systemd-networkd before/after state (untouched):
 - Failover and failback configuration (redact sensitive values):
 - Start/end time and soak duration:
 - Relevant redacted journal excerpt and attached logs:

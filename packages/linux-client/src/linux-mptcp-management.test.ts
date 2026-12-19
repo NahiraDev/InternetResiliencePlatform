@@ -517,6 +517,56 @@ describe('LinuxMptcpManager mutation safety', () => {
     expect(writes).toEqual([]);
   });
 
+  it('refuses every MPTCP mutation when NetworkManager owns an endpoint and never touches NetworkManager', async () => {
+    const calls: string[] = [];
+    const manager = new LinuxMptcpManager({
+      commandRunner: async (binary, args) => {
+        calls.push(`${binary} ${args.join(' ')}`);
+        const key = args.join(' ');
+        if (key === '-j mptcp endpoint show') {
+          return {
+            stdout: JSON.stringify([
+              { addr: '10.0.0.1', dev: 'eth0', metadata: { source: 'NetworkManager' } },
+            ]),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (key === '-j mptcp subflow show') return { stdout: '[]', stderr: '', exitCode: 0 };
+        if (key === '-x mptcpd') return { stdout: '', stderr: '', exitCode: 1 };
+        return { stdout: '', stderr: 'unexpected command', exitCode: 1 };
+      },
+      sysctlReader: async (name) => {
+        if (name === 'enabled') return '1';
+        if (name === 'path_manager') return 'kernel';
+        if (name === 'scheduler') return 'default';
+        throw new Error('ENOENT');
+      },
+    });
+    const ownership = await manager.probeOwnership();
+    expect(ownership.networkManagerOwned).toBe(true);
+    expect(ownership.mptcpdOwned).toBe(false);
+    expect(ownership.blocker).toContain('NetworkManager');
+
+    calls.length = 0;
+    const results = [
+      await manager.addEndpoint({ address: '10.0.0.2', interfaceName: 'eth1' }),
+      await manager.removeEndpoint('10.0.0.1'),
+      await manager.addSubflow({ address: '10.0.0.2', port: 443 }),
+      await manager.removeSubflow('10.0.0.1', 443),
+      await manager.setSysctl({ name: 'scheduler', value: 'redundant' }),
+    ];
+    for (const result of results) {
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain('NetworkManager');
+    }
+    expect(calls.some((call) => /endpoint (add|del)|subflow (add|del)/.test(call))).toBe(false);
+    expect(calls.some((call) => /\b(nmcli|systemctl|service)\b/.test(call))).toBe(false);
+    expect(calls.every((call) => call.startsWith('ip -j mptcp') || call.startsWith('pgrep '))).toBe(
+      true,
+    );
+  });
+
   it('rejects invalid subflow ports before touching the host', async () => {
     const commands: string[] = [];
     const manager = new LinuxMptcpManager({

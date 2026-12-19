@@ -312,13 +312,25 @@ describe.skipIf(!canRunDaemonTests)('daemon live-mode DNS authorization (real pr
     const daemon = await startDaemon({ dir, env: live, user: 'irp' });
     try {
       const health = (await controlRequest(daemon.socket, 'GET', '/v1/health', undefined, 10_000)) as {
-        authorization: { effectiveMode: string; liveActive: boolean; hostGrantedCapabilities: string[]; blockers: string[]; evidence: { polkitDnsAuthorization: boolean } };
+        authorization: {
+          effectiveMode: string;
+          liveActive: boolean;
+          hostGrantedCapabilities: string[];
+          blockers: string[];
+          evidence: {
+            polkitDnsAuthorization: boolean;
+            dbusSystemBus: boolean;
+            resolvedRuntime: boolean;
+          };
+        };
       };
       expect(health.authorization.liveActive, 'live mode should be active').toBe(true);
       expect(health.authorization.effectiveMode).toBe('live');
       expect(health.authorization.hostGrantedCapabilities).toContain('dns.write');
       expect(health.authorization.blockers).toEqual([]);
       expect(health.authorization.evidence.polkitDnsAuthorization).toBe(true);
+      expect(health.authorization.evidence.dbusSystemBus).toBe(true);
+      expect(health.authorization.evidence.resolvedRuntime).toBe(true);
     } finally {
       await stop(daemon, 'SIGTERM');
     }

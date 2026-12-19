@@ -19,6 +19,7 @@ const fakeIO = (
     routesIPv6?: unknown[];
     health?: unknown;
     dnsOk?: boolean;
+    routeManagers?: { networkManager?: boolean; systemdNetworkd?: boolean };
   } = {},
 ) => {
   const files = overrides.files ?? new Map<string, string>();
@@ -77,8 +78,12 @@ const fakeIO = (
       return { stdout: JSON.stringify(overrides.routesIPv6 ?? []) };
     if (key.startsWith('resolvectl dns '))
       return { stdout: `Link 2 (${args[1]}): 192.168.1.1 1.1.1.1` };
-    if (key === 'systemctl is-active NetworkManager.service') throw new Error('inactive');
-    if (key === 'systemctl is-active systemd-networkd.service') return { stdout: 'active\n' };
+    if (key === 'systemctl is-active NetworkManager.service')
+      return { stdout: overrides.routeManagers?.networkManager ? 'active\n' : 'inactive\n' };
+    if (key === 'systemctl is-active systemd-networkd.service')
+      return {
+        stdout: overrides.routeManagers?.systemdNetworkd === false ? 'inactive\n' : 'active\n',
+      };
     if (key === 'systemctl is-active irp-daemon')
       return { stdout: state.daemonActive ? 'active\n' : 'inactive\n' };
     if (key.startsWith('systemctl')) return { stdout: '' };
@@ -204,6 +209,31 @@ describe('enableDirectMode', () => {
     expect(report.state).toBe('no-upstream');
     expect(report.managed).toBeNull();
     expect(files.get('/etc/irp/irp.env')).toContain('IRP_RUNTIME_MODE=safe');
+  });
+
+  it('reports active host route managers without disabling, stopping or reconfiguring them', async () => {
+    const { io, calls } = fakeIO({
+      routeManagers: { networkManager: true, systemdNetworkd: true },
+    });
+    const report = await enableDirectMode(io);
+    expect(report.state).toBe('healthy');
+    expect(report.preflight.routeManagers).toEqual({
+      networkManager: true,
+      systemdNetworkd: true,
+    });
+    const note = report.reasons.find((reason) => reason.includes('active on this host'));
+    expect(note).toContain('NetworkManager and systemd-networkd');
+    expect(note).toContain('will not stop, disable or reconfigure');
+    expect(note).toContain('foreign routes are left untouched');
+    const manager = /NetworkManager|systemd-networkd|systemd-resolved/;
+    const managerCalls = calls.filter((call) => call.slice(1).some((arg) => manager.test(arg)));
+    const mutatingVerbs = ['stop', 'disable', 'mask', 'restart', 'reload', 'set-property'];
+    expect(managerCalls.filter((call) => mutatingVerbs.includes(call[1] ?? ''))).toEqual([]);
+    // The only manager queries are read-only is-active checks.
+    expect(managerCalls).toEqual([
+      ['systemctl', 'is-active', 'NetworkManager.service'],
+      ['systemctl', 'is-active', 'systemd-networkd.service'],
+    ]);
   });
 
   it('configures failover only with two independent uplinks and an explicit probe', async () => {

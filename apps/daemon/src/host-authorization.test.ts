@@ -12,6 +12,8 @@ const facts = (over: Partial<HostFacts> = {}): HostFacts => ({
   effectiveCapabilities: 1n << 12n,
   hasIp: true,
   hasResolvectl: true,
+  hasDbusSystemBus: true,
+  hasResolvedRuntime: true,
   isIrpServiceUser: false,
   hasPolkitDnsAuthorization: false,
   ...over,
@@ -107,6 +109,30 @@ describe('authorizeHost', () => {
     const a = authorizeHost(live, facts({ hasResolvectl: false }));
     expect(a.trust.capabilities).not.toContain('dns.write');
     expect(a.blockers.join(' ')).toMatch(/resolvectl/);
+  });
+
+  it('withholds DNS authority when the system D-Bus socket is unavailable', () => {
+    const a = authorizeHost(
+      live,
+      facts({
+        euid: 995,
+        isIrpServiceUser: true,
+        hasPolkitDnsAuthorization: true,
+        hasDbusSystemBus: false,
+      }),
+    );
+    expect(a.liveActive).toBe(true);
+    expect(a.trust.capabilities).not.toContain('dns.write');
+    expect(a.evidence.dbusSystemBus).toBe(false);
+    expect(a.blockers.join(' ')).toMatch(/D-Bus/);
+  });
+
+  it('withholds DNS authority when systemd-resolved is not running', () => {
+    const a = authorizeHost(live, facts({ hasResolvedRuntime: false }));
+    expect(a.liveActive).toBe(true);
+    expect(a.trust.capabilities).not.toContain('dns.write');
+    expect(a.evidence.resolvedRuntime).toBe(false);
+    expect(a.blockers.join(' ')).toMatch(/systemd-resolved is not running/);
   });
 });
 

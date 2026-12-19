@@ -60,8 +60,10 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile --filter=!@irp/windows-client --filter=!@irp/macos-client
 
-      - name: Test package assembly
-        run: pnpm daemon-package:test
+      - name: Test package assembly and acceptance evidence tooling
+        run: |
+          pnpm daemon-package:test
+          pnpm acceptance:test
 
       - name: Build the Debian package
         run: |
@@ -90,7 +92,7 @@ jobs:
           dpkg-deb --contents "$deb" > contents.txt
           echo "entries: $(wc -l < contents.txt)"
           echo "symlinks: $(awk '$1 ~ /^l/' contents.txt | wc -l)"
-          cp ../../scripts/accept-linux-daemon-deb.sh ../../scripts/accept-gateway-lab.mjs .
+          cp ../../scripts/accept-linux-daemon-deb.sh ../../scripts/accept-linux-daemon-evidence.mjs ../../scripts/accept-gateway-lab.mjs .
 
       - name: Upload the package
         uses: actions/upload-artifact@v7.0.1
@@ -100,6 +102,7 @@ jobs:
             dist/linux/irp-daemon_*.deb
             dist/linux/irp-daemon_*.deb.sha256
             dist/linux/accept-linux-daemon-deb.sh
+            dist/linux/accept-linux-daemon-evidence.mjs
             dist/linux/accept-gateway-lab.mjs
           if-no-files-found: error
           retention-days: 14
@@ -124,7 +127,7 @@ jobs:
           FROM debian:13
           ENV DEBIAN_FRONTEND=noninteractive
           RUN apt-get update \
-           && apt-get install -y --no-install-recommends systemd systemd-sysv iproute2 nftables ca-certificates curl gnupg \
+           && apt-get install -y --no-install-recommends systemd systemd-sysv iproute2 nftables procps ca-certificates curl gnupg \
            && curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource.sh \
            && bash /tmp/nodesource.sh \
            && apt-get install -y --no-install-recommends nodejs \
@@ -163,7 +166,20 @@ jobs:
             systemctl is-active --quiet systemd-networkd.service
           '
           docker exec -e IRP_ACCEPT_REQUIRE_SYSTEMD=1 -e IRP_ACCEPT_REQUIRE_GATEWAY=1 -e IRP_ACCEPT_CREDENTIAL_WORKAROUND=1 -e IRP_ACCEPT_ABSENT="$BUILD_CHECKOUT" irp \
-            bash -c 'bash /root/artifact/accept-linux-daemon-deb.sh /root/artifact/irp-daemon_*.deb'
+            bash -c 'bash /root/artifact/accept-linux-daemon-deb.sh --authorize-destructive --evidence-json /root/artifact/irp-accept-evidence.json /root/artifact/irp-daemon_*.deb'
+
+      - name: Collect acceptance evidence
+        if: always()
+        run: docker cp irp:/root/artifact/irp-accept-evidence.json artifact/irp-accept-evidence.json || true
+
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: irp-daemon-accept-evidence-${{ github.sha }}
+          path: artifact/irp-accept-evidence.json
+          if-no-files-found: warn
+          retention-days: 30
 
       - name: Diagnostics
         if: failure()
@@ -275,7 +291,7 @@ jobs:
         run: |
           set -euo pipefail
           sha256sum -c irp-daemon_*.deb.sha256
-          rm -f accept-linux-daemon-deb.sh accept-gateway-lab.mjs
+          rm -f accept-linux-daemon-deb.sh accept-linux-daemon-evidence.mjs accept-gateway-lab.mjs
           sha256sum irp-daemon_*.deb > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           ls -l

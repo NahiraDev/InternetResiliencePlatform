@@ -95,6 +95,10 @@ error. Enabling IPv4 and IPv6 failover together is supported.
   family's reserved metric, IRP changes nothing for that family and reports why in `GET /v1/health`
   (`uplinkFailover.blocker` or `uplinkFailoverIPv6.blocker`). A route IRP did not install is never
   overwritten, even at the exact key.
+- **Host route managers.** IRP never stops, disables or reconfigures NetworkManager or
+  systemd-networkd. Direct Mode preflight reports active route managers as a note, and IRP owns only
+  its tagged default routes; foreign routes are never taken over. Physical-host interaction with a
+  route manager remains unverified.
 - **Link down.** When an interface loses its link the kernel removes its routes and already moves
   traffic to the other uplink, so IRP does nothing.
 - **Status.** `GET /v1/health` reports `uplinkFailover` and `uplinkFailoverIPv6` separately. Each is
@@ -110,6 +114,12 @@ path cannot be verified, default no-failback crash recovery, a change applied bu
 the process died, a foreign route at the reserved metric, and a link-down no-op. The interface-bound
 probe is checked against real namespaces by
 `packages/linux-client/src/linux-destination-probe.bound.integration.test.ts`.
+
+Route-manager preservation is covered by `apps/cli/src/direct-mode.test.ts` (active managers are
+reported as a note and only read-only `systemctl is-active` probes run), `packages/linux-client/src/linux-mptcp-management.test.ts`
+(MPTCP mutations are refused when NetworkManager owns endpoints, with no `nmcli`/`systemctl`/`service`
+calls), and the package acceptance evidence records NetworkManager/systemd-networkd before/after
+state without stopping or reconfiguring them.
 
 IPv6 is covered by unit and wiring tests only: `packages/linux-client/src/linux-uplink-failover-ipv6.test.ts`
 (failover, failback, verification, route ownership), `linux-uplink-failover.test.ts` (environment
