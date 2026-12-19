@@ -16,6 +16,7 @@ import {
   ConflictAppError,
   ForbiddenAppError,
   NotFoundAppError,
+  UnauthorizedAppError,
 } from '@irp/core';
 import type { Principal } from '@irp/auth';
 import { type SqlClient } from '@irp/database';
@@ -45,7 +46,7 @@ interface SubscriptionRoutesDeps {
 
 const requireAuthDep = async (request: FastifyRequest): Promise<Principal> => {
   const principal = await request.jwtAuth.authenticate({ headers: request.headers });
-  if (!principal) throw new Error('Authentication required');
+  if (!principal) throw new UnauthorizedAppError('Authentication required');
   return principal;
 };
 

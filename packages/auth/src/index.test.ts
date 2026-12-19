@@ -31,6 +31,39 @@ describe('auth security contracts', () => {
     expect(() => jwt.verify(`${token.slice(0, -1)}x`, 'access')).toThrow('Invalid token signature');
   });
 
+  it('authenticate returns null for malformed, tampered, and expired bearer tokens', async () => {
+    const jwt = new JwtService(secret);
+    const provider = new JwtAuthenticationProvider(jwt);
+    const token = jwt.sign({
+      sub: 'user-1',
+      roles: ['operator'],
+      scopes: ['network.read'],
+      type: 'access',
+      ttlSeconds: 60,
+    });
+
+    await expect(
+      provider.authenticate({ headers: { authorization: 'Bearer not-a-real-token' } }),
+    ).resolves.toBeNull();
+    await expect(
+      provider.authenticate({ headers: { authorization: `Bearer ${token.slice(0, -1)}x` } }),
+    ).resolves.toBeNull();
+    await expect(provider.authenticate({ headers: {} })).resolves.toBeNull();
+
+    // Expired access token: authentication must fail closed as "no principal",
+    // so callers map it to 401 rather than surfacing a verification error.
+    const expired = jwt.sign({
+      sub: 'user-1',
+      roles: [],
+      scopes: [],
+      type: 'access',
+      ttlSeconds: -1,
+    });
+    await expect(
+      provider.authenticate({ headers: { authorization: `Bearer ${expired}` } }),
+    ).resolves.toBeNull();
+  });
+
   it('fails closed for expired tokens and wrong token types', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-15T00:00:00.000Z'));

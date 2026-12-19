@@ -225,6 +225,14 @@ describe('production Docker dependency inputs', () => {
     expect(prodDeps).toContain('--offline');
   });
 
+  it('passes the bootstrap administrator variable to the API container', () => {
+    // Optional on purpose (`:-`): deployments without a first admin must not
+    // fail interpolation, but setting it must reach the API process.
+    expect(read('compose.yaml')).toContain(
+      'IRP_BOOTSTRAP_ADMIN_EMAILS: ${IRP_BOOTSTRAP_ADMIN_EMAILS:-}',
+    );
+  });
+
   it('does not ignore the lockfile patch required by pnpm-workspace.yaml', () => {
     const patch = 'patches/get-uv-event-loop-napi-h@1.0.6.patch';
     expect(read('pnpm-workspace.yaml')).toContain(patch);

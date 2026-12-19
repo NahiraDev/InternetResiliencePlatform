@@ -417,7 +417,20 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
     web.get('/src/app.js', async (_request, reply) =>
       reply.header('cache-control', 'public, max-age=300').type('application/javascript; charset=utf-8').send(await readWebAsset('src/app.js')),
     );
+    web.get('/auth-pages.css', async (_request, reply) =>
+      reply.header('cache-control', 'public, max-age=300').type('text/css; charset=utf-8').send(await readWebAsset('auth-pages.css')),
+    );
+    web.get('/src/auth-pages.js', async (_request, reply) =>
+      reply.header('cache-control', 'public, max-age=300').type('application/javascript; charset=utf-8').send(await readWebAsset('src/auth-pages.js')),
+    );
   }, { prefix: '/web' });
+
+  // Email links point at these top-level paths (see auth-service sendToken), so serve
+  // self-contained pages here and keep all script/style assets same-origin for helmet CSP.
+  const serveWebPage = (file: string) => async (_request: FastifyRequest, reply: import('fastify').FastifyReply) =>
+    reply.header('cache-control', 'no-store').type('text/html; charset=utf-8').send(await readWebAsset(file));
+  app.get('/verify-email', serveWebPage('verify-email.html'));
+  app.get('/reset-password', serveWebPage('reset-password.html'));
 
   app.get('/api/v1/health', async () => ok(createHealthStatus({ api: 'healthy' })));
   app.get('/api/v1/ready', async (_request, reply) => {
@@ -1235,7 +1248,8 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
       pageSize: q.pageSize,
     });
   });
-  app.post('/api/v1/probes/run', async () => {
+  app.post('/api/v1/probes/run', { preHandler: generalRateLimit }, async (request) => {
+    await requirePermission(request, 'runtime.inspect');
     const snapshot = await runWithSpan(
       'network.probes.run',
       { component: 'network', operation: 'probes.run' },
@@ -1338,6 +1352,18 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
       throw new UnauthorizedAppError();
     }
     if (!claims.roles.includes('remote_client')) throw new ForbiddenAppError();
+    // A revoked or expired credential must stop working immediately, not after its access token ends.
+    const device =
+      typeof claims.sessionId === 'string' && claims.sessionId
+        ? await remoteClientStore.getDevice(claims.sessionId)
+        : null;
+    if (
+      !device ||
+      device.revokedAt ||
+      device.deviceId !== claims.sub ||
+      Date.parse(device.expiresAt) <= Date.now()
+    )
+      throw new UnauthorizedAppError('remote device credential is no longer valid');
     const allowed = await rbac.authorize({
       principal: {
         id: claims.sub,
@@ -1348,8 +1374,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
       },
       resource: request.url,
       action: request.method,
-      // Device ownership is enforced below; no additional permission required
-      // beyond being an authenticated remote_client with a valid device token.
+      // Read scopes only: no remote-client route may mutate global state without an admin session.
       requiredPermissions: [],
     });
     if (!allowed) throw new ForbiddenAppError();
@@ -1364,6 +1389,24 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
   };
 
   type RemoteClientRequest = FastifyRequest & { remoteClient?: { deviceId: string; credentialId: string } };
+
+  // Policy writes flip server-wide runtime state, so a read-only device token
+  // must never be able to perform them: require an administrator/user session
+  // holding runtime.execute (remote-client scopes cannot grant it, and the
+  // role check below keeps that exclusion explicit).
+  const requirePolicyWriter = async (request: FastifyRequest): Promise<void> => {
+    const token = authorizationToken(request);
+    if (!token) throw new UnauthorizedAppError();
+    let claims;
+    try {
+      claims = jwt.verify(token, 'access');
+    } catch {
+      throw new UnauthorizedAppError();
+    }
+    if (claims.roles.includes('remote_client'))
+      throw new ForbiddenAppError('device tokens are read-only; policy writes require an administrator session');
+    await requirePermission(request, 'runtime.execute');
+  };
 
   const deviceSnapshotRateLimit = sharedRateLimitPreHandler(repos.rateLimits, {
     name: 'device-snapshot',
@@ -1436,15 +1479,14 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
 
   app.post<{ Params: { deviceId: string }; Body: { autonomousMode: boolean } }>(
     '/api/v1/remote/devices/:deviceId/policy',
-    { preHandler: [devicePolicyRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
+    { preHandler: [devicePolicyRateLimit, (req) => requirePolicyWriter(req)] },
     async (request) => {
-      const req = request as RemoteClientRequest;
       const { autonomousMode } = z.object({ autonomousMode: z.boolean() }).parse(request.body);
       const mode = autonomousMode ? 'live' as const : 'safe' as const;
       await resilienceRuntime.runCycle({
         mode,
-        correlationId: `device-policy-${req.remoteClient!.deviceId}`,
-        idempotencyKey: `device-policy-${req.remoteClient!.deviceId}-${mode}`,
+        correlationId: `device-policy-${request.params.deviceId}`,
+        idempotencyKey: `device-policy-${request.params.deviceId}-${mode}`,
       });
       const snapshot = await resilienceRuntime.getRuntimeSnapshot();
       return ok({

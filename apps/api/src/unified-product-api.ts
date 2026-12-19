@@ -232,8 +232,8 @@ export const PRODUCT_API_MANIFEST = Object.freeze({
       methods: ['GET', 'POST'],
       paths: [`${PRODUCT_API_PATH}/remote/devices/:deviceId/policy`],
       authentication: 'bearer',
-      requiredPermissions: ['runtime.inspect'],
-      description: 'Per-device autonomous mode policy (read and update).',
+      requiredPermissions: ['runtime.execute'],
+      description: 'Per-device autonomous mode policy. Reads use a device token; writes require an administrator session with runtime.execute.',
     },
     {
       id: 'gateway.inventory',

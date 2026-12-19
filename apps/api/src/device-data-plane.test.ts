@@ -171,7 +171,7 @@ describe('device data plane API', () => {
     await app.close();
   }, 15000);
 
-  it('policy POST reaches ResilienceRuntime and changes mode', async () => {
+  it('policy POST by an administrator reaches ResilienceRuntime and changes mode', async () => {
     const app = await buildServer({ mailer });
     const adminToken = await bootstrapAdminToken(app);
     const device = await enrollDevice(app, adminToken, 'android', 'device-policy-1');
@@ -186,11 +186,11 @@ describe('device data plane API', () => {
     });
     expect(initial.statusCode).toBe(200);
 
-    // Enable autonomous mode
+    // Enable autonomous mode: an admin session with runtime.execute writes it.
     const enable = await app.inject({
       method: 'POST',
       url: '/api/v1/remote/devices/device-policy-1/policy',
-      headers: { authorization: `Bearer ${accessToken}` },
+      headers: { authorization: `Bearer ${adminToken}` },
       payload: { autonomousMode: true },
     });
     expect(enable.statusCode).toBe(200);
@@ -200,11 +200,68 @@ describe('device data plane API', () => {
     const disable = await app.inject({
       method: 'POST',
       url: '/api/v1/remote/devices/device-policy-1/policy',
-      headers: { authorization: `Bearer ${accessToken}` },
+      headers: { authorization: `Bearer ${adminToken}` },
       payload: { autonomousMode: false },
     });
     expect(disable.statusCode).toBe(200);
     expect(disable.json().data.autonomousMode).toBe(false);
+
+    await app.close();
+  }, 15000);
+
+  it('rejects a device-token policy write and leaves the runtime mode unchanged', async () => {
+    const app = await buildServer({ mailer });
+    const adminToken = await bootstrapAdminToken(app);
+    const device = await enrollDevice(app, adminToken, 'android', 'device-policy-ro');
+    const issued = await exchangeCredential(app, device.credentialId, device.secret);
+
+    const write = await app.inject({
+      method: 'POST',
+      url: '/api/v1/remote/devices/device-policy-ro/policy',
+      headers: { authorization: `Bearer ${issued.accessToken}` },
+      payload: { autonomousMode: true },
+    });
+    expect(write.statusCode).toBe(403);
+
+    // Read-only device access still works, and the mode was not flipped.
+    const read = await app.inject({
+      method: 'GET',
+      url: '/api/v1/remote/devices/device-policy-ro/policy',
+      headers: { authorization: `Bearer ${issued.accessToken}` },
+    });
+    expect(read.statusCode).toBe(200);
+    expect(read.json().data.autonomousMode).toBe(false);
+
+    await app.close();
+  }, 15000);
+
+  it('revoked device credential stops working immediately, before its access token expires', async () => {
+    const app = await buildServer({ mailer });
+    const adminToken = await bootstrapAdminToken(app);
+    const device = await enrollDevice(app, adminToken, 'android', 'device-revoked-1');
+    const issued = await exchangeCredential(app, device.credentialId, device.secret);
+
+    const before = await app.inject({
+      method: 'GET',
+      url: '/api/v1/remote/devices/device-revoked-1/snapshot',
+      headers: { authorization: `Bearer ${issued.accessToken}` },
+    });
+    expect(before.statusCode).toBe(200);
+
+    const revoke = await app.inject({
+      method: 'POST',
+      url: `/api/v1/auth/remote/devices/${device.credentialId}/revoke`,
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    expect(revoke.statusCode).toBe(200);
+    expect(revoke.json().data.revoked).toBe(true);
+
+    const after = await app.inject({
+      method: 'GET',
+      url: '/api/v1/remote/devices/device-revoked-1/snapshot',
+      headers: { authorization: `Bearer ${issued.accessToken}` },
+    });
+    expect(after.statusCode).toBe(401);
 
     await app.close();
   }, 15000);

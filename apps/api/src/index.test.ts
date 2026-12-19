@@ -59,8 +59,37 @@ describe('phase 5 core API', () => {
 
 describe('phase 6 network intelligence API', () => {
   it('runs probes and returns network measurements', async () => {
+    process.env.IRP_BOOTSTRAP_ADMIN_EMAILS = 'probes-admin@example.com';
     const app = await buildServer({ mailer });
-    const run = await app.inject({ method: 'POST', url: '/api/v1/probes/run' });
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: { email: 'probes-admin@example.com', name: 'Probes Admin', password: 'Production12345' },
+    });
+    await verifyEmail(app, 'probes-admin@example.com');
+    const login = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { email: 'probes-admin@example.com', password: 'Production12345' },
+    });
+    const token = login.json().data.accessToken;
+    delete process.env.IRP_BOOTSTRAP_ADMIN_EMAILS;
+
+    // Anonymous callers must not trigger outbound probes.
+    const anonymous = await app.inject({ method: 'POST', url: '/api/v1/probes/run' });
+    expect(anonymous.statusCode).toBe(401);
+    const garbage = await app.inject({
+      method: 'POST',
+      url: '/api/v1/probes/run',
+      headers: { authorization: 'Bearer not-a-real-token' },
+    });
+    expect(garbage.statusCode).toBe(401);
+
+    const run = await app.inject({
+      method: 'POST',
+      url: '/api/v1/probes/run',
+      headers: { authorization: `Bearer ${token}` },
+    });
     expect(run.statusCode).toBe(200);
     expect(run.json().data.score.score).toBeGreaterThanOrEqual(0);
     const health = await app.inject({ method: 'GET', url: '/api/v1/health/network' });
@@ -69,6 +98,52 @@ describe('phase 6 network intelligence API', () => {
     const measurements = await app.inject({ method: 'GET', url: '/api/v1/measurements' });
     expect(measurements.statusCode).toBe(200);
     expect(measurements.json().data.length).toBeGreaterThan(0);
+    await app.close();
+  }, 15000);
+});
+
+describe('email link pages (P0-2)', () => {
+  it('serves the verify-email and reset-password pages the emailed links point at', async () => {
+    const app = await buildServer({ mailer });
+
+    const verify = await app.inject({ method: 'GET', url: '/verify-email?token=abc123' });
+    expect(verify.statusCode).toBe(200);
+    expect(verify.headers['content-type']).toContain('text/html');
+    expect(verify.body).toContain('Verify your email');
+    expect(verify.body).toContain('/web/src/auth-pages.js');
+    expect(verify.body).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>\s*\S/);
+
+    const reset = await app.inject({ method: 'GET', url: '/reset-password?token=abc123' });
+    expect(reset.statusCode).toBe(200);
+    expect(reset.body).toContain('Reset your password');
+    expect(reset.body).toContain('id="reset-form"');
+
+    const css = await app.inject({ method: 'GET', url: '/web/auth-pages.css' });
+    expect(css.statusCode).toBe(200);
+    expect(css.headers['content-type']).toContain('text/css');
+
+    const js = await app.inject({ method: 'GET', url: '/web/src/auth-pages.js' });
+    expect(js.statusCode).toBe(200);
+    expect(js.body).toContain('/api/v1/auth/email-verification/confirm');
+    expect(js.body).toContain('/api/v1/auth/password-reset/confirm');
+
+    await app.close();
+  }, 15000);
+});
+
+describe('subscription routes authentication (P1-5)', () => {
+  it('returns 401, not 500, for anonymous and invalid-token callers', async () => {
+    const app = await buildServer({ mailer });
+    for (const url of ['/api/v1/subscriptions/me', '/api/v1/devices', '/api/v1/admin/subscriptions']) {
+      const anonymous = await app.inject({ method: 'GET', url });
+      expect(anonymous.statusCode, url).toBe(401);
+      const invalid = await app.inject({
+        method: 'GET',
+        url,
+        headers: { authorization: 'Bearer not-a-real-token' },
+      });
+      expect(invalid.statusCode, url).toBe(401);
+    }
     await app.close();
   }, 15000);
 });

@@ -111,7 +111,12 @@ export class JwtAuthenticationProvider implements AuthenticationProvider {
     const raw = request.headers.authorization;
     const value = Array.isArray(raw) ? raw[0] : raw;
     if (!value?.startsWith('Bearer ')) return null;
-    const claims = this.jwt.verify(value.slice(7), 'access');
+    let claims: JwtClaims;
+    try {
+      claims = this.jwt.verify(value.slice(7), 'access');
+    } catch {
+      return null;
+    }
     return {
       id: claims.sub,
       roles: claims.roles,
