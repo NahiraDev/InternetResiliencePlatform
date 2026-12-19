@@ -29,6 +29,21 @@ describe('IRP Web Control Center', () => {
     expect(css).toContain('--danger: #FF7A85');
   });
 
+  it('ships the email-link pages the API emails point at', () => {
+    const verify = readFileSync(join(WEB_DIR, 'verify-email.html'), 'utf8');
+    const reset = readFileSync(join(WEB_DIR, 'reset-password.html'), 'utf8');
+    const js = readFileSync(join(WEB_DIR, 'src/auth-pages.js'), 'utf8');
+
+    expect(verify).toContain('/web/auth-pages.css');
+    expect(verify).toContain('/web/src/auth-pages.js');
+    expect(reset).toContain('/web/src/auth-pages.js');
+    expect(reset).toContain('id="reset-form"');
+    // One-time token handling plus both same-origin confirm endpoints.
+    expect(js).toContain("params.get('token')");
+    expect(js).toContain('/api/v1/auth/email-verification/confirm');
+    expect(js).toContain('/api/v1/auth/password-reset/confirm');
+  });
+
   it('connects to real API endpoints (no mock data)', () => {
     const js = readFileSync(join(WEB_DIR, 'src/app.js'), 'utf8');
     expect(js).toContain('/api/v1/platform/status');
