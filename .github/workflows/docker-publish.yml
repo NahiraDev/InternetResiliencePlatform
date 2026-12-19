@@ -37,10 +37,10 @@ jobs:
       id-token: write
 
     steps:
-      - name: Checkout current main
+      - name: Checkout gated CI commit
         uses: actions/checkout@v7
         with:
-          ref: main
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 1
 
       - name: Verify successful main CI commit
@@ -51,9 +51,18 @@ jobs:
         run: |
           set -euo pipefail
           checked_out_sha="$(git rev-parse HEAD)"
-          current_main_sha="$(gh api "/repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
-          test "$checked_out_sha" = "$current_main_sha"
           test "$checked_out_sha" = "$GATED_SHA"
+          # The gated commit must still be an ancestor of current main. Main may
+          # have advanced since CI ran, so equality with moving main would lose
+          # legitimate publications; ancestry (identical/ahead) is the contract.
+          compare_status="$(gh api "/repos/${GITHUB_REPOSITORY}/compare/${GATED_SHA}...main" --jq '.status')"
+          case "$compare_status" in
+            identical|ahead) ;;
+            *)
+              echo "::error::gated SHA ${GATED_SHA} is not an ancestor of current main (compare status: ${compare_status})" >&2
+              exit 1
+              ;;
+          esac
           echo "sha=$checked_out_sha" >> "$GITHUB_OUTPUT"
           echo "short_sha=${checked_out_sha:0:7}" >> "$GITHUB_OUTPUT"
 
@@ -112,44 +121,44 @@ jobs:
           export IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
           node scripts/docker-publication-policy.mjs
 
-      - name: Build and push Docker image
-        id: build
+      # Build locally only: nothing reaches the registry before the scan passes,
+      # so a failed scan can never leave an unscanned image published.
+      - name: Build Docker image for scanning
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
+          load: true
+          push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          provenance: true
-          sbom: true
+          provenance: false
+          sbom: false
 
       - name: Install Trivy
         uses: aquasecurity/setup-trivy@v0.3.1
 
-      - name: Scan published image by immutable digest (fail-closed)
+      - name: Scan built image by tag (fail-closed)
         env:
-          REGISTRY: ${{ env.REGISTRY }}
-          REPOSITORY: ${{ github.repository }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          test -n "$DIGEST"
-          # Image names must be lowercase and include the owner (owner/repo), exactly
-          # as metadata-action publishes them; the scan must use the same reference.
-          IMAGE_NAME="${REGISTRY}/$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          # Scan the exact pushed digest, not a re-build. HIGH/CRITICAL findings
-          # fail the workflow so an unscanned or
-          # unverified image is not published.
+          TAG="$(printf '%s\n' "$TAGS" | head -n 1)"
+          test -n "$TAG"
+          # Scan the exact local image that will be published. HIGH/CRITICAL
+          # findings fail the workflow before any push.
           trivy image \
             --format json \
             --output /tmp/trivy-scan.json \
             --exit-code 1 \
             --severity HIGH,CRITICAL \
-            "${IMAGE_NAME}@${DIGEST}"
+            "$TAG"
           test -s /tmp/trivy-scan.json
-          # Report the scanned digest explicitly.
-          printf 'Scanned digest: %s\n' "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          # Record the scanned image's layer digests; the publish step must
+          # reproduce exactly these layers from cache (verified after push).
+          docker image inspect "$TAG" | jq -c '.[0].RootFS.Layers' > /tmp/scanned-layers.json
+          test -s /tmp/scanned-layers.json
+          printf 'Scanned image tag: %s\nLayers: %s\n' "$TAG" "$(cat /tmp/scanned-layers.json)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: List HIGH/CRITICAL findings in the log
         if: always()
@@ -178,6 +187,54 @@ jobs:
           name: trivy-image-scan
           path: /tmp/trivy-scan.json
           retention-days: 30
+
+      # Publish only after the scan passed. This rebuild hits the builder cache
+      # from the scan build, attaches provenance/SBOM, and the next step proves
+      # the published layers are exactly the scanned layers.
+      - name: Publish Docker image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: true
+          sbom: true
+
+      - name: Verify published layers match the scanned image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          test -s /tmp/scanned-layers.json
+          TAG="$(printf '%s\n' "$TAGS" | head -n 1)"
+          test -n "$TAG"
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
+          esac
+          index_json="$(docker buildx imagetools inspect "${TAG}@${DIGEST}" --format '{{json .}}')"
+          manifest_digest="$(printf '%s' "$index_json" | jq -r --arg arch "$arch" \
+            '(.manifest.manifests // [.manifest])
+             | map(select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest"))
+             | map(select(.platform == null or (.platform.os == "linux" and .platform.architecture == $arch)))
+             | .[0].digest')"
+          test -n "$manifest_digest"
+          test "$manifest_digest" != "null"
+          remote_layers="$(docker buildx imagetools inspect "${TAG}@${manifest_digest}" --format '{{json .Image}}' | jq -c '.rootfs.diff_ids')"
+          scanned_layers="$(jq -c . /tmp/scanned-layers.json)"
+          if [ "$remote_layers" != "$scanned_layers" ]; then
+            echo "::error::published layers do not match the scanned image; refusing to sign" >&2
+            echo "scanned:  $scanned_layers" >&2
+            echo "published: $remote_layers" >&2
+            exit 1
+          fi
+          printf 'Published layers match the scanned image (%s).\n' "$manifest_digest" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.4
