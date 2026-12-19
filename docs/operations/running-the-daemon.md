@@ -5,7 +5,7 @@ mutation. The `irp` CLI is a client of that running daemon: it never builds its 
 
 ## Install
 
-Requirements: Linux (Debian 13 is the release-critical gate), Node.js >= 24, pnpm (for source builds), iproute2 (`ip`). Live DNS switching additionally needs `systemd-resolved` (`resolvectl`), `polkitd`, and the root-owned IRP Polkit rule installed by the Debian package or source installer.
+Requirements: Linux (Debian 13 is the release-critical gate), Node.js >= 24, pnpm (for source builds), iproute2 (`ip`). Live DNS switching additionally needs a running `systemd-resolved` (`resolvectl` and its runtime socket `/run/systemd/resolve/io.systemd.Resolve`), the running system D-Bus socket (`/run/dbus/system_bus_socket`), `polkitd`, and the root-owned IRP Polkit rule installed by the Debian package or source installer.
 
 ### Debian package (end-user path)
 
@@ -59,9 +59,9 @@ operator's request and facts probed from the host:
 | -------------------------- | --------------------------------------------------------------------------------------------------- |
 | `network.observe` (always) | nothing                                                                                             |
 | route mutation             | Linux + CAP_NET_ADMIN + `ip` on PATH + dual live opt-in                                             |
-| DNS write                  | root + `resolvectl`, or `User=irp` + `resolvectl` + `polkitd` + the packaged root-owned Polkit rule |
+| DNS write                  | root, or `User=irp` + packaged root-owned Polkit rule, plus `resolvectl`, the system D-Bus socket and the systemd-resolved runtime socket |
 
-The Polkit rule grants only `org.freedesktop.resolve1.set-dns-servers` to the exact `irp` account. It does not grant DNS domains, DNSSEC, DNS-over-TLS, default-route changes, route mutation or other system administration. If the rule or `polkitd` is missing, the daemon withholds `dns.write` and reports the blocker. DNS snapshots are restored by resetting only that interface's DNS server list; the daemon does not use `resolvectl revert`, which would also clear unrelated per-link resolver settings.
+The Polkit rule grants only `org.freedesktop.resolve1.set-dns-servers` to the exact `irp` account. It does not grant DNS domains, DNSSEC, DNS-over-TLS, default-route changes, route mutation or other system administration. If the rule, `polkitd`, `resolvectl` or either socket is missing, the daemon withholds `dns.write` and reports the blocker. DNS snapshots are restored by resetting only that interface's DNS server list; the daemon does not use `resolvectl revert`, which would also clear unrelated per-link resolver settings. NetworkManager and systemd-networkd are never stopped, disabled or reconfigured; Direct Mode preflight reports active route managers as a note and IRP owns only its IRP-tagged routes.
 
 ## Tunnel and gateway settings
 

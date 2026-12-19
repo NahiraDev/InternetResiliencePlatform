@@ -50,7 +50,15 @@ check "DNS rule grants no broad resolver actions" \
 check "DNS restore clears only per-link DNS servers" \
   "grep -Fq \"['dns', record.link\" apps/daemon/src/dns-restore.ts"
 check "blockers reported for missing dns.write" "grep -q 'dns.write not granted' apps/daemon/src/host-authorization.ts"
+check "DNS authorization requires the system D-Bus and systemd-resolved runtime sockets" \
+  "grep -q 'DBUS_SYSTEM_BUS_SOCKET' apps/daemon/src/host-authorization.ts && grep -q 'SYSTEMD_RESOLVED_RUNTIME_SOCKET' apps/daemon/src/host-authorization.ts && grep -q 'hasDbusSystemBus' apps/daemon/src/host-authorization.ts && grep -q 'hasResolvedRuntime' apps/daemon/src/host-authorization.ts"
+check "DNS blockers name missing D-Bus and resolved runtime sockets" \
+  "grep -q 'system D-Bus socket is not available' apps/daemon/src/host-authorization.ts && grep -q 'systemd-resolved is not running' apps/daemon/src/host-authorization.ts"
 check "CAP_NET_ADMIN bit is read from CapEff" "grep -q 'CAP_NET_ADMIN' apps/daemon/src/host-authorization.ts"
+check "Direct Mode reports active route managers without stopping them" \
+  "grep -Fq 'will not stop, disable or reconfigure the host route manager' apps/cli/src/direct-mode.ts"
+check "MPTCP manager refuses NetworkManager-owned endpoints" \
+  "grep -Fq 'IRP will not overwrite foreign MPTCP state' packages/linux-client/src/linux-mptcp-management.ts"
 
 echo
 echo "== dual opt-in for live mode"
@@ -114,6 +122,14 @@ check "install-linux.sh states prerelease / developer-preview" "grep -qi 'prerel
 check "prerelease notes exist" "test -f docs/release/linux-enduser-prerelease-notes.md"
 check "self-contained assemble script present" "test -f scripts/assemble-linux-daemon-package.mjs"
 check "build-linux-daemon-deb uses assemble (not legacy deploy)" "grep -q 'assemble-linux-daemon-package.mjs' scripts/build-linux-daemon-deb.sh && ! grep -q 'deploy --prod --legacy' scripts/build-linux-daemon-deb.sh"
+check "acceptance helper defaults to read-only preflight and requires explicit destructive opt-in" \
+  "grep -Fq 'Default mode is a strictly READ-ONLY preflight' scripts/accept-linux-daemon-deb.sh && grep -Fq -- '--authorize-destructive' scripts/accept-linux-daemon-deb.sh && grep -Fq 'EVIDENCE_RESULT=PASS' scripts/accept-linux-daemon-deb.sh"
+check "acceptance evidence helper and tests present" \
+  "test -f scripts/accept-linux-daemon-evidence.mjs && test -f scripts/accept-linux-daemon-evidence.test.mjs && grep -Fq '\"acceptance:test\"' package.json"
+check "acceptance evidence records manager preservation without disabling managers" \
+  "grep -Fq 'managerPreservation' scripts/accept-linux-daemon-evidence.mjs && grep -Fq 'Do not disable, stop or reconfigure NetworkManager or systemd-networkd' scripts/accept-linux-daemon-evidence.mjs"
+check "CI explicitly authorizes destructive acceptance and uploads JSON evidence" \
+  "grep -Fq -- '--authorize-destructive --evidence-json' .github/workflows/linux-daemon-package.yml && grep -Fq 'irp-daemon-accept-evidence-' .github/workflows/linux-daemon-package.yml"
 
 echo
 echo "== linux-client systemd unit (package consistency)"

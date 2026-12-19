@@ -1,32 +1,236 @@
 #!/usr/bin/env bash
-# Acceptance test for the irp-daemon Debian package. DESTRUCTIVE: installs,
-# removes and purges the package on this host, so run it only on a disposable
-# machine that has no source checkout (CI: .github/workflows/linux-daemon-package.yml).
+# Acceptance tooling for the irp-daemon Debian package.
 #
-# Usage (as root): accept-linux-daemon-deb.sh <irp-daemon.deb>
-#   IRP_ACCEPT_REQUIRE_SYSTEMD=1  fail unless systemd is available (otherwise the
-#                                 daemon is started by hand and the unit is NOT verified)
-#   IRP_ACCEPT_ABSENT=<path>      assert this build checkout is not present
-#   IRP_ACCEPT_REQUIRE_GATEWAY=1  fail (instead of skipping) if the gateway section cannot run
-#   IRP_ACCEPT_GATEWAY=0          skip the gateway section
-#   IRP_ACCEPT_WG_SHIM=<dir>      test-only `ip` shim serving WireGuard via wireguard-go when the
-#                                 kernel has no module (result is labelled userspace)
-#   IRP_ACCEPT_USE_APT=0          install with dpkg -i (dependencies must already be present)
+# Default mode is a strictly READ-ONLY preflight: it validates the target and
+# captures host/route/DNS/network-manager/tool baselines as machine-readable
+# JSON without installing, removing, starting or reconfiguring anything.
+#
+# Mutation of the host (install, service lifecycle, DNS test, gateway lab,
+# upgrade, remove and purge) requires explicit authorization via
+# `--authorize-destructive` or IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1 and must run
+# only on a disposable machine with no source checkout.
+#
+# Usage:
+#   accept-linux-daemon-deb.sh [--evidence-json <path>] <irp-daemon.deb>
+#       Read-only preflight; prints JSON to stdout (exit 0 when ready).
+#   accept-linux-daemon-deb.sh --authorize-destructive [--evidence-json <path>] <irp-daemon.deb>
+#       Explicitly authorized destructive acceptance on a disposable machine.
+#       Writes JSON evidence to --evidence-json (default: /tmp/irp-accept-evidence-<epoch>.json).
+#   Upstream CI (.github/workflows/linux-daemon-package.yml) passes the explicit flag.
+#
+# Environment:
+#   IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1  equivalent to --authorize-destructive
+#   IRP_ACCEPT_EVIDENCE_JSON=<path>     write JSON evidence to this path
+#   IRP_ACCEPT_REQUIRE_SYSTEMD=1        fail unless systemd is available (otherwise the
+#                                       daemon is started by hand and the unit is NOT verified)
+#   IRP_ACCEPT_ABSENT=<path>            assert this build checkout is not present
+#   IRP_ACCEPT_REQUIRE_GATEWAY=1        fail (instead of skipping) if the gateway section cannot run
+#   IRP_ACCEPT_GATEWAY=0                skip the gateway section
+#   IRP_ACCEPT_WG_SHIM=<dir>            test-only `ip` shim serving WireGuard via wireguard-go when the
+#                                       kernel has no module (result is labelled userspace)
+#   IRP_ACCEPT_USE_APT=0                install with dpkg -i (dependencies must already be present)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEB="$(readlink -f "${1:?usage: accept-linux-daemon-deb.sh <irp-daemon.deb>}")"
+HELPER="$SCRIPT_DIR/accept-linux-daemon-evidence.mjs"
+MODE=""
+AUTHORIZED="${IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE:-0}"
+AUTH_SOURCE=""
+if [ "$AUTHORIZED" = 1 ]; then AUTH_SOURCE="IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1"; fi
+EVIDENCE_FILE="${IRP_ACCEPT_EVIDENCE_JSON:-}"
+DEB_ARG=""
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: accept-linux-daemon-deb.sh [--preflight | --authorize-destructive]
+                                  [--evidence-json <path>] <irp-daemon.deb>
+
+Default is read-only preflight (JSON on stdout, no host mutation).
+Host mutation additionally requires --authorize-destructive or
+IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1 on a disposable test machine.
+USAGE
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --preflight) MODE=preflight; shift ;;
+    --authorize-destructive)
+      MODE=destructive
+      AUTHORIZED=1
+      AUTH_SOURCE="--authorize-destructive"
+      shift
+      ;;
+    --evidence-json)
+      EVIDENCE_FILE="${2:?--evidence-json requires a path}"
+      shift 2
+      ;;
+    --evidence-json=*)
+      EVIDENCE_FILE="${1#*=}"
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        [ -z "$DEB_ARG" ] || { usage; exit 2; }
+        DEB_ARG="$1"
+        shift
+      done
+      ;;
+    -*)
+      echo "FAIL  unknown option: $1" >&2
+      usage
+      exit 2
+      ;;
+    *)
+      [ -z "$DEB_ARG" ] || { echo 'FAIL  exactly one package path is accepted' >&2; usage; exit 2; }
+      DEB_ARG="$1"
+      shift
+      ;;
+  esac
+done
+[ -n "$DEB_ARG" ] || { usage; exit 2; }
+DEB="$(readlink -f "$DEB_ARG")"
+[ -f "$DEB" ] || { echo "FAIL  package not found: $DEB_ARG" >&2; exit 2; }
+if [ -z "$MODE" ]; then
+  if [ "$AUTHORIZED" = 1 ]; then MODE=destructive; else MODE=preflight; fi
+fi
+if [ "$MODE" = destructive ] && [ "$AUTHORIZED" != 1 ]; then
+  echo 'FAIL  destructive acceptance requires explicit authorization (--authorize-destructive or IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1)' >&2
+  exit 2
+fi
+if [ "$MODE" = preflight ] && [ "$AUTHORIZED" = 1 ]; then
+  # An explicit --preflight stays read-only even if the env var is set.
+  AUTHORIZED=0
+  AUTH_SOURCE=""
+fi
+
+WORK="$(mktemp -d)"
+NODE_BIN=/usr/bin/node
+if [ ! -x "$NODE_BIN" ]; then
+  NODE_BIN="$(command -v node || true)"
+fi
+
+preflight_fallback() {
+  local reason="$1"
+  local stamp authorized payload
+  stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  authorized=false
+  if [ "$AUTHORIZED" = 1 ]; then authorized=true; fi
+  payload="$(printf '{"schemaVersion":1,"tool":"scripts/accept-linux-daemon-deb.sh","generatedAt":"%s","mode":"%s","result":"BLOCKED","readOnly":true,"blockers":[{"id":"tooling","detail":"%s"}],"authorization":{"destructiveAuthorized":%s},"note":"No host mutation was performed; the acceptance evidence helper or Node.js runtime is unavailable."}' \
+    "$stamp" "$MODE" "$reason" "$authorized")"
+  if [ -n "$EVIDENCE_FILE" ]; then
+    mkdir -p "$(dirname "$EVIDENCE_FILE")" 2>/dev/null || true
+    printf '%s\n' "$payload" >"$EVIDENCE_FILE" 2>/dev/null || true
+  fi
+  printf '%s\n' "$payload"
+  exit 1
+}
+
+if [ ! -f "$HELPER" ]; then
+  echo "FAIL  acceptance evidence helper missing: $HELPER" >&2
+  preflight_fallback "missing helper $HELPER"
+fi
+if [ -z "$NODE_BIN" ]; then
+  echo 'FAIL  Node.js runtime is required for preflight/evidence generation' >&2
+  preflight_fallback 'Node.js runtime is not available'
+fi
+
+export IRP_EVIDENCE_DEB="$DEB"
+export IRP_EVIDENCE_MODE="$MODE"
+
+if [ "$MODE" = preflight ]; then
+  preflight_rc=0
+  "$NODE_BIN" "$HELPER" preflight >"$WORK/preflight.json" || preflight_rc=$?
+  if [ -n "$EVIDENCE_FILE" ]; then
+    mkdir -p "$(dirname "$EVIDENCE_FILE")" 2>/dev/null || true
+    cp "$WORK/preflight.json" "$EVIDENCE_FILE" || {
+      echo "FAIL  could not write evidence JSON: $EVIDENCE_FILE" >&2
+      exit 1
+    }
+  fi
+  cat "$WORK/preflight.json"
+  rm -rf "$WORK"
+  exit "$preflight_rc"
+fi
+
 DAEMON=/usr/lib/irp/daemon
 CLI=/usr/lib/irp/cli
 UNIT=/usr/lib/systemd/system/irp-daemon.service
 ENV_FILE=/etc/irp/irp.env
-WORK="$(mktemp -d)"
+STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+EVENTS_FILE="$WORK/events.tsv"
+: >"$EVENTS_FILE"
+if [ -z "$EVIDENCE_FILE" ]; then
+  EVIDENCE_FILE="/tmp/irp-accept-evidence-$(date -u +%s).json"
+fi
+mkdir -p "$(dirname "$EVIDENCE_FILE")" || {
+  echo "FAIL  could not create evidence directory for $EVIDENCE_FILE" >&2
+  exit 2
+}
+FINALIZED=0
+EVIDENCE_RESULT=FAIL
+EVIDENCE_REASON=""
+LAB_PID=""
+
+finalize_evidence() {
+  local rc=$?
+  set +e
+  if [ "$FINALIZED" = 1 ]; then return 0; fi
+  FINALIZED=1
+  if [ -n "${LAB_PID:-}" ]; then
+    kill "$LAB_PID" 2>/dev/null || true
+    LAB_PID=""
+  fi
+  if [ "$EVIDENCE_RESULT" = PASS ] && [ "$rc" != 0 ]; then
+    EVIDENCE_RESULT=FAIL
+    EVIDENCE_REASON="acceptance script exited with status $rc before final confirmation"
+  fi
+  if [ "$EVIDENCE_RESULT" != PASS ] && [ -z "$EVIDENCE_REASON" ]; then
+    EVIDENCE_REASON="acceptance failed (exit $rc)"
+  fi
+  if IRP_EVIDENCE_RESULT="$EVIDENCE_RESULT" \
+    IRP_EVIDENCE_REASON="$EVIDENCE_REASON" \
+    IRP_EVIDENCE_STARTED="$STARTED_AT" \
+    IRP_EVIDENCE_AUTH_MECHANISM="$AUTH_SOURCE" \
+    "$NODE_BIN" "$HELPER" finalize "$WORK/preflight.json" "$EVENTS_FILE" "$EVIDENCE_FILE"; then
+    rm -rf "$WORK"
+  else
+    echo "WARN  could not write acceptance evidence JSON (working files kept in $WORK)" >&2
+  fi
+  printf 'EVIDENCE_JSON %s\n' "$EVIDENCE_FILE"
+  return 0
+}
+trap finalize_evidence EXIT
+
+preflight_rc=0
+"$NODE_BIN" "$HELPER" preflight >"$WORK/preflight.json" || preflight_rc=$?
+if [ "$preflight_rc" != 0 ]; then
+  echo 'FAIL  preflight blocked destructive acceptance; nothing was changed:' >&2
+  "$NODE_BIN" -e 'const p=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); for (const b of p.blockers || []) console.log(`  - ${b.id}: ${b.detail}`)' "$WORK/preflight.json" >&2 ||
+    cat "$WORK/preflight.json" >&2 || true
+  EVIDENCE_RESULT=BLOCKED
+  EVIDENCE_REASON="preflight prerequisites missing or host not clean"
+  exit 1
+fi
+echo '== preflight: READY (read-only baseline captured for evidence)'
+
 cd / # never resolve anything relative to the caller's directory
 
-pass() { printf 'PASS  %s\n' "$*"; }
+pass() {
+  printf 'PASS  %s\n' "$*"
+  printf 'PASS\t%s\n' "$*" >>"$EVENTS_FILE"
+}
 fail() {
   printf 'FAIL  %s\n' "$*" >&2
-  if [ -d /run/systemd/system ]; then journalctl -u irp-daemon -n 80 --no-pager >&2 || true; fi
+  EVIDENCE_REASON="$(printf '%s' "$*" | tr '\n' ' ' | cut -c1-500)"
+  printf 'FAIL\t%s\n' "$EVIDENCE_REASON" >>"$EVENTS_FILE" || true
+  if [ -d /run/systemd/system ] && command -v journalctl >/dev/null 2>&1; then
+    journalctl -u irp-daemon -n 80 --no-pager >&2 || true
+  fi
   [ -f "$WORK/daemon.log" ] && tail -n 80 "$WORK/daemon.log" >&2
   exit 1
 }
@@ -268,9 +472,10 @@ if [ "$SYSTEMD" = 1 ]; then
       echo 'FAIL  User=irp unexpectedly received broad RevertLink permission' >&2
       exit 1
     fi
-    echo "PASS  User=irp can set per-link DNS servers on $dns_link, but cannot set domains or revert all link settings"
+    pass "User=irp can set per-link DNS servers on $dns_link, but cannot set domains or revert all link settings"
   ) || fail 'real systemd-resolved / Polkit DNS authorization test failed'
 else
+  printf 'SKIP\treal systemd-resolved / Polkit DNS authorization test skipped: systemd is not running\n' >>"$EVENTS_FILE" || true
   install -d -o irp -g irp -m 0700 /run/irp
   runuser -u irp -- env IRP_STATE_DIR=/var/lib/irp IRP_CONTROL_SOCKET=/run/irp/irp.sock \
     IRP_RUNTIME_MODE=safe IRP_RUNTIME_ENABLED=1 /usr/bin/node "$DAEMON/dist/index.js" >"$WORK/daemon.log" 2>&1 &
@@ -313,7 +518,7 @@ gateway_acceptance() {
   local env_backup="$WORK/irp.env.before-gateway"
 
   echo '== gateway: prerequisites'
-  for tool in wg nsenter nft ip; do
+  for tool in wg nsenter nft ip ps journalctl; do
     command -v "$tool" >/dev/null || { gateway_skip "'$tool' is not installed"; return 0; }
   done
   if ip link add irpaccprobe type wireguard 2>/dev/null; then
@@ -375,7 +580,7 @@ DROPIN
   systemctl daemon-reload
 
   cp "$ENV_FILE" "$env_backup"
-  trap 'kill "$labpid" 2>/dev/null || true' RETURN
+  trap 'kill "$labpid" 2>/dev/null || true; LAB_PID=""' RETURN
 
   echo '== gateway: secure credential provisioning'
   [ ! -e "$cred" ] || fail 'credential exists on a clean host'
@@ -394,6 +599,7 @@ DROPIN
   echo '== gateway: lab (peer gateway + destination in a disposable namespace, two uplinks)'
   /usr/bin/node "$SCRIPT_DIR/accept-gateway-lab.mjs" --public-key "$pub" --credential-ref irp-wireguard-key --out "$lab" >"$WORK/lab.log" 2>&1 &
   labpid=$!
+  LAB_PID=$labpid
   lab_ready() { kill -0 "$labpid" 2>/dev/null || { cat "$WORK/lab.log" >&2; fail 'the gateway lab exited'; }; test -s "$lab"; }
   wait_for 90 'the gateway lab' lab_ready
   local dest port endpoint up1 up2 tun peerpid
@@ -508,6 +714,7 @@ DROPIN
   echo '== gateway: cleanup'
   systemctl stop irp-daemon
   kill "$labpid" 2>/dev/null || true; wait "$labpid" 2>/dev/null || true
+  LAB_PID=""
   rm -f "$cred" "$WORK/priv.pattern" /etc/systemd/system/irp-daemon.service.d/zz-test-credential-delivery.conf
   systemctl daemon-reload
   cp "$env_backup" "$ENV_FILE"; chown root:irp "$ENV_FILE"; chmod 0640 "$ENV_FILE"
@@ -518,6 +725,7 @@ DROPIN
 }
 
 gateway_skip() {
+  printf 'SKIP\t%s\n' "$1" >>"$EVENTS_FILE" || true
   if [ "${IRP_ACCEPT_REQUIRE_GATEWAY:-0}" = 1 ]; then fail "gateway acceptance is required but cannot run: $1"; fi
   echo "SKIP  gateway acceptance NOT run: $1"
 }
@@ -569,4 +777,5 @@ getent passwd irp >/dev/null && fail 'irp user still present after purge'
 getent group irp >/dev/null && fail 'irp group still present after purge'
 pass 'purged; user, group, state and configuration removed'
 
+EVIDENCE_RESULT=PASS
 echo '== all acceptance checks passed'

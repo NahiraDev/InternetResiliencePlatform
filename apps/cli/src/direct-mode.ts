@@ -406,6 +406,14 @@ export const enableDirectMode = async (
     notes.push(
       `system resolver did not resolve ${preflight.dnsProbe.host} during preflight; IRP does not change DNS policy, investigate the existing resolver before relying on name resolution`,
     );
+  const activeRouteManagers = [
+    preflight.routeManagers.networkManager ? 'NetworkManager' : null,
+    preflight.routeManagers.systemdNetworkd ? 'systemd-networkd' : null,
+  ].filter((manager): manager is string => manager !== null);
+  if (activeRouteManagers.length > 0)
+    notes.push(
+      `${activeRouteManagers.join(' and ')} active on this host: IRP will not stop, disable or reconfigure the host route manager and manages only its own IRP-tagged default route(s); foreign routes are left untouched, and route-manager interaction is not verified by this activation`,
+    );
 
   // Persist: verbatim backup of the pre-activation file (once), then managed block only.
   // The backup is staged and renamed like the env file: a crash mid-write must never leave

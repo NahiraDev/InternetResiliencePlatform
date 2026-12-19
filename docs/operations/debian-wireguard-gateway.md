@@ -88,6 +88,10 @@ stopped, so run `systemctl start irp-daemon` once afterwards.
 
 ## Evidence
 
-Automated acceptance (`scripts/accept-linux-daemon-deb.sh`) exercises this procedure inside
-isolated network namespaces. That is package-level integration evidence; it is not physical
-hardware evidence (real uplinks, real internet gateway, hardware NICs).
+Automated acceptance (`scripts/accept-linux-daemon-deb.sh`) defaults to a read-only preflight and
+requires `--authorize-destructive` (or `IRP_ACCEPT_AUTHORIZE_DESTRUCTIVE=1`) before installing,
+exercising or purging the package; it writes JSON evidence (baseline, events, post-run snapshot and
+manager preservation). Its gateway checks run this procedure inside isolated network namespaces. It
+never stops, disables or reconfigures NetworkManager or systemd-networkd. That is package-level
+integration evidence; it is not physical hardware evidence (real uplinks, real internet gateway,
+hardware NICs).
