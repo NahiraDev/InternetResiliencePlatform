@@ -240,11 +240,15 @@ const applyPathEvidence = (
   return [...actionableCandidates, candidate];
 };
 
+const isDestinationEgressFailure = (observation: Observation): boolean =>
+  (observation.metric === 'destination_egress_reachable' ||
+    observation.metric === 'destination_egress_reachable_ipv6') &&
+  observation.value === false;
+
 /**
- * The local failover providers publish one signal per address family. Both families use the
- * same canonical routing engine, so both must reach the decision loop even when the runtime has
- * no incident for them: the IPv4 probes use the base metric names and IPv6 probes suffix them
- * with `_ipv6`.
+ * A route-change signal must name the destination it applies to. Gateway egress observations
+ * carry only `egressTarget` (they establish a gateway rather than switching a route), so they
+ * are deliberately not route-change signals even when the destination is unreachable.
  */
 const isRouteChangeSignal = (observation: Observation): boolean => {
   const hasDestination =
@@ -252,9 +256,7 @@ const isRouteChangeSignal = (observation: Observation): boolean => {
     observation.metadata.destination.length > 0;
   if (!hasDestination) return false;
   return (
-    ((observation.metric === 'destination_egress_reachable' ||
-      observation.metric === 'destination_egress_reachable_ipv6') &&
-      observation.value === false) ||
+    isDestinationEgressFailure(observation) ||
     ((observation.metric === 'uplink_failback_available' ||
       observation.metric === 'uplink_failback_available_ipv6') &&
       observation.value === true)
@@ -541,13 +543,7 @@ const toInternetEvidence = (batch: ObservationBatch): InternetEvidence => {
     ipv6Connectivity,
     gatewayReachable,
     internetReachable,
-    ...(batch.observations.some(
-      (item) =>
-        isRouteChangeSignal(item) &&
-        (item.metric === 'destination_egress_reachable' ||
-          item.metric === 'destination_egress_reachable_ipv6') &&
-        item.value === false,
-    )
+    ...(batch.observations.some(isDestinationEgressFailure)
       ? { destinationEgressReachable: false }
       : {}),
     qualityScore,
