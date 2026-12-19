@@ -20,9 +20,22 @@
  * SCNetworkInterfaceCopyAll; SystemConfiguration has no
  * SCNetworkInterfaceGetAllInterfaces, and binding that nonexistent name is
  * what previously broke the whole macOS native command surface.
+ *
+ * Crash containment: the framework walk itself runs in a short-lived child
+ * process. A crash inside the native binding layer then surfaces as an honest,
+ * phase-diagnosable error (the child writes progress markers to stderr)
+ * instead of killing this process or a test worker. The walk logic is the
+ * single, unit-tested `parseInterfaceArray` function, embedded verbatim into
+ * the child script — there is no duplicated enumeration logic.
  */
 
+import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { promisify } from 'node:util';
+
 import { loadFfiNapi, ffiAvailable, type FfiNapiModule } from './ffi.js';
+
+const execFileAsync = promisify(execFile);
 
 const SYSTEM_CONFIGURATION_LIBRARY =
   '/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration';
@@ -47,6 +60,9 @@ export const CORE_FOUNDATION_METHODS: Record<string, [string, string[]]> = {
   CFArrayGetValueAtIndex: ['pointer', ['pointer', 'long']],
   CFRelease: ['void', ['pointer']],
 };
+
+const ENUMERATION_CHILD_TIMEOUT_MS = 10_000;
+const ENUMERATION_CHILD_MAX_BUFFER = 4 * 1024 * 1024;
 
 /**
  * Loads the extensionless framework binary itself. Passing its path as a string to
@@ -161,6 +177,9 @@ interface CfArrayBindings {
  * of invented; per-interface address collection is not implemented, so the
  * address lists stay empty rather than fabricated. The +1-retained array is
  * always released, including when a getter throws.
+ *
+ * This function is the single source of truth for the walk: the same source
+ * text is embedded verbatim into the enumeration child script below.
  */
 export function parseInterfaceArray(
   scBindings: ScInterfaceBindings,
@@ -191,15 +210,122 @@ export function parseInterfaceArray(
 }
 
 /**
- * Discovers network interfaces via SystemConfiguration.
- * Returns `available: false` when the native binding is not installed — never
- * fabricated data.
+ * Builds the self-contained child script that performs the native walk.
+ * The binding tables are embedded from the same exported constants the parent
+ * uses, and the walk logic is {@link parseInterfaceArray} itself (verbatim
+ * source), so child and parent can never drift apart. Progress markers on
+ * stderr let the parent report exactly which phase failed when the child dies.
  */
-export async function discoverInterfaces(): Promise<{
+export function buildInterfaceEnumerationScript(ffiPath: string): string {
+  return [
+    `const ffiModule = await import(${JSON.stringify(ffiPath)});`,
+    `const ffi = ffiModule.default ?? ffiModule;`,
+    `const mark = (message) => process.stderr.write(message + '\\n');`,
+    `const parseInterfaceArray = (${parseInterfaceArray.toString()});`,
+    `let result;`,
+    `try {`,
+    `  const scBindings = ffi.Library(new ffi.DynamicLibrary(${JSON.stringify(SYSTEM_CONFIGURATION_LIBRARY)}, ffi.DynamicLibrary.FLAGS.RTLD_NOW), ${JSON.stringify(SYSTEM_CONFIGURATION_METHODS)});`,
+    `  mark('phase:systemconfiguration-opened');`,
+    `  const cfBindings = ffi.Library(new ffi.DynamicLibrary(${JSON.stringify(CORE_FOUNDATION_LIBRARY)}, ffi.DynamicLibrary.FLAGS.RTLD_NOW), ${JSON.stringify(CORE_FOUNDATION_METHODS)});`,
+    `  mark('phase:corefoundation-opened');`,
+    `  const arrayRef = scBindings.SCNetworkInterfaceCopyAll();`,
+    `  mark('phase:copyall-returned');`,
+    `  if (arrayRef) {`,
+    `    mark('phase:count=' + String(Number(cfBindings.CFArrayGetCount(arrayRef))));`,
+    `    result = { ok: true, interfaces: parseInterfaceArray(scBindings, cfBindings, arrayRef) };`,
+    `  } else {`,
+    `    result = { ok: true, interfaces: [] };`,
+    `  }`,
+    `  mark('phase:enumerated');`,
+    `} catch (error) {`,
+    `  result = { ok: false, error: String((error && error.message) || error) };`,
+    `}`,
+    `process.stdout.write(JSON.stringify(result));`,
+  ].join('\n');
+}
+
+interface InterfaceEnumerationOutcome {
   readonly interfaces: readonly MacOSInterface[];
   readonly available: boolean;
   readonly error?: string;
-}> {
+}
+
+type ChildEnumerationResult =
+  | { readonly ok: true; readonly interfaces: MacOSInterface[] }
+  | { readonly ok: false; readonly error: string };
+
+function parseChildResult(stdout: string): ChildEnumerationResult | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const record = parsed as Record<string, unknown>;
+  if (record.ok === true && Array.isArray(record.interfaces)) {
+    return { ok: true, interfaces: record.interfaces as MacOSInterface[] };
+  }
+  if (record.ok === false && typeof record.error === 'string') {
+    return { ok: false, error: record.error };
+  }
+  return null;
+}
+
+function describeChildFailure(error: unknown): string {
+  const diagnostics = error as Partial<{
+    signal: string | null;
+    killed: boolean;
+    stderr: string;
+    message: string;
+  }>;
+  const markers =
+    typeof diagnostics.stderr === 'string' && diagnostics.stderr.trim().length > 0
+      ? `; last markers: ${diagnostics.stderr.trim().split('\n').slice(-3).join(' -> ')}`
+      : '';
+  if (diagnostics.signal) {
+    return `interface enumeration child died from signal ${diagnostics.signal}${markers}`;
+  }
+  if (diagnostics.killed) {
+    return `interface enumeration child timed out after ${ENUMERATION_CHILD_TIMEOUT_MS} ms${markers}`;
+  }
+  return `interface enumeration child failed: ${String(diagnostics.message ?? error)}${markers}`;
+}
+
+let enumerationCache: Promise<InterfaceEnumerationOutcome> | undefined;
+
+async function runInterfaceEnumerationChild(): Promise<InterfaceEnumerationOutcome> {
+  const blocked = (error: string): InterfaceEnumerationOutcome => ({
+    interfaces: [],
+    available: false,
+    error,
+  });
+  try {
+    const ffiPath = createRequire(import.meta.url).resolve('ffi-napi');
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ['--input-type=module', '-e', buildInterfaceEnumerationScript(ffiPath)],
+      { timeout: ENUMERATION_CHILD_TIMEOUT_MS, maxBuffer: ENUMERATION_CHILD_MAX_BUFFER },
+    );
+    const parsed = parseChildResult(stdout);
+    if (!parsed) {
+      return blocked('interface enumeration child returned an unreadable result');
+    }
+    if (!parsed.ok) {
+      return blocked(`interface enumeration child failed: ${parsed.error}`);
+    }
+    return { interfaces: parsed.interfaces, available: true };
+  } catch (error) {
+    return blocked(describeChildFailure(error));
+  }
+}
+
+/**
+ * Discovers network interfaces via SystemConfiguration.
+ * Returns `available: false` when the native binding is not installed — never
+ * fabricated data. The native walk runs in a crash-contained child process.
+ */
+export async function discoverInterfaces(): Promise<InterfaceEnumerationOutcome> {
   const lib = await ensureSC();
   if (!lib) {
     return {
@@ -216,27 +342,10 @@ export async function discoverInterfaces(): Promise<{
       error: `SystemConfiguration unavailable: CoreFoundation bindings failed: ${String(cfLoadErr)}`,
     };
   }
-  try {
-    const arrayRef = (lib as ScInterfaceBindings).SCNetworkInterfaceCopyAll();
-    if (!arrayRef) {
-      return { interfaces: [], available: true };
-    }
-    return {
-      interfaces: parseInterfaceArray(
-        lib as ScInterfaceBindings,
-        coreFoundation as CfArrayBindings,
-        arrayRef,
-      ),
-      available: true,
-    };
-  } catch (error) {
-    // Honest failure: surface the enumeration error rather than guess records.
-    return {
-      interfaces: [],
-      available: false,
-      error: `interface enumeration failed: ${String(error)}`,
-    };
+  if (enumerationCache === undefined) {
+    enumerationCache = runInterfaceEnumerationChild();
   }
+  return enumerationCache;
 }
 
 /* ------------------------------------------------------------------ */

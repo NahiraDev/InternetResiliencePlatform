@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CORE_FOUNDATION_METHODS,
   SYSTEM_CONFIGURATION_METHODS,
+  buildInterfaceEnumerationScript,
   discoverInterfaces,
   openCoreFoundation,
   openSystemConfiguration,
@@ -181,6 +182,34 @@ describe('parseInterfaceArray', () => {
       parseInterfaceArray(throwingSc, cfBindingsFor([{ bsd: 'en0' }], released, 1), arrayRef),
     ).toThrow('dlsym failure');
     expect(released).toEqual([arrayRef]);
+  });
+});
+
+describe('interface enumeration child script', () => {
+  it('embeds the real binding tables, the walk source and the phase markers', () => {
+    const script = buildInterfaceEnumerationScript('/fake/store/ffi-napi/lib/index.js');
+
+    // The resolved ffi-napi entry point is embedded for the child to import.
+    expect(script).toContain('"/fake/store/ffi-napi/lib/index.js"');
+    // The same exported tables the parent binds, serialized into the child.
+    expect(script).toContain('SCNetworkInterfaceCopyAll');
+    expect(script).toContain('CFArrayGetCount');
+    expect(script).toContain('CFArrayGetValueAtIndex');
+    expect(script).toContain('CFRelease');
+    expect(script).toContain(
+      '/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration',
+    );
+    expect(script).toContain('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation');
+    // The single-source-of-truth walk is embedded verbatim, not duplicated.
+    expect(script).toContain('parseInterfaceArray');
+    expect(script).toContain('SCNetworkInterfaceGetBSDName');
+    // Failure diagnostics depend on these markers.
+    expect(script).toContain('phase:systemconfiguration-opened');
+    expect(script).toContain('phase:corefoundation-opened');
+    expect(script).toContain('phase:copyall-returned');
+    expect(script).toContain('phase:enumerated');
+    // The child reports exactly one JSON result on stdout.
+    expect(script).toContain('process.stdout.write(JSON.stringify(result))');
   });
 });
 
