@@ -37,9 +37,9 @@ export const cliVersion = (): string => {
     const raw = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
       version?: unknown;
     };
-    return typeof raw.version === 'string' && raw.version ? raw.version : '0.1.0';
+    return typeof raw.version === 'string' && raw.version ? raw.version : '0.4.0';
   } catch {
-    return '0.1.0';
+    return '0.4.0';
   }
 };
 

@@ -8,7 +8,7 @@ set -euo pipefail
 umask 022
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${IRP_DAEMON_VERSION:-0.3.0~prerelease}"
+VERSION="${IRP_DAEMON_VERSION:-0.4.0}"
 ARCH="${IRP_LINUX_ARCH:-amd64}"
 OUT_DIR="${IRP_LINUX_OUT_DIR:-$ROOT_DIR/dist/linux}"
 PKG_ROOT="$OUT_DIR/daemon-package"
