@@ -10,7 +10,7 @@ Evidence base: reviewed `main` at `2e66b96d6e60c523f3c8d4eeadf33fc995b7cdd8` (me
 
 | Item            | Value                                                                                                                                       |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Package         | `irp-daemon_<version>_amd64.deb` (version defaults to `0.3.0~prerelease`; set `IRP_DAEMON_VERSION` at build time)                           |
+| Package         | `irp-daemon_<version>_amd64.deb` (version defaults to `0.4.0`; set `IRP_DAEMON_VERSION` at build time)                           |
 | Built by        | `scripts/build-linux-daemon-deb.sh`, in a `debian:13` container (`.github/workflows/linux-daemon-package.yml`, job _Build irp-daemon .deb_) |
 | Reproducibility | CI rebuilds from a second checkout path and requires a byte-identical `.deb` (`cmp`)                                                        |
 | Checksums       | `<package>.deb.sha256` from the build; the release path additionally writes `SHA256SUMS.txt` and re-verifies it                             |
@@ -106,7 +106,7 @@ This is **namespace evidence, not hardware**. The harness refuses to run outside
 ## Producing the release candidate (owner action)
 
 1. Merge the change (owner approval).
-2. Create the version tag (owner). The existing `v0.3.0` tag was never released; choose deliberately.
+2. Create the version tag (owner). The release version is `v0.4.0` (the existing `v0.3.0` tag was never released and is not reused).
 3. Run the **Linux Daemon Package** workflow manually (`.github/workflows/linux-daemon-package.yml`, _Run workflow_) _with the tag selected as the ref_. It runs build, clean-install acceptance and the soak, and only if all pass its `draft-release` job attaches the `.deb`, its checksum and `SHA256SUMS.txt` to a **draft** prerelease.
 4. Review the draft, complete the hardware checks above, then publish (owner). Do not describe the result as production-certified.
 
