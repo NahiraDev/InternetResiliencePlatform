@@ -75,6 +75,41 @@ export const extractExternalVersions = (text) => {
 };
 
 /**
+ * Overrides declared in the repository `pnpm-workspace.yaml`. The bundle must
+ * apply the same pins before its lockfile is generated: a package manifest
+ * may request a range that the repository overrides to a locked version (for
+ * example `@prisma/client` 7.10.1 overridden to 6.19.3), and resolving the
+ * raw range would pull dependencies that the repository lockfile never tested.
+ */
+export const extractWorkspaceOverrides = (text) => {
+  const overrides = new Map();
+  const section = text.match(/^overrides:\s*\n((?:[ \t]+[^\n]*(?:\n|$))*)/m)?.[1] ?? '';
+  for (const line of section.split('\n')) {
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
+    const match = line.match(
+      /^[ \t]+(?:(['"])([^'"]+)\1|([^:\s]+)):[ \t]+(?:(['"])([^'"]+)\4|([^\s#]+))/,
+    );
+    if (!match) continue;
+    const name = match[2] ?? match[3];
+    const version = match[5] ?? match[6];
+    if (name && version) overrides.set(name, version);
+  }
+  return overrides;
+};
+
+/** Render the bundle's mini-workspace manifest with a single `overrides` map. */
+export const renderBundleWorkspaceYaml = (overrides = new Map()) => {
+  const lines = ["packages:", "  - 'packages/*'", '', 'allowBuilds:', '  protobufjs: true'];
+  if (overrides.size > 0) {
+    lines.push('', 'overrides:');
+    for (const [name, version] of overrides) {
+      lines.push(`  ${JSON.stringify(name)}: ${JSON.stringify(version)}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+};
+
+/**
  * Importer resolutions from a pnpm lockfile: importer path -> dependency name
  * -> resolved version (workspace `link:` targets excluded).
  */
@@ -205,10 +240,12 @@ const main = async () => {
   // protobufjs (via @opentelemetry) ships a postinstall build script; pnpm 11
   // fails the install when a build script is ignored. pnpm 11 reads `allowBuilds`
   // from pnpm-workspace.yaml (the package.json "pnpm" field is no longer read).
-  await writeFile(
-    join(outDir, 'pnpm-workspace.yaml'),
-    ["packages:", "  - 'packages/*'", '', 'allowBuilds:', '  protobufjs: true', ''].join('\n'),
+  // Repository overrides are applied before the first lockfile generation so
+  // the bundle resolves the same versions the repository lockfile tested.
+  const repositoryOverrides = extractWorkspaceOverrides(
+    await readFile(join(root, 'pnpm-workspace.yaml'), 'utf-8'),
   );
+  await writeFile(join(outDir, 'pnpm-workspace.yaml'), renderBundleWorkspaceYaml(repositoryOverrides));
 
   // Operating procedures and license notices travel with the bundle.
   const readmeSource = join(root, 'docs', 'release', 'linux-bundle-README.md');
@@ -248,13 +285,9 @@ const main = async () => {
   if (problems.length > 0) {
     fail(`cannot pin the bundle closure safely:\n  ${problems.join('\n  ')}`);
   }
-  const workspaceYaml = await readFile(join(outDir, 'pnpm-workspace.yaml'), 'utf8');
-  const overrideLines = Object.entries(overrides)
-    .map(([name, version]) => `  "${name}": "${version}"`)
-    .join('\n');
   await writeFile(
     join(outDir, 'pnpm-workspace.yaml'),
-    `${workspaceYaml.trimEnd()}\n\noverrides:\n${overrideLines}\n`,
+    renderBundleWorkspaceYaml(new Map([...repositoryOverrides, ...Object.entries(overrides)])),
   );
   lockfileOnly = generateLockfile();
   if (lockfileOnly.status !== 0) {
