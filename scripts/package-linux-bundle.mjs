@@ -99,7 +99,14 @@ export const extractWorkspaceOverrides = (text) => {
 
 /** Render the bundle's mini-workspace manifest with a single `overrides` map. */
 export const renderBundleWorkspaceYaml = (overrides = new Map()) => {
-  const lines = ["packages:", "  - 'packages/*'", '', 'allowBuilds:', '  protobufjs: true'];
+  const lines = [
+    'packages:',
+    "  - 'packages/*'",
+    '',
+    'allowBuilds:',
+    '  protobufjs: true',
+    "  '@prisma/client': true",
+  ];
   if (overrides.size > 0) {
     lines.push('', 'overrides:');
     for (const [name, version] of overrides) {

@@ -223,7 +223,7 @@ describe('renderBundleWorkspaceYaml', () => {
     const yaml = renderBundleWorkspaceYaml(new Map([['@prisma/client', '6.19.3']]));
 
     expect(yaml).toContain("packages:\n  - 'packages/*'");
-    expect(yaml).toContain('allowBuilds:\n  protobufjs: true');
+    expect(yaml).toContain("allowBuilds:\n  protobufjs: true\n  '@prisma/client': true");
     expect(yaml.match(/^overrides:$/gm)).toHaveLength(1);
     expect(yaml).toContain('  "@prisma/client": "6.19.3"');
   });
