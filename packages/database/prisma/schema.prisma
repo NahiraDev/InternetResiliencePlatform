@@ -560,3 +560,12 @@ model DeviceTelemetry {
   reportedAt            DateTime @default(now()) @updatedAt @db.Timestamptz(3)
   @@index([reportedAt])
 }
+
+model DevicePolicy {
+  deviceId       String   @id
+  autonomousMode Boolean  @default(false)
+  policyVersion  Int      @default(1)
+  updatedBy      String
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+}

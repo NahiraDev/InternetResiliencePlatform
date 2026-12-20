@@ -275,7 +275,12 @@ export type SecurityAuditAction =
   | 'authorization.denied'
   | 'command.enqueued'
   | 'command.leased'
-  | 'command.completed';
+  | 'command.completed'
+  | 'policy.updated'
+  | 'policy.read'
+  | 'entitlement.published'
+  | 'entitlement.read'
+  | 'usage.recorded';
 
 export interface SecurityAuditEvent {
   id: string;

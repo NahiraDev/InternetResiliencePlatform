@@ -13,6 +13,7 @@ import { createMemorySettingsStore } from './durability.js';
 import { createMemoryRemoteClientStore } from './remote-client-store.js';
 import { createMemoryDeviceCommandStore } from './device-command-store.js';
 import { createMemoryDeviceTelemetryStore } from './device-telemetry-store.js';
+import { createMemoryDevicePolicyStore } from './device-policy-store.js';
 
 /** Issue #412: authentication must fail closed in production without real email infrastructure. */
 const prod = { NODE_ENV: 'production' } as NodeJS.ProcessEnv;
@@ -23,6 +24,7 @@ const stores = () => ({
   settings: createMemorySettingsStore(),
   deviceCommandStore: createMemoryDeviceCommandStore(),
   deviceTelemetryStore: createMemoryDeviceTelemetryStore(),
+  devicePolicyStore: createMemoryDevicePolicyStore(),
 });
 
 describe('production email fail-closed', () => {

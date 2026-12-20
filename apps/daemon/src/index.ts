@@ -13,6 +13,12 @@ import {
   resolveCloudTelemetryConfig,
 } from './cloud-telemetry.js';
 import {
+  CloudPolicyPoller,
+  resolveCloudPolicyConfig,
+  resolveRestrictedCycleMode,
+  type RemoteDevicePolicy,
+} from './cloud-policy.js';
+import {
   RoutingEngine,
   parseDestination,
   pathFailureDomains,
@@ -51,6 +57,7 @@ import {
   type PathStrategyEvidence,
   type RuntimeContext,
   type RuntimeSchedulerConfig,
+  type RuntimeMode,
   type CapacityRecoveryReport,
   type ProvisioningSession,
   type ProvisioningRequest,
@@ -320,6 +327,8 @@ export class RuntimeDaemonHost {
   gatewayRecovery: LinuxRecoveryReport['gateway'];
   /** Logical customer device ID → network source ID mapping. */
   private readonly deviceSessions = new Map<string, string>();
+  /** Last control-plane policy fetched for this device; it can only restrict the host's own mode. */
+  private remotePolicy: RemoteDevicePolicy | undefined;
   private controlServer: ControlServer | undefined;
   readonly observer = new LinuxObservationProvider(this.connectivity);
   readonly decisionProvider = new CanonicalDecisionProvider(undefined, {
@@ -392,7 +401,7 @@ export class RuntimeDaemonHost {
 
     this.scheduler = new RuntimeScheduler(this.runtime, {
       enabled: false,
-      mode: this.authorization.effectiveMode,
+      mode: this.effectiveCycleMode(),
       cycleIntervalMs: 30_000,
       maxConcurrentCycles: 1,
       // 1 s cooldown keeps wake-on-uplink-down latency inside the failover budget;
@@ -525,7 +534,7 @@ export class RuntimeDaemonHost {
       // effective mode the scheduler uses. Omitting it made the loop observe-only
       // (context default 'safe') even on a live-authorized host.
       return {
-        mode: this.authorization.effectiveMode,
+        mode: this.effectiveCycleMode(),
         signal: this.closedLoopAbortController.signal,
       };
     // Validate inputs. Out-of-range or invalid values fail closed by throwing —
@@ -549,7 +558,7 @@ export class RuntimeDaemonHost {
       );
     const stopWhenHealthy = stopWhenHealthyRaw === undefined ? true : stopWhenHealthyRaw === '1';
     return {
-      mode: this.authorization.effectiveMode,
+      mode: this.effectiveCycleMode(),
       maxCycles,
       intervalMs,
       stopWhenHealthy,
@@ -1087,6 +1096,37 @@ export class RuntimeDaemonHost {
     };
   }
 
+  /**
+   * The mode a runtime cycle may run in: the host-authorized effective mode, further narrowed to
+   * `safe` when the control plane pushed `autonomousMode: false`. Never elevates.
+   */
+  private effectiveCycleMode(): RuntimeMode {
+    return resolveRestrictedCycleMode(
+      this.authorization.effectiveMode,
+      this.remotePolicy?.autonomousMode,
+    );
+  }
+
+  /**
+   * Applies a control-plane policy as an upper bound. The pushed value cannot enable live
+   * mutation, grant capabilities or change the host's fixed authorization; it can only narrow
+   * scheduled/closed-loop cycles. A malformed value is refused by `parseRemoteDevicePolicy` before
+   * reaching here, and startup/recovery behavior is unaffected.
+   */
+  applyRemoteDevicePolicy(policy: RemoteDevicePolicy): {
+    readonly changed: boolean;
+    readonly effectiveMode: RuntimeMode;
+  } {
+    const previous = this.remotePolicy;
+    const changed =
+      previous?.autonomousMode !== policy.autonomousMode ||
+      previous?.policyVersion !== policy.policyVersion;
+    this.remotePolicy = { ...policy };
+    const effectiveMode = this.effectiveCycleMode();
+    this.scheduler.config.mode = effectiveMode;
+    return { changed, effectiveMode };
+  }
+
   private assertRunning(): void {
     if (this.lifecycle !== 'running')
       throw new ControlConflictError(`daemon is ${this.lifecycle}; retry when it is running`);
@@ -1616,6 +1656,14 @@ export class RuntimeDaemonHost {
       lifecycle: this.lifecycle,
       startup: { warnings: [...this.startupWarnings] },
       scheduler: this.scheduler.status(),
+      remotePolicy: this.remotePolicy
+        ? {
+            autonomousMode: this.remotePolicy.autonomousMode,
+            policyVersion: this.remotePolicy.policyVersion,
+            ...(this.remotePolicy.updatedAt ? { updatedAt: this.remotePolicy.updatedAt } : {}),
+          }
+        : null,
+      effectiveCycleMode: this.effectiveCycleMode(),
       runtimeId: this.runtime.runtimeId,
       instanceId: this.runtime.instanceId,
       connectivityProviders: this.connectivity.getProviders().map((provider) => provider.id),
@@ -1848,6 +1896,32 @@ if (process.argv[1]?.endsWith('index.js')) {
       intervalMs: telemetry.config.intervalMs,
     });
   }
+  // Optional per-device policy push: the control plane can only narrow local autonomy. A pushed
+  // `autonomousMode: false` moves live cycles to safe; `true` never enables live on the device.
+  const policyConfig = cloud.enabled ? resolveCloudPolicyConfig(process.env) : undefined;
+  if (policyConfig && !policyConfig.enabled && policyConfig.error)
+    daemon.logger.warn('cloud policy sync disabled', { error: policyConfig.error });
+  let policyPoller: CloudPolicyPoller | undefined;
+  if (policyConfig?.enabled) {
+    policyPoller = new CloudPolicyPoller({
+      config: policyConfig.config,
+      log: daemon.logger,
+      onPolicy: (policy) => {
+        const applied = host.applyRemoteDevicePolicy(policy);
+        if (applied.changed)
+          daemon.logger.info('cloud policy applied', {
+            policyVersion: policy.policyVersion,
+            autonomousMode: policy.autonomousMode,
+            effectiveCycleMode: applied.effectiveMode,
+          });
+      },
+    });
+    policyPoller.start();
+    daemon.logger.info('cloud policy sync enabled', {
+      apiUrl: policyConfig.config.apiUrl,
+      intervalMs: policyConfig.config.intervalMs,
+    });
+  }
   // Issue #11 / Phase 78: when IRP_LOOP_* is set, the production entrypoint
   // drives the canonical bounded closed loop. It is cooperative: SIGTERM/SIGINT
   // aborts before the next cycle starts (BoundedClosedLoopController checks the
@@ -1877,6 +1951,7 @@ if (process.argv[1]?.endsWith('index.js')) {
     daemon.logger.info('shutdown signal received', { signal });
     host.abortClosedLoop();
     await cloudPoller?.stop();
+    await policyPoller?.stop();
     telemetryMonitor?.stop();
     await telemetryReporter?.stop();
     await host.stop();

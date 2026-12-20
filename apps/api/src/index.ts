@@ -15,6 +15,11 @@ import {
   type DeviceTelemetryStore,
 } from './device-telemetry-store.js';
 import {
+  createMemoryDevicePolicyStore,
+  type DevicePolicyStore,
+} from './device-policy-store.js';
+import { registerDevicePolicyRoutes } from './device-policy-api.js';
+import {
   createMemorySettingsStore,
   requireDurableOrDevelopment,
   resolveDurableStores,
@@ -208,6 +213,8 @@ export interface BuildServerOptions {
   deviceCommandStore?: DeviceCommandStore;
   /** Inject the latest-device-telemetry store (tests). Production resolves PostgreSQL and fails closed without it. */
   deviceTelemetryStore?: DeviceTelemetryStore;
+  /** Inject the durable per-device policy store (tests). Production resolves PostgreSQL and fails closed without it. */
+  devicePolicyStore?: DevicePolicyStore;
   /** Inject the platform settings store (tests). Production resolves PostgreSQL and fails closed without it. */
   settings?: SettingsStore;
 }
@@ -284,6 +291,13 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
     (() => {
       requireDurableOrDevelopment('device telemetry store', false);
       return createMemoryDeviceTelemetryStore();
+    })();
+  const devicePolicyStore =
+    options.devicePolicyStore ??
+    durable?.devicePolicies ??
+    (() => {
+      requireDurableOrDevelopment('device policy store', false);
+      return createMemoryDevicePolicyStore();
     })();
   const settings = options.settings ?? durable?.settings ?? developmentSettingsStore();
   const mailer = options.mailer ?? resolveEmailSender();
@@ -1403,24 +1417,6 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
 
   type RemoteClientRequest = FastifyRequest & { remoteClient?: { deviceId: string; credentialId: string } };
 
-  // Policy writes flip server-wide runtime state, so a read-only device token
-  // must never be able to perform them: require an administrator/user session
-  // holding runtime.execute (remote-client scopes cannot grant it, and the
-  // role check below keeps that exclusion explicit).
-  const requirePolicyWriter = async (request: FastifyRequest): Promise<void> => {
-    const token = authorizationToken(request);
-    if (!token) throw new UnauthorizedAppError();
-    let claims;
-    try {
-      claims = jwt.verify(token, 'access');
-    } catch {
-      throw new UnauthorizedAppError();
-    }
-    if (claims.roles.includes('remote_client'))
-      throw new ForbiddenAppError('device tokens are read-only; policy writes require an administrator session');
-    await requirePermission(request, 'runtime.execute');
-  };
-
   const deviceSnapshotRateLimit = sharedRateLimitPreHandler(repos.rateLimits, {
     name: 'device-snapshot',
     max: 30,
@@ -1518,36 +1514,11 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     max: 10,
     windowMs: 60_000,
   });
-  app.get<{ Params: { deviceId: string } }>(
-    '/api/v1/remote/devices/:deviceId/policy',
-    { preHandler: [devicePolicyRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
-    async () => {
-      const snapshot = await resilienceRuntime.getRuntimeSnapshot();
-      return ok({
-        autonomousMode: snapshot.mode === 'live',
-      });
-    },
-  );
-
-  app.post<{ Params: { deviceId: string }; Body: { autonomousMode: boolean } }>(
-    '/api/v1/remote/devices/:deviceId/policy',
-    { preHandler: [devicePolicyRateLimit, (req) => requirePolicyWriter(req)] },
-    async (request) => {
-      const { autonomousMode } = z.object({ autonomousMode: z.boolean() }).parse(request.body);
-      const mode = autonomousMode ? 'live' as const : 'safe' as const;
-      await resilienceRuntime.runCycle({
-        mode,
-        correlationId: `device-policy-${request.params.deviceId}`,
-        idempotencyKey: `device-policy-${request.params.deviceId}-${mode}`,
-      });
-      const snapshot = await resilienceRuntime.getRuntimeSnapshot();
-      return ok({
-        autonomousMode: snapshot.mode === 'live',
-        allowedActions: snapshot.policySnapshot.policy.allowedActions,
-        mode: snapshot.mode,
-      });
-    },
-  );
+  registerDevicePolicyRoutes(app, {
+    policyStore: devicePolicyStore,
+    clients: remoteClientStore,
+    preHandler: devicePolicyRateLimit,
+  });
 
   // ── Development-only: inspect captured verification emails ─────────────
   // Only available when NODE_ENV is not production/staging and only from
