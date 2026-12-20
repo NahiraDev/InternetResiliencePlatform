@@ -4,9 +4,14 @@ import { promisify } from 'node:util';
 import { Application, createAllBuiltinProviders, IntelligentDnsEngine } from '@irp/core';
 import { loadConfig } from '@irp/config';
 import { ConnectivityManager } from '@irp/connectivity';
-import { HttpAvailabilityProbe } from '@irp/network';
+import { HttpAvailabilityProbe, NetworkMonitoringService } from '@irp/network';
 import { createLogger } from '@irp/logger';
 import { CloudCommandPoller, resolveCloudCommandConfig } from './cloud-commands.js';
+import {
+  CloudTelemetryReporter,
+  createNetworkTelemetryCapture,
+  resolveCloudTelemetryConfig,
+} from './cloud-telemetry.js';
 import {
   RoutingEngine,
   parseDestination,
@@ -1823,6 +1828,26 @@ if (process.argv[1]?.endsWith('index.js')) {
       pollIntervalMs: cloud.config.pollIntervalMs,
     });
   }
+  // Real device telemetry: same opt-in cloud device credential, captures local probe measurements
+  // and reports the latest snapshot so remote clients see the enrolled device's actual network data.
+  const telemetry = cloud.enabled ? resolveCloudTelemetryConfig(process.env) : undefined;
+  if (telemetry && !telemetry.enabled && telemetry.error)
+    daemon.logger.warn('cloud telemetry disabled', { error: telemetry.error });
+  let telemetryMonitor: NetworkMonitoringService | undefined;
+  let telemetryReporter: CloudTelemetryReporter | undefined;
+  if (telemetry?.enabled) {
+    telemetryMonitor = new NetworkMonitoringService();
+    telemetryReporter = new CloudTelemetryReporter({
+      config: telemetry.config,
+      capture: createNetworkTelemetryCapture(telemetryMonitor),
+      log: daemon.logger,
+    });
+    telemetryReporter.start();
+    daemon.logger.info('cloud telemetry reporting enabled', {
+      apiUrl: telemetry.config.apiUrl,
+      intervalMs: telemetry.config.intervalMs,
+    });
+  }
   // Issue #11 / Phase 78: when IRP_LOOP_* is set, the production entrypoint
   // drives the canonical bounded closed loop. It is cooperative: SIGTERM/SIGINT
   // aborts before the next cycle starts (BoundedClosedLoopController checks the
@@ -1852,6 +1877,8 @@ if (process.argv[1]?.endsWith('index.js')) {
     daemon.logger.info('shutdown signal received', { signal });
     host.abortClosedLoop();
     await cloudPoller?.stop();
+    telemetryMonitor?.stop();
+    await telemetryReporter?.stop();
     await host.stop();
     await daemon.stop();
     process.exit(0);

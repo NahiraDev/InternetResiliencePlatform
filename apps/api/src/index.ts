@@ -11,6 +11,10 @@ import {
 import { registerDeviceCommandRoutes } from './device-command-api.js';
 import type { DeviceCommandStore } from './device-command-store.js';
 import {
+  createMemoryDeviceTelemetryStore,
+  type DeviceTelemetryStore,
+} from './device-telemetry-store.js';
+import {
   createMemorySettingsStore,
   requireDurableOrDevelopment,
   resolveDurableStores,
@@ -202,6 +206,8 @@ export interface BuildServerOptions {
   remoteClientStore?: RemoteClientStore;
   /** Inject the device command queue (tests). Production resolves PostgreSQL and fails closed without it. */
   deviceCommandStore?: DeviceCommandStore;
+  /** Inject the latest-device-telemetry store (tests). Production resolves PostgreSQL and fails closed without it. */
+  deviceTelemetryStore?: DeviceTelemetryStore;
   /** Inject the platform settings store (tests). Production resolves PostgreSQL and fails closed without it. */
   settings?: SettingsStore;
 }
@@ -272,6 +278,13 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
   const remoteClientStore =
     options.remoteClientStore ?? durable?.remoteClient ?? developmentRemoteClientStore();
   const deviceCommandStore = options.deviceCommandStore ?? durable?.deviceCommands;
+  const deviceTelemetryStore =
+    options.deviceTelemetryStore ??
+    durable?.deviceTelemetry ??
+    (() => {
+      requireDurableOrDevelopment('device telemetry store', false);
+      return createMemoryDeviceTelemetryStore();
+    })();
   const settings = options.settings ?? durable?.settings ?? developmentSettingsStore();
   const mailer = options.mailer ?? resolveEmailSender();
   const publicBaseUrl = resolvePublicBaseUrl();
@@ -1413,23 +1426,67 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     max: 30,
     windowMs: 60_000,
   });
+  const deviceTelemetryRateLimit = sharedRateLimitPreHandler(repos.rateLimits, {
+    name: 'device-telemetry',
+    max: 60,
+    windowMs: 60_000,
+  });
+  const deviceTelemetryReportSchema = z
+    .object({
+      connection: z.enum(['online', 'degraded', 'offline']),
+      interfaceCount: z.number().int().min(0).max(1024),
+      defaultRouteAvailable: z.boolean(),
+      dnsReachable: z.boolean(),
+      sampleCount: z.number().int().min(0).max(1_000_000),
+      availabilityPercent: z.number().min(0).max(100),
+      medianLatencyMs: z.number().min(0).max(600_000).nullable(),
+      packetLossPercent: z.number().min(0).max(100),
+      capturedAt: z.string().refine((value) => Number.isFinite(Date.parse(value)), {
+        message: 'capturedAt must be an ISO-8601 timestamp',
+      }),
+    })
+    .strict()
+    .refine(
+      (value) =>
+        value.sampleCount === 0
+          ? value.availabilityPercent === 0 && value.packetLossPercent === 0
+          : Math.abs(value.availabilityPercent + value.packetLossPercent - 100) <= 0.5,
+      {
+        message:
+          'availabilityPercent and packetLossPercent must describe the same reported samples (sum to 100 when sampleCount > 0)',
+      },
+    );
+
+  // A device reports real measurements captured by its own probes. Ownership is enforced by
+  // requireRemoteClient (token subject must equal :deviceId) and revoked credentials are refused.
+  app.put<{ Params: { deviceId: string } }>(
+    '/api/v1/remote/devices/:deviceId/telemetry',
+    { preHandler: [deviceTelemetryRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
+    async (request) => {
+      const body = deviceTelemetryReportSchema.parse(request.body ?? {});
+      const remoteClient = (request as RemoteClientRequest).remoteClient!;
+      const saved = await deviceTelemetryStore.save({
+        deviceId: remoteClient.deviceId,
+        ...body,
+        capturedAt: new Date(body.capturedAt).toISOString(),
+      });
+      return ok(saved);
+    },
+  );
+
   app.get<{ Params: { deviceId: string } }>(
     '/api/v1/remote/devices/:deviceId/snapshot',
     { preHandler: [deviceSnapshotRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
-    async () => {
-      const snapshot = await getNetworkSnapshot();
-      const latestDns = snapshot.measurements.find((m: NetworkMeasurement) => m.probeType === 'dns');
-      const latestInterfaces = snapshot.measurements.filter((m: NetworkMeasurement) => m.probeType === 'ip');
-      const connection =
-        snapshot.status === 'healthy'
-          ? 'online'
-          : snapshot.status === 'degraded' ? 'degraded' : 'offline';
+    async (request) => {
+      const telemetry = await deviceTelemetryStore.get(request.params.deviceId);
+      if (!telemetry) throw new NotFoundAppError('No telemetry reported for this device yet');
       return ok({
-        connection,
-        interfaceCount: latestInterfaces.length,
-        defaultRouteAvailable: latestInterfaces.length > 0,
-        dnsReachable: Boolean(latestDns?.success),
-        capturedAt: new Date(snapshot.score.timestamp).toISOString(),
+        connection: telemetry.connection,
+        interfaceCount: telemetry.interfaceCount,
+        defaultRouteAvailable: telemetry.defaultRouteAvailable,
+        dnsReachable: telemetry.dnsReachable,
+        capturedAt: telemetry.capturedAt,
+        reportedAt: telemetry.reportedAt,
       });
     },
   );
@@ -1442,21 +1499,16 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
   app.get<{ Params: { deviceId: string } }>(
     '/api/v1/remote/devices/:deviceId/analytics',
     { preHandler: [deviceAnalyticsRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
-    async () => {
-      const snapshot = await getNetworkSnapshot();
-      const successful = snapshot.measurements.filter((m) => m.success);
-      const latencies = successful
-        .map((m) => m.latency)
-        .filter((l): l is number => typeof l === 'number')
-        .sort((a, b) => a - b);
-      const median = latencies.length > 0 ? latencies[Math.floor(latencies.length / 2)] : null;
-      const total = snapshot.measurements.length;
-      const successCount = successful.length;
+    async (request) => {
+      const telemetry = await deviceTelemetryStore.get(request.params.deviceId);
+      if (!telemetry) throw new NotFoundAppError('No telemetry reported for this device yet');
       return ok({
-        sampleCount: total,
-        availabilityPercent: total > 0 ? (successCount / total) * 100 : 0,
-        medianLatencyMs: median,
-        packetLossPercent: total > 0 ? ((total - successCount) / total) * 100 : 0,
+        sampleCount: telemetry.sampleCount,
+        availabilityPercent: telemetry.availabilityPercent,
+        medianLatencyMs: telemetry.medianLatencyMs,
+        packetLossPercent: telemetry.packetLossPercent,
+        capturedAt: telemetry.capturedAt,
+        reportedAt: telemetry.reportedAt,
       });
     },
   );

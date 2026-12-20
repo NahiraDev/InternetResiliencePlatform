@@ -11,6 +11,7 @@ import { createPostgresSettingsStore } from './durability.js';
 import { resolveRemoteClientKeys } from './remote-client-api.js';
 import { createPostgresRemoteClientStore } from './remote-client-store.js';
 import { createPostgresDeviceCommandStore } from './device-command-store.js';
+import { createPostgresDeviceTelemetryStore } from './device-telemetry-store.js';
 
 /**
  * Regression tests for issue #412: the `test` payment provider must be rejected
@@ -68,6 +69,7 @@ maybe('subscription payment provider guard (real database)', () => {
       remoteClientStore: createPostgresRemoteClientStore(sql, resolveRemoteClientKeys()),
       settings: createPostgresSettingsStore(sql),
       deviceCommandStore: createPostgresDeviceCommandStore(sql),
+      deviceTelemetryStore: createPostgresDeviceTelemetryStore(sql),
     });
     return { repos, mailer, app, sql, restore: () => (process.env = origEnv) };
   };
