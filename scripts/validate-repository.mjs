@@ -157,6 +157,12 @@ const rootPackage = readJson(join(root, 'package.json'));
 if (!rootPackage?.engines?.node?.includes('>=24.0.0')) {
   errors.push('package.json must require Node >=24.0.0');
 }
+if (
+  typeof rootPackage?.version !== 'string' ||
+  !/^\d+\.\d+\.\d+$/.test(rootPackage.version)
+) {
+  errors.push('package.json must declare an exact semantic version (for example 0.4.0)');
+}
 
 const names = new Map();
 for (const file of packages) {
@@ -166,6 +172,12 @@ for (const file of packages) {
   const rel = relative(root, file);
 
   if (!pkg.name) errors.push(`${rel} missing package name`);
+
+  if (pkg.version !== rootPackage.version) {
+    errors.push(
+      `${rel} version ${JSON.stringify(pkg.version)} does not match root version ${JSON.stringify(rootPackage.version)}`,
+    );
+  }
 
   if (names.has(pkg.name)) {
     errors.push(`duplicate package name ${pkg.name}: ${names.get(pkg.name)} and ${rel}`);
