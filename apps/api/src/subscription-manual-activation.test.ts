@@ -11,6 +11,7 @@ import { createPostgresSettingsStore } from './durability.js';
 import { resolveRemoteClientKeys } from './remote-client-api.js';
 import { createPostgresRemoteClientStore } from './remote-client-store.js';
 import { createPostgresDeviceCommandStore } from './device-command-store.js';
+import { createPostgresDeviceTelemetryStore } from './device-telemetry-store.js';
 
 /**
  * P0-5 (issue #673): manual administrator subscription activation.
@@ -76,6 +77,7 @@ maybe('manual administrator subscription activation (real database)', () => {
       remoteClientStore: createPostgresRemoteClientStore(sql, resolveRemoteClientKeys()),
       settings: createPostgresSettingsStore(sql),
       deviceCommandStore: createPostgresDeviceCommandStore(sql),
+      deviceTelemetryStore: createPostgresDeviceTelemetryStore(sql),
     });
     await sql.query(`DELETE FROM "RateLimitBucket"`);
     return { repos, mailer, app, sql, restore: () => (process.env = origEnv) };
