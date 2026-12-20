@@ -5,6 +5,8 @@ import {
   computeWorkspaceClosure,
   extractExternalVersions,
   extractImporterVersions,
+  extractWorkspaceOverrides,
+  renderBundleWorkspaceYaml,
   selectPinnedVersions,
 } from './package-linux-bundle.mjs';
 
@@ -181,5 +183,52 @@ describe('selectPinnedVersions', () => {
     });
 
     expect(problems[0]).toMatch(/left-pad: not present/);
+  });
+});
+
+describe('extractWorkspaceOverrides', () => {
+  it('reads quoted and unquoted overrides and stops at the next top-level key', () => {
+    const workspace = [
+      'packages:',
+      "  - 'packages/*'",
+      '',
+      'overrides:',
+      '  prisma: 6.19.3',
+      "  '@prisma/client': 6.19.3",
+      '  "vite": "6.4.6" # pinned',
+      '',
+      '# comment section',
+      'allowBuilds:',
+      '  prisma: true',
+      '  esbuild: true',
+      '',
+    ].join('\n');
+
+    const overrides = extractWorkspaceOverrides(workspace);
+
+    expect([...overrides.entries()]).toEqual([
+      ['prisma', '6.19.3'],
+      ['@prisma/client', '6.19.3'],
+      ['vite', '6.4.6'],
+    ]);
+  });
+
+  it('returns an empty map when the workspace has no overrides section', () => {
+    expect(extractWorkspaceOverrides("packages:\n  - 'packages/*'\n").size).toBe(0);
+  });
+});
+
+describe('renderBundleWorkspaceYaml', () => {
+  it('renders a single overrides section and quotes scoped keys', () => {
+    const yaml = renderBundleWorkspaceYaml(new Map([['@prisma/client', '6.19.3']]));
+
+    expect(yaml).toContain("packages:\n  - 'packages/*'");
+    expect(yaml).toContain('allowBuilds:\n  protobufjs: true');
+    expect(yaml.match(/^overrides:$/gm)).toHaveLength(1);
+    expect(yaml).toContain('  "@prisma/client": "6.19.3"');
+  });
+
+  it('omits the overrides section when the map is empty', () => {
+    expect(renderBundleWorkspaceYaml(new Map())).not.toContain('overrides:');
   });
 });
