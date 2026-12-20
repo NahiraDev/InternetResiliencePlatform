@@ -27,6 +27,10 @@ import os from 'node:os';
 
 const isoNow = () => new Date().toISOString();
 
+/** The development-only `test` payment provider is available outside production/staging. */
+const allowsTestPayments = (env: NodeJS.ProcessEnv = process.env) =>
+  ['development', 'test'].includes((env.NODE_ENV ?? '').toLowerCase());
+
 /** First row, or throw the given error when the query matched nothing. */
 const firstOrThrow = <T>(rows: readonly T[], error: Error): T => {
   const row = rows[0];
@@ -66,12 +70,15 @@ export const registerSubscriptionRoutes = (app: FastifyInstance, deps: Subscript
 
   // ── List available subscription plans (public) ────────────────────────
   app.get('/api/v1/subscriptions/plans', { preHandler: [plansLimit] }, async () => {
-    if (!sql) return okResp({ plans: [], note: 'Database not configured' });
+    // Self-serve checkout exists only where the development `test` provider is
+    // allowed; production activates subscriptions through a platform administrator.
+    const selfServePayments = allowsTestPayments();
+    if (!sql) return okResp({ plans: [], selfServePayments, note: 'Database not configured' });
     const rows = await sql.query(
       `SELECT "id","slug","name","description","priceUsd","currency","durationDays","maxDevices","features","isActive","createdAt","updatedAt"
        FROM "SubscriptionPlan" WHERE "isActive" = true ORDER BY "priceUsd" ASC`,
     );
-    return okResp({ plans: rows });
+    return okResp({ plans: rows, selfServePayments });
   });
 
   // ── Get the authenticated customer's subscription ─────────────────────
@@ -108,6 +115,15 @@ export const registerSubscriptionRoutes = (app: FastifyInstance, deps: Subscript
     const principal = await requireAuthDep(request);
     if (!sql) throw new Error('Database not configured');
     const body = z.object({ planSlug: z.string().min(1), paymentProvider: z.string() }).parse(request.body ?? {});
+
+    // No payment provider is configured for self-serve checkout in production or
+    // staging. Fail before creating a pending subscription and payment that could
+    // never be verified; an administrator activates plans instead.
+    if (!allowsTestPayments()) {
+      throw new ForbiddenAppError(
+        'Self-serve checkout is not available. An administrator activates subscriptions.',
+      );
+    }
 
     const planRows = await sql.query(
       `SELECT "id","slug","name","priceUsd","currency","durationDays","maxDevices","features" FROM "SubscriptionPlan" WHERE "slug" = $1 AND "isActive" = true`,
@@ -182,7 +198,7 @@ export const registerSubscriptionRoutes = (app: FastifyInstance, deps: Subscript
     // The 'test' provider is development-only and must never be accepted in
     // production or staging — otherwise a client can activate an entitlement
     // with a fake payment and no server-side verification.
-    const isTestEnv = ['development', 'test'].includes((process.env.NODE_ENV ?? '').toLowerCase());
+    const isTestEnv = allowsTestPayments();
     let verified: boolean;
     let providerRef = body.providerRef;
     if (tx.provider === 'test') {
@@ -668,5 +684,159 @@ export const registerSubscriptionRoutes = (app: FastifyInstance, deps: Subscript
     const devRows = await sql.query(`SELECT d."deviceId",d."label",d."platform",d."status",d."authorizedAt",d."lastConnectedAt" FROM "Device" d WHERE d."userId" = $1 AND d."status" != 'REVOKED' ORDER BY d."createdAt" DESC`, [userId]);
     const payRows = await sql.query(`SELECT pt."amountUsd",pt."currency",pt."status",pt."provider",pt."paidAt",pt."createdAt" FROM "PaymentTransaction" pt WHERE pt."userId" = $1 ORDER BY pt."createdAt" DESC`, [userId]);
     return okResp({ subscription: subRows[0] ?? null, devices: devRows, payments: payRows });
+  });
+
+  // ── Admin: manual subscription activation (P0-5) ───────────────────────
+  // Production has no self-serve payment provider. A platform administrator
+  // activates a plan for a customer (offline settlement) and the server issues
+  // the ACTIVE subscription, a SUCCEEDED `manual` payment record and the plan's
+  // entitlements in one transaction, so device enrollment can proceed.
+  app.post('/api/v1/admin/subscriptions/activate', { preHandler: [adminLimit] }, async (request) => {
+    const principal = await requireAuthDep(request);
+    if (!(principal.roles as string[]).includes('platform_admin')) throw new ForbiddenAppError('Super Admin required');
+    if (!sql) throw new Error('Database not configured');
+    const body = z
+      .object({
+        userId: z.string().uuid().optional(),
+        email: z.string().email().optional(),
+        planSlug: z.string().min(1),
+        durationDays: z.number().int().min(1).max(3650).optional(),
+        metadata: z.record(z.string(), z.unknown()).optional(),
+      })
+      .refine((value) => Boolean(value.userId) !== Boolean(value.email), {
+        message: 'Provide exactly one of userId or email',
+      })
+      .parse(request.body ?? {});
+
+    const userRows = body.userId
+      ? await sql.query(`SELECT "id","email" FROM "User" WHERE "id" = $1`, [body.userId])
+      : await sql.query(`SELECT "id","email" FROM "User" WHERE lower("email") = lower($1)`, [body.email]);
+    const user = firstOrThrow(userRows, new NotFoundAppError('User not found'));
+    const userId = String(user.id);
+
+    const planRows = await sql.query(
+      `SELECT "id","slug","name","priceUsd","currency","durationDays","maxDevices","features" FROM "SubscriptionPlan" WHERE "slug" = $1 AND "isActive" = true`,
+      [body.planSlug],
+    );
+    const plan = firstOrThrow(planRows, new NotFoundAppError('Plan not found or inactive'));
+    const planId = String(plan.id);
+    const durationDays = body.durationDays ?? Number(plan.durationDays);
+    const rawFeatures = plan.features;
+    const features =
+      typeof rawFeatures === 'object' && rawFeatures !== null
+        ? (rawFeatures as Record<string, unknown>)
+        : {};
+    const enabledFeatures = Object.entries(features)
+      .filter(([, enabled]) => enabled === true)
+      .map(([feature]) => feature);
+
+    const now = isoNow();
+    const nowMs = new Date(now).getTime();
+    const expiresAt = new Date(nowMs + durationDays * 24 * 60 * 60 * 1000).toISOString();
+    const subscriptionId = crypto.randomUUID();
+    const paymentTransactionId = crypto.randomUUID();
+    const providerRef = `manual_${crypto.randomUUID()}`;
+
+    await sql.transaction(async (txClient) => {
+      // Serialize concurrent activations for the same user.
+      await txClient.query(`SELECT "id" FROM "User" WHERE "id" = $1 FOR UPDATE`, [userId]);
+      const activeRows = await txClient.query(
+        `SELECT "id","expiresAt" FROM "Subscription" WHERE "userId" = $1 AND "status" = 'ACTIVE'`,
+        [userId],
+      );
+      for (const row of activeRows) {
+        const expires = row.expiresAt ? asDate(row.expiresAt) : null;
+        if (!expires || expires.getTime() > nowMs) {
+          throw new ConflictAppError('User already has an active subscription');
+        }
+        // An ACTIVE row whose expiry has passed is retired so the new period starts cleanly.
+        await txClient.query(`UPDATE "Subscription" SET "status" = 'EXPIRED', "updatedAt" = $2 WHERE "id" = $1`, [
+          String(row.id),
+          now,
+        ]);
+        await txClient.query(
+          `UPDATE "Entitlement" SET "status" = 'EXPIRED', "updatedAt" = $2 WHERE "subscriptionId" = $1 AND "status" = 'ACTIVE'`,
+          [String(row.id), now],
+        );
+      }
+      // Unpaid self-serve attempts must never be activatable after a manual activation.
+      const pendingRows = await txClient.query(
+        `SELECT "id" FROM "Subscription" WHERE "userId" = $1 AND "status" IN ('REGISTERED','PAYMENT_PENDING')`,
+        [userId],
+      );
+      if (pendingRows.length > 0) {
+        const pendingIds = pendingRows.map((row) => String(row.id));
+        await txClient.query(
+          `UPDATE "Subscription" SET "status" = 'CANCELLED', "canceledAt" = $2, "updatedAt" = $2 WHERE "id" = ANY($1::uuid[])`,
+          [pendingIds, now],
+        );
+        await txClient.query(
+          `UPDATE "PaymentTransaction" SET "status" = 'FAILED', "failureReason" = $2 WHERE "subscriptionId" = ANY($1::uuid[]) AND "status" = 'PENDING'`,
+          [pendingIds, 'superseded by administrator activation'],
+        );
+      }
+      await txClient.query(
+        `INSERT INTO "Subscription" ("id","userId","planId","status","startedAt","expiresAt","autoRenew","metadata","createdAt","updatedAt")
+         VALUES ($1,$2,$3,'ACTIVE',$4,$5,false,$6,$4,$4)`,
+        [
+          subscriptionId,
+          userId,
+          planId,
+          now,
+          expiresAt,
+          JSON.stringify({ ...(body.metadata ?? {}), activation: 'manual', activatedBy: principal.id }),
+        ],
+      );
+      await txClient.query(
+        `INSERT INTO "PaymentTransaction" ("id","subscriptionId","userId","amountUsd","currency","status","provider","providerRef","paidAt","metadata","createdAt")
+         VALUES ($1,$2,$3,$4,$5,'SUCCEEDED','manual',$6,$7,$8,$7)`,
+        [
+          paymentTransactionId,
+          subscriptionId,
+          userId,
+          Number(plan.priceUsd),
+          String(plan.currency),
+          providerRef,
+          now,
+          JSON.stringify({ activation: 'manual', activatedBy: principal.id, planSlug: String(plan.slug) }),
+        ],
+      );
+      for (const feature of enabledFeatures) {
+        await txClient.query(
+          `INSERT INTO "Entitlement" ("id","subscriptionId","userId","feature","status","startedAt","expiresAt","metadata","createdAt","updatedAt")
+           VALUES ($1,$2,$3,$4,'ACTIVE',$5,$6,$7,$5,$5)`,
+          [crypto.randomUUID(), subscriptionId, userId, feature, now, expiresAt, JSON.stringify({})],
+        );
+      }
+    });
+
+    await repos.audit.record({
+      actorUserId: principal.id,
+      action: 'admin.subscription.activated',
+      resource: 'subscription',
+      resourceId: subscriptionId,
+      metadata: {
+        userId,
+        userEmail: String(user.email ?? ''),
+        planSlug: String(plan.slug),
+        durationDays,
+        expiresAt,
+        paymentTransactionId,
+        features: enabledFeatures,
+      },
+      ipAddress: request.ip,
+    });
+
+    return okResp({
+      subscriptionId,
+      userId,
+      planSlug: String(plan.slug),
+      status: 'ACTIVE',
+      startedAt: now,
+      expiresAt,
+      entitlements: enabledFeatures,
+      paymentTransactionId,
+      message: 'Subscription activated manually. Entitlements issued.',
+    });
   });
 };

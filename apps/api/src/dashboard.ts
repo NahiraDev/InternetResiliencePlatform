@@ -1141,13 +1141,17 @@ export const dashboardScript = String.raw`
     try {
       var data = await apiAuthJson('/api/v1/subscriptions/plans');
       var plans = data.data.plans || [];
+      var selfServe = data.data.selfServePayments === true;
       var node = $('#member-plans');
       if (!node) return;
       if (plans.length === 0) { node.innerHTML = '<p class="empty-note">No plans available.</p>'; return; }
       node.innerHTML = plans.map(function (p) {
         var features = p.planFeatures || p.features || {};
         var featureList = Object.entries(features).filter(function (kv) { return kv[1] === true; }).map(function (kv) { return '<li>' + escapeHtml(kv[0]) + '</li>'; }).join('');
-        return '<article class="card"><div class="card-head"><strong>' + escapeHtml(p.planname || p.name || 'Unknown') + '</span><span class="pill" style="float:right">$' + (Number(p.priceUsd || 0) / 100).toFixed(2) + '/mo</span></div><p style="color:var(--muted);font-size:13px;margin:8px 0">' + escapeHtml(p.plandescription || p.description || '') + '</p><ul class="list" style="margin-bottom:12px">' + featureList + '</ul><div><button class="button button-primary" onclick="appPurchasePlan(\'' + escapeHtml(p.planslug || p.slug) + '\')">Subscribe</button></div></article>';
+        var action = selfServe
+          ? '<button class="button button-primary" onclick="appPurchasePlan(\'' + escapeHtml(p.planslug || p.slug) + '\')">Subscribe</button>'
+          : '<p class="empty-note">An administrator activates this plan for your account.</p>';
+        return '<article class="card"><div class="card-head"><strong>' + escapeHtml(p.planname || p.name || 'Unknown') + '</span><span class="pill" style="float:right">$' + (Number(p.priceUsd || 0) / 100).toFixed(2) + '/mo</span></div><p style="color:var(--muted);font-size:13px;margin:8px 0">' + escapeHtml(p.plandescription || p.description || '') + '</p><ul class="list" style="margin-bottom:12px">' + featureList + '</ul><div>' + action + '</div></article>';
       }).join('');
     } catch (err) {
       $('#member-plans').innerHTML = '<p class="empty-note">Unable to load plans.</p>';
