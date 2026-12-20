@@ -1,0 +1,29 @@
+{
+  "name": "@irp/database",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && cp src/ca-certificate.mjs src/ca-certificate.d.mts dist/",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prisma:generate": "cd ../.. && DATABASE_URL=${DATABASE_URL:-postgresql://irp:irp@localhost:5432/irp} pnpm exec prisma validate --schema packages/database/prisma/schema.prisma",
+    "prisma:migrate:deploy": "cd ../.. && PRISMA_GENERATE_SKIP_AUTOINSTALL=1 pnpm exec prisma migrate deploy --schema packages/database/prisma/schema.prisma",
+    "prisma:migrate:reset": "cd ../.. && PRISMA_GENERATE_SKIP_AUTOINSTALL=1 pnpm exec prisma migrate reset --schema packages/database/prisma/schema.prisma"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/pg": "8.23.1",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.11"
+  },
+  "dependencies": {
+    "@prisma/client": "7.10.1",
+    "pg": "8.23.1"
+  }
+}

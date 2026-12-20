@@ -1,0 +1,10 @@
+// IRP daemon: permit only per-link DNS server updates for the dedicated service account.
+// This does not grant route, firewall, DNS-domain, DNSSEC, DNS-over-TLS, or service-management rights.
+polkit.addRule(function (action, subject) {
+  if (
+    subject.user === "irp" &&
+    action.id === "org.freedesktop.resolve1.set-dns-servers"
+  ) {
+    return polkit.Result.YES;
+  }
+});

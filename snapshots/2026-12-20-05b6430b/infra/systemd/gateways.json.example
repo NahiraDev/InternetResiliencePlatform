@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "gateways": [
+    {
+      "gatewayId": "gw-main",
+      "ownerId": "replace-with-gateway-owner-id",
+      "endpointHost": "203.0.113.10",
+      "endpointPort": 51820,
+      "peerPublicKey": "<gateway-wireguard-public-key>",
+      "credentialRef": "irp-wireguard-key",
+      "interfaceName": "irpwg0",
+      "addressCidr": "10.90.0.2/32",
+      "allowedIPs": ["203.0.113.200/32"],
+      "keepaliveSeconds": 25,
+      "underlaySourceId": "linux-host:<your-uplink-interface>",
+      "enabled": true,
+      "trusted": true,
+      "providerId": "replace-with-gateway-owner-id",
+      "region": "replace-with-region"
+    }
+  ]
+}

@@ -1,0 +1,162 @@
+name: Runtime Lab
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-lab-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  NODE_VERSION: '24'
+  PNPM_VERSION: '11.21.0'
+  COMPOSE_FILE: ops/observability/docker-compose.yml
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  runtime-lab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Start runtime lab
+        run: docker compose -f "$COMPOSE_FILE" up -d --build --force-recreate --remove-orphans
+
+      - name: Verify runtime containers
+        run: |
+          docker compose -f "$COMPOSE_FILE" ps -a
+          lab_id="$(docker compose -f "$COMPOSE_FILE" ps -q lab)"
+          test -n "$lab_id"
+          docker inspect --format='lab status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restart={{.RestartCount}} error={{.State.Error}}' "$lab_id"
+
+      - name: Wait for runtime readiness
+        run: |
+          ready=false
+          for i in {1..120}; do
+            lab_id="$(docker compose -f "$COMPOSE_FILE" ps -q lab)"
+            running="$(docker inspect -f '{{.State.Running}}' "$lab_id" 2>/dev/null || echo false)"
+            exit_code="$(docker inspect -f '{{.State.ExitCode}}' "$lab_id" 2>/dev/null || echo unknown)"
+            restart_count="$(docker inspect -f '{{.RestartCount}}' "$lab_id" 2>/dev/null || echo unknown)"
+            echo "--- readiness attempt $i/120 running=$running exit=$exit_code restarts=$restart_count ---"
+            if curl -fsS --max-time 5 http://127.0.0.1:8080/ready >/tmp/runtime-ready.json 2>/tmp/runtime-ready.err; then
+              ready=true
+              cat /tmp/runtime-ready.json
+              break
+            fi
+            if [ -f /tmp/runtime-ready.json ]; then cat /tmp/runtime-ready.json; fi
+            if [ -f /tmp/runtime-ready.err ]; then cat /tmp/runtime-ready.err; fi
+            docker compose -f "$COMPOSE_FILE" ps -a
+            if [ "$running" != "true" ]; then
+              echo 'Runtime lab container exited before readiness.'
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$ready" != true ]; then
+            echo '::error::Runtime lab did not become ready.'
+            docker compose -f "$COMPOSE_FILE" ps -a
+            lab_id="$(docker compose -f "$COMPOSE_FILE" ps -q lab)"
+            if ! docker inspect --format='status={{.State.Status}} running={{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restart={{.RestartCount}} error={{.State.Error}} started={{.State.StartedAt}} finished={{.State.FinishedAt}}' "$lab_id"; then echo 'Unable to inspect runtime lab container.'; fi
+            if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=2000 lab; then echo 'Unable to collect runtime lab logs.'; fi
+            if ! curl -sS --max-time 5 http://127.0.0.1:8080/health; then echo 'Health endpoint unavailable during failure diagnostics.'; fi
+            if ! curl -sS --max-time 5 http://127.0.0.1:8080/ready; then echo 'Readiness endpoint unavailable during failure diagnostics.'; fi
+            if ! curl -sS --max-time 5 http://127.0.0.1:8080/report; then echo 'Report endpoint unavailable during failure diagnostics.'; fi
+            exit 1
+          fi
+
+          lab_id="$(docker compose -f "$COMPOSE_FILE" ps -q lab)"
+          baseline_restarts="$(docker inspect -f '{{.RestartCount}}' "$lab_id")"
+          for i in {1..5}; do
+            sleep 2
+            running="$(docker inspect -f '{{.State.Running}}' "$lab_id")"
+            restarts="$(docker inspect -f '{{.RestartCount}}' "$lab_id")"
+            echo "--- post-readiness stability $i/5 running=$running restarts=$restarts baseline=$baseline_restarts ---"
+            test "$running" = true
+            test "$restarts" = "$baseline_restarts"
+            curl -fsS --max-time 5 http://127.0.0.1:8080/health >/dev/null
+            curl -fsS --max-time 5 http://127.0.0.1:8080/ready >/dev/null
+          done
+
+          curl -fsS --max-time 5 http://127.0.0.1:8080/health
+          curl -fsS --max-time 5 http://127.0.0.1:8080/ready
+          curl -fsS --max-time 5 http://127.0.0.1:8080/report
+
+      - name: Validate metrics
+        run: |
+          ready=false
+          for i in {1..30}; do
+            metrics=""
+            if metrics="$(curl -fsS --max-time 5 http://127.0.0.1:9464/metrics)"; then :; fi
+            if printf '%s\n' "$metrics" | grep -q '^irp_runtime_lab_up 1$' \
+              && printf '%s\n' "$metrics" | grep -q '^irp_package_calls_total'; then
+              ready=true
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = true
+          printf '%s\n' "$metrics" | grep -q '^irp_runtime_lab_up 1$'
+          printf '%s\n' "$metrics" | grep -q '^irp_package_calls_total'
+
+      - name: Validate observability readiness
+        run: |
+          wait_http_ok() {
+            local name="$1"; local url="$2"; local attempts="${3:-60}"; local delay="${4:-2}"
+            for i in $(seq 1 "$attempts"); do
+              echo "--- $name readiness attempt $i/$attempts ---"
+              if response="$(curl -fsS --max-time 5 "$url" 2>/tmp/observability-ready.err)"; then
+                printf '%s\n' "$response"
+                return 0
+              fi
+              if [ -f /tmp/observability-ready.err ]; then cat /tmp/observability-ready.err; fi
+              sleep "$delay"
+            done
+            echo "::error::$name did not become ready at $url"
+            docker compose -f "$COMPOSE_FILE" ps -a
+            case "$name" in
+              Prometheus) if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 prometheus; then echo 'Unable to collect Prometheus logs.'; fi ;;
+              Grafana) if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 grafana; then echo 'Unable to collect Grafana logs.'; fi ;;
+              Tempo) if ! docker compose -f "$COMPOSE_FILE" logs --no-color --tail=500 tempo; then echo 'Unable to collect Tempo logs.'; fi ;;
+            esac
+            return 1
+          }
+          wait_http_ok Prometheus http://127.0.0.1:9090/-/ready 60 2
+          wait_http_ok Grafana http://127.0.0.1:3001/api/health 60 2
+          wait_http_ok Tempo http://127.0.0.1:3200/ready 60 2
+
+      - name: Collect logs
+        if: always()
+        run: |
+          docker compose -f "$COMPOSE_FILE" ps -a
+          docker compose -f "$COMPOSE_FILE" logs --no-color --tail=2000
+
+      - name: Shutdown
+        if: always()
+        run: docker compose -f "$COMPOSE_FILE" down -v --remove-orphans

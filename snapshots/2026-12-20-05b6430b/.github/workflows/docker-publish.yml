@@ -1,0 +1,310 @@
+name: Docker Publish
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: docker-publish-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  NODE_VERSION: '24'
+  PNPM_VERSION: '11.21.0'
+
+jobs:
+  publish:
+    name: Build and publish image
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Checkout gated CI commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 1
+
+      - name: Verify successful main CI commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATED_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          checked_out_sha="$(git rev-parse HEAD)"
+          test "$checked_out_sha" = "$GATED_SHA"
+          # The gated commit must still be an ancestor of current main. Main may
+          # have advanced since CI ran, so equality with moving main would lose
+          # legitimate publications; ancestry (identical/ahead) is the contract.
+          compare_status="$(gh api "/repos/${GITHUB_REPOSITORY}/compare/${GATED_SHA}...main" --jq '.status')"
+          case "$compare_status" in
+            identical|ahead) ;;
+            *)
+              echo "::error::gated SHA ${GATED_SHA} is not an ancestor of current main (compare status: ${compare_status})" >&2
+              exit 1
+              ;;
+          esac
+          echo "sha=$checked_out_sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${checked_out_sha:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies with frozen lockfile
+        run: pnpm install --frozen-lockfile
+
+      - name: Test Docker publication policy
+        run: node --test scripts/docker-publication-policy.test.mjs
+
+      - name: Validate source
+        run: pnpm validate
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log into GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
+          tags: |
+            type=sha,prefix=sha-,format=short
+          labels: |
+            io.irp.publication.class=developer-preview
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+
+      - name: Enforce developer-preview tag policy
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          export IMAGE="$(printf '%s' "$IMAGE" | tr '[:upper:]' '[:lower:]')"
+          node scripts/docker-publication-policy.mjs
+
+      # Build locally only: nothing reaches the registry before the scan passes,
+      # so a failed scan can never leave an unscanned image published.
+      - name: Build Docker image for scanning
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: false
+          sbom: false
+
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.3.1
+
+      - name: Scan built image by tag (fail-closed)
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          TAG="$(printf '%s\n' "$TAGS" | head -n 1)"
+          test -n "$TAG"
+          # Scan the exact local image that will be published. HIGH/CRITICAL
+          # findings fail the workflow before any push.
+          trivy image \
+            --format json \
+            --output /tmp/trivy-scan.json \
+            --exit-code 1 \
+            --severity HIGH,CRITICAL \
+            "$TAG"
+          test -s /tmp/trivy-scan.json
+          # Record the scanned image's layer digests; the staging publish must
+          # reproduce exactly these layers (verified before any release tag).
+          docker image inspect "$TAG" | jq -c '.[0].RootFS.Layers' > /tmp/scanned-layers.json
+          test -s /tmp/scanned-layers.json
+          printf 'Scanned image tag: %s\nLayers: %s\n' "$TAG" "$(cat /tmp/scanned-layers.json)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: List HIGH/CRITICAL findings in the log
+        if: always()
+        continue-on-error: true
+        run: |
+          # Diagnostic only: the gate above already decided pass or fail. Printing the findings
+          # makes a failed scan actionable without downloading the artifact.
+          test -s /tmp/trivy-scan.json || { echo 'No Trivy report was produced.'; exit 0; }
+          jq -r '[.Results[]? | .Target as $t | (.Vulnerabilities // [])[]
+                  | select(.Severity == "CRITICAL" or .Severity == "HIGH")
+                  | [.Severity, .VulnerabilityID, .PkgName, .InstalledVersion,
+                     (.FixedVersion // "no fix available"), $t]]
+                 | sort_by(.[0], .[2]) | .[] | @tsv' /tmp/trivy-scan.json \
+            | tee /tmp/trivy-findings.tsv
+          {
+            echo '### Trivy HIGH/CRITICAL findings (severity, id, package, installed, fixed, target)'
+            echo '```'
+            head -n 60 /tmp/trivy-findings.tsv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Trivy scan result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-image-scan
+          path: /tmp/trivy-scan.json
+          retention-days: 30
+
+      - name: Compute staging tag
+        id: staging
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          repository_lower="$(printf '%s/%s' "$REGISTRY" "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')"
+          echo "tag=${repository_lower}:staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      # Publish only after the scan passed, and only under a staging tag. This
+      # rebuild hits the builder cache from the scan build and attaches
+      # provenance/SBOM. The release tag is created afterwards (promotion
+      # step) only once the staging layers are proven identical to the scan.
+      - name: Publish Docker image to staging tag
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.staging.outputs.tag }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: true
+          sbom: true
+
+      - name: Verify staging layers match the scanned image
+        env:
+          STAGING_TAG: ${{ steps.staging.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "$STAGING_TAG"
+          test -n "$DIGEST"
+          test -s /tmp/scanned-layers.json
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) arch=amd64 ;;
+            aarch64|arm64) arch=arm64 ;;
+          esac
+          docker buildx imagetools inspect "${STAGING_TAG}@${DIGEST}" --format '{{json .}}' > /tmp/pushed-index.json
+          manifest_digest="$(node scripts/docker-image-layers.mjs select /tmp/pushed-index.json "$arch")"
+          test -n "$manifest_digest"
+          docker buildx imagetools inspect "${STAGING_TAG}@${manifest_digest}" --format '{{json .Image}}' \
+            | jq -c '.rootfs.diff_ids' > /tmp/pushed-layers.json
+          node scripts/docker-image-layers.mjs compare /tmp/scanned-layers.json /tmp/pushed-layers.json
+          printf 'Staging layers match the scanned image (%s); release tag not yet created.\n' "$manifest_digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Promote verified image to release tag
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          STAGING_TAG: ${{ steps.staging.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          # Policy enforcement guarantees exactly one release (preview) tag.
+          RELEASE_TAG="$(printf '%s\n' "$TAGS" | head -n 1)"
+          test -n "$RELEASE_TAG"
+          docker buildx imagetools create --tag "$RELEASE_TAG" "${STAGING_TAG}@${DIGEST}"
+          printf 'Promoted verified digest %s to %s.\n' "$DIGEST" "$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Sign published Docker image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r image_tag; do
+            [ -n "${image_tag}" ] || continue
+            cosign sign --yes "${image_tag}@${DIGEST}"
+          done <<< "${TAGS}"
+
+      # Best effort: a staging image that failed verification must not linger
+      # in the registry. On the success path the staging tag shares the
+      # verified digest with the release tag, so it is deliberately kept.
+      - name: Remove unverified staging image
+        if: failure() && steps.build.outputs.digest != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -uo pipefail
+          package="$(printf '%s' "${GITHUB_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]')"
+          versions_file="$(mktemp)"
+          if ! gh api "/user/packages/container/${package}/versions?per_page=100" > "$versions_file" 2>/dev/null; then
+            echo "::warning::could not list package versions for cleanup; staging image ${DIGEST} may remain untagged for release"
+            exit 0
+          fi
+          version_id="$(jq -r --arg digest "$DIGEST" '[.[] | select(.name == $digest)][0].id // empty' "$versions_file")"
+          if [ -z "$version_id" ]; then
+            echo "::warning::no package version found for digest ${DIGEST}; nothing to clean up"
+            exit 0
+          fi
+          gh api -X DELETE "/user/packages/container/${package}/versions/${version_id}" --silent \
+            && echo "Removed unverified staging image ${DIGEST}." \
+            || echo "::warning::failed to remove unverified staging image ${DIGEST}; release tag was never created"
+
+      - name: Report signed developer-preview image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          STAGING_TAG: ${{ steps.staging.outputs.tag }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -n "$DIGEST"
+          {
+            printf '## Developer-preview image\n\n'
+            printf 'Source commit: `%s`\n\n' "$SOURCE_SHA"
+            printf 'Published tags:\n```\n%s\n```\n\n' "$TAGS"
+            printf 'Staging tag (same verified digest): `%s`\n\n' "$STAGING_TAG"
+            printf 'Signed image digest: `%s`\n\n' "$DIGEST"
+            printf 'Production certification: not established.\n'
+            printf 'Latest promotion: BLOCKED pending production certification.\n'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "preserveSymlinks": true,
+    "types": ["node"],
+    "paths": {
+      "@irp/resilience-runtime": ["../resilience-runtime/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}
