@@ -6,7 +6,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `baa91479e436e33d3f36a4c3f4d8a35fda7ae976` (merge of PR #659 feature/linux-dns-polkit-integration; includes PR #658). DNS/Polkit real D-Bus integration suite and acceptance evidence tooling are on main. Exact-SHA CI for this SHA is pending or in progress; prior branch evidence remains attached to its SHA.
+- Reviewed main SHA: `16660b6bef075446aa2320b8acc7d0f4dde762d6` (merge of PR #677 workspace versions at 0.4.0). Prior DNS/Polkit, capacity and Linux work are on main. Open PR #676 (device telemetry) has CI green except pre-existing Vercel blocked status.
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
