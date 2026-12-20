@@ -193,9 +193,10 @@ const main = async () => {
     await cp(dist, join(target, 'dist'), { recursive: true });
   }
 
+  const rootManifest = await readJson(join(root, 'package.json'));
   const rootPackageJson = {
     name: 'irp-linux-bundle',
-    version: '0.1.0',
+    version: rootManifest.version,
     private: true,
     packageManager: 'pnpm@11.21.0',
     engines: { node: '>=24.0.0' },

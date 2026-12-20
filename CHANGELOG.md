@@ -1,3 +1,25 @@
+## [0.4.0] — 2026-12-20 00:35 UTC
+
+### Highlights
+
+- **API release blockers (issue #667, PR #668):** API serves `/verify-email` and `/reset-password` pages from `apps/web`; device tokens stay read-only and revoked/expired remote credentials are rejected immediately; `POST /api/v1/probes/run` requires `runtime.inspect` behind the general rate limit; anonymous/invalid tokens return 401; `compose.yaml` passes `IRP_BOOTSTRAP_ADMIN_EMAILS`.
+- **Docker publication (issue #669, PR #670):** images are built locally and scanned by the fail-closed Trivy gate before any push, staging layers are verified against the scanned image, and only verified layers are signed and promoted.
+- **Release workflow (issue #671, PR #672):** publishes the reproducible `IRP-LinuxDaemon-{tag}.deb` alongside the Linux, macOS, Windows and iOS source assets under `SHA256SUMS.txt`; the crashing debug APK is no longer built (Phase 71 contract forbids `*.apk`); Android shows a configuration-required screen with local diagnostics when `irp_control_plane_base_url` is blank.
+- **Manual administrator subscriptions (issue #673, PR #674):** migration seeds the `starter` and `pro-monthly` plans; `POST /api/v1/admin/subscriptions/activate` (platform admin only) activates a subscription transactionally with a `manual` payment record, entitlements, superseded-subscription cleanup and audit; self-serve purchase fails closed in production/staging.
+- **Real device telemetry (issue #675, PR #676):** durable `DeviceTelemetry` table (migration + rollback, constraints, RLS) and `DeviceTelemetryStore`; `PUT /api/v1/remote/devices/:deviceId/telemetry` accepts only the device's own telemetry token with strict validation; `GET .../snapshot` and `.../analytics` serve that device's stored report and return 404 until it reports; the daemon reports real local `@irp/network` measurements through `CloudTelemetryReporter` when the opt-in cloud device configuration is enabled.
+- **Unified version scheme (issue #677):** every workspace package and the root manifest are `0.4.0`; repository validation enforces that workspace versions match the root; Debian package defaults, CI assertions and the Linux bundle root manifest follow the workspace version.
+
+### Verification
+
+- Real PostgreSQL 16: `@irp/api` 26 files / 273 tests passed; Prisma migrations deploy and `prisma migrate diff --exit-code` reports no difference; migration rollback/re-apply verified.
+- `@irp/daemon` 17 files / 229 passed | 32 skipped (261); `@irp/web` 4 passed; CLI tests passed.
+- `pnpm validate`, `pnpm validate:docs`, `pnpm validate:test` 15/15, and API/daemon build, typecheck and lint clean at the reviewed SHAs.
+
+### External gates still open
+
+- Production hosted API (`P0-1`, #411) awaits owner-provided Supabase project access and mail-relay webhook; `DATABASE_URL`, `DATABASE_CA_CERT` and `IRP_EMAIL_WEBHOOK_URL` are not yet set on Vercel and `irp_runtime` has no password.
+- Physical Debian 13 hardware acceptance (#323), a real authorized egress provider (#463), and the Docker Trivy HIGH finding with no fix in the Debian 13 base image remain open. Because these production gates are not closed, this tag is published by the release workflow as a GitHub pre-release.
+
 ## [0.3.0-prerelease] — 2026-12-03 02:15 UTC
 
 ### Notes
