@@ -12,6 +12,7 @@ import { resolveRemoteClientKeys } from './remote-client-api.js';
 import { createPostgresRemoteClientStore } from './remote-client-store.js';
 import { createPostgresDeviceCommandStore } from './device-command-store.js';
 import { createPostgresDeviceTelemetryStore } from './device-telemetry-store.js';
+import { createPostgresDevicePolicyStore } from './device-policy-store.js';
 
 /**
  * P0-5 (issue #673): manual administrator subscription activation.
@@ -78,6 +79,7 @@ maybe('manual administrator subscription activation (real database)', () => {
       settings: createPostgresSettingsStore(sql),
       deviceCommandStore: createPostgresDeviceCommandStore(sql),
       deviceTelemetryStore: createPostgresDeviceTelemetryStore(sql),
+      devicePolicyStore: createPostgresDevicePolicyStore(sql),
     });
     await sql.query(`DELETE FROM "RateLimitBucket"`);
     return { repos, mailer, app, sql, restore: () => (process.env = origEnv) };
@@ -129,6 +131,7 @@ maybe('manual administrator subscription activation (real database)', () => {
         method: 'GET',
         url: '/api/v1/subscriptions/plans',
         headers: { authorization: `Bearer ${customer.token}` },
+        payload: {},
       });
       expect(plans.statusCode).toBe(200);
       expect(plans.json().data.selfServePayments).toBe(false);

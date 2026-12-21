@@ -6,7 +6,7 @@ Canonical coordination record for parallel agents. Keep this file short and fact
 
 - Repository: `NahiraDev/InternetResiliencePlatform`
 - Default branch: `main`
-- Reviewed main SHA: `d7e894b66e08a9562cfa9c519507dc98408ba349` (docs commit after the v0.4.0 release; tag `v0.4.0` target `d1801b8f`). Release workstreams #667/#669/#671/#673/#675/#677/#680/#682/#683 are merged, all workspace versions are `0.4.0`, and no PR is open.
+- Reviewed main SHA: `118b501c00cd7b3d645d1b781199586ba655bf75` (PR #684 capacity-end automatic replacement, PR #683 single usage ledger, PR #682 per-device cloud policy; tag `v0.4.0` target `d1801b8f`). Release workstreams #667/#669/#671/#673/#675/#677/#680/#682/#683 are merged, all workspace versions are `0.4.0`, and no PR is open.
 - Product status: prerelease / developer-preview; not production-certified.
 - Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
 - Canonical production orchestration authority: `@irp/resilience-runtime`.
