@@ -13,8 +13,9 @@ set -euo pipefail
 : "${TARGET_DATABASE_URL:?set TARGET_DATABASE_URL}"
 [ "$SOURCE_DATABASE_URL" != "$TARGET_DATABASE_URL" ] || { echo "refusing: source and target are identical" >&2; exit 2; }
 
-dump="$(mktemp -t irp-rehearsal-XXXXXX.dump)"
-list="$(mktemp -t irp-rehearsal-XXXXXX.list)"
+# Portable across GNU coreutils and BusyBox (postgres:*-alpine): the template must end in X's.
+dump="$(mktemp "${TMPDIR:-/tmp}/irp-rehearsal-dump-XXXXXX")"
+list="$(mktemp "${TMPDIR:-/tmp}/irp-rehearsal-list-XXXXXX")"
 trap 'rm -f "$dump" "$list"' EXIT
 now() { date +%s; }
 q() { psql "$1" -X -A -t -v ON_ERROR_STOP=1 -c "$2"; }

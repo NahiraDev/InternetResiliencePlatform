@@ -6,6 +6,8 @@ import {
   createHealthStatus,
   observeDependency,
   renderPrometheusMetrics,
+  setDependencyPoolStats,
+  setDependencyReady,
   statusClass,
 } from './index.js';
 
@@ -52,6 +54,17 @@ describe('telemetry metrics and health', () => {
     const metrics = await renderPrometheusMetrics();
     expect(metrics).toContain('irp_dependency_latency_ms');
     expect(metrics).toContain('irp_dependency_failures_total');
+  });
+  it('exposes bounded dependency pool gauges for saturation alerts', async () => {
+    setDependencyPoolStats('postgresql', { total: 2, idle: 1, waiting: 1, max: 3 });
+    setDependencyReady('postgresql', false);
+    const metrics = await renderPrometheusMetrics();
+    expect(metrics).toContain('irp_dependency_pool_connections{dependency="postgresql",state="total"} 2');
+    expect(metrics).toContain('irp_dependency_pool_connections{dependency="postgresql",state="idle"} 1');
+    expect(metrics).toContain('irp_dependency_pool_connections{dependency="postgresql",state="waiting"} 1');
+    expect(metrics).toContain('irp_dependency_pool_max{dependency="postgresql"} 3');
+    expect(metrics).toContain('irp_dependency_ready{dependency="postgresql"} 0');
+    setDependencyReady('postgresql', true);
   });
   it('uses bounded status-class labels', () => {
     expect(statusClass(204)).toBe('2xx');

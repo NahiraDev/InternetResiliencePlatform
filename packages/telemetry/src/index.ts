@@ -143,6 +143,43 @@ export const dependencyFailuresTotal = new client.Counter({
   labelNames: ['dependency', 'operation', 'category'],
   registers: [prometheusRegister],
 });
+export interface DependencyPoolStats {
+  total: number;
+  idle: number;
+  waiting: number;
+  max: number;
+}
+export const dependencyPoolConnections = new client.Gauge({
+  name: 'irp_dependency_pool_connections',
+  help: 'Dependency connection pool clients by state',
+  labelNames: ['dependency', 'state'],
+  registers: [prometheusRegister],
+});
+export const dependencyPoolMax = new client.Gauge({
+  name: 'irp_dependency_pool_max',
+  help: 'Configured maximum clients for the dependency connection pool',
+  labelNames: ['dependency'],
+  registers: [prometheusRegister],
+});
+export const dependencyReady = new client.Gauge({
+  name: 'irp_dependency_ready',
+  help: 'Last readiness probe result for the dependency (1 healthy, 0 degraded)',
+  labelNames: ['dependency'],
+  registers: [prometheusRegister],
+});
+export const setDependencyReady = (dependency: string, ready: boolean): void => {
+  dependencyReady.set({ dependency }, ready ? 1 : 0);
+};
+/** Updates the bounded pool gauges for one dependency; never emits connection strings or labels with secrets. */
+export const setDependencyPoolStats = (
+  dependency: string,
+  stats: DependencyPoolStats | undefined,
+): void => {
+  dependencyPoolConnections.set({ dependency, state: 'total' }, stats?.total ?? 0);
+  dependencyPoolConnections.set({ dependency, state: 'idle' }, stats?.idle ?? 0);
+  dependencyPoolConnections.set({ dependency, state: 'waiting' }, stats?.waiting ?? 0);
+  dependencyPoolMax.set({ dependency }, stats?.max ?? 0);
+};
 export const telemetryFailuresTotal = new client.Counter({
   name: 'irp_telemetry_failures_total',
   help: 'Telemetry initialization/export failures',

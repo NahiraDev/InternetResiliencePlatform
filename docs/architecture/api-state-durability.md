@@ -7,6 +7,10 @@ PostgreSQL or calls `requireDurableOrDevelopment` (`apps/api/src/durability.ts`)
 `DurableStoreRequiredError`. Outside production, memory stores are allowed and `resolveDurableStores` logs a
 NON-DURABLE warning.
 
+The API builds one shared PostgreSQL pool per instance, capped by `IRP_DB_POOL_MAX`; every store below uses it
+and none opens its own pool (`db-saturation.integration.test.ts` asserts 40 concurrent `/api/v1/ready` requests
+stay at or below the configured bound and that `/api/v1/metrics` reports the pool gauges).
+
 ## Durable (PostgreSQL, one shared pool, `IRP_DB_POOL_MAX`)
 
 | State | Store | Evidence |

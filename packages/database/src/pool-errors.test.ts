@@ -8,13 +8,17 @@ vi.mock('pg', () => ({
     const pool = Object.assign(new EventEmitter(), {
       query: vi.fn(async () => ({ rows: [{ ok: 1 }] })),
       end: vi.fn(async () => undefined),
+      totalCount: 1,
+      idleCount: 1,
+      waitingCount: 0,
     });
     pools.push(pool);
     return pool;
   }),
 }));
 
-const { createPrismaClient, createGeneratedPrismaClient } = await import('./index.js');
+const { createPrismaClient, createGeneratedPrismaClient, createSqlClient, createSqlDatabaseClient } =
+  await import('./index.js');
 
 describe('database pool idle-client errors', () => {
   afterEach(() => {
@@ -50,5 +54,16 @@ describe('database pool idle-client errors', () => {
     const client = createPrismaClient('');
     expect(pools).toHaveLength(0);
     await expect(client.$queryRaw`SELECT 1`).resolves.toEqual([{ ok: 1 }]);
+  });
+
+  it('exposes pool stats and adapts the shared SqlClient without opening a second pool', async () => {
+    const sql = createSqlClient('postgresql://irp:irp@127.0.0.1:5432/irp', { max: 3 });
+    expect(pools).toHaveLength(1);
+    expect(sql.poolStats?.()).toEqual({ total: 1, idle: 1, waiting: 0, max: 3 });
+    const db = createSqlDatabaseClient(sql);
+    await expect(db.$queryRaw`SELECT ${'value'}`).resolves.toEqual([{ ok: 1 }]);
+    expect(pools).toHaveLength(1);
+    await db.$disconnect();
+    expect((pools[0] as unknown as { end: ReturnType<typeof vi.fn> }).end).not.toHaveBeenCalled();
   });
 });
