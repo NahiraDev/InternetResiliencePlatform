@@ -729,6 +729,7 @@ describe('CapacityProvisioningService destination prefix recording', () => {
       verifyEgress: async () => ({
         verified: true,
         egressVerified: true,
+        measuredThroughputMbps: 10,
         verifiedAt: new Date().toISOString(),
       }),
     });
@@ -771,6 +772,104 @@ describe('CapacityProvisioningService destination prefix recording', () => {
       error = e instanceof Error ? e.message : String(e);
     }
     expect(error).toBeDefined();
+  });
+
+  it('activates only when measured egress throughput meets the selected offer class', async () => {
+    const deps = baseDeps({
+      verifyEgress: async () => ({
+        verified: true,
+        egressVerified: true,
+        measuredThroughputMbps: 10,
+        verifiedAt: new Date().toISOString(),
+      }),
+    });
+    const service = new CapacityProvisioningService(deps);
+    const session = await service.provisionAndWait({
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      targetThroughputMbps: 10,
+      durationDays: 7,
+      region: 'us',
+      destinationPrefix: '198.51.100.0/24',
+    });
+    expect(session.state).toBe('ACTIVE');
+    expect(session.offer?.throughputClassMbps).toBe(10);
+    expect(session.verificationResult?.measuredThroughputMbps).toBe(10);
+  });
+
+  it('fails closed when measured egress throughput is below the selected offer class', async () => {
+    const deps = baseDeps({
+      verifyEgress: async () => ({
+        verified: true,
+        egressVerified: true,
+        measuredThroughputMbps: 9.5,
+        verifiedAt: new Date().toISOString(),
+      }),
+    });
+    const service = new CapacityProvisioningService(deps);
+    await expect(
+      service.provisionAndWait({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+    ).rejects.toThrow(/below the offer throughput class of 10 Mbps/);
+    const failed = [
+      ...(deps.sessionStore as unknown as { sessions: Map<string, ProvisioningSession> }).sessions.values(),
+    ][0];
+    expect(failed).toMatchObject({ state: 'FAILED' });
+    expect(failed?.failureReason).toMatch(/below the offer throughput class/);
+  });
+
+  it('fails closed when egress verification reports reachability without throughput evidence', async () => {
+    const deps = baseDeps({
+      verifyEgress: async () => ({
+        verified: true,
+        egressVerified: true,
+        verifiedAt: new Date().toISOString(),
+      }),
+    });
+    const service = new CapacityProvisioningService(deps);
+    await expect(
+      service.provisionAndWait({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+    ).rejects.toThrow(/did not measure throughput/);
+    const failed = [
+      ...(deps.sessionStore as unknown as { sessions: Map<string, ProvisioningSession> }).sessions.values(),
+    ][0];
+    expect(failed).toMatchObject({ state: 'FAILED' });
+    expect(failed?.failureReason).toMatch(/did not measure throughput/);
+  });
+
+  it('treats an invalid negative throughput measurement as unmeasured', async () => {
+    const deps = baseDeps({
+      verifyEgress: async () => ({
+        verified: true,
+        egressVerified: true,
+        measuredThroughputMbps: -5,
+        verifiedAt: new Date().toISOString(),
+      }),
+    });
+    const service = new CapacityProvisioningService(deps);
+    await expect(
+      service.provisionAndWait({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+    ).rejects.toThrow(/did not measure throughput/);
   });
 });
 
@@ -1316,6 +1415,7 @@ describe('CapacityProvisioningService idempotency and timeout', () => {
       verifyEgress: async () => ({
         verified: true,
         egressVerified: true,
+        measuredThroughputMbps: 10,
         verifiedAt: new Date().toISOString(),
       }),
       usageCounterReader: {
@@ -1938,6 +2038,7 @@ describe('CapacityProvisioningService capacity-end detection and automatic repla
       verifyEgress: async () => ({
         verified: true,
         egressVerified: true,
+        measuredThroughputMbps: 10,
         verifiedAt: new Date(now + 1000).toISOString(),
       }),
       usageCounterReader: {

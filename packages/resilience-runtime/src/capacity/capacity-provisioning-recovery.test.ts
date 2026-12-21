@@ -117,6 +117,7 @@ async function setup(
     verifyEgress: async () => ({
       verified: true,
       egressVerified: true,
+      measuredThroughputMbps: 10,
       verifiedAt: new Date().toISOString(),
     }),
     usageCounterReader: { read: async () => current },
@@ -180,6 +181,28 @@ describe('CapacityProvisioningService restart recovery', () => {
 
     expect(reports[0]).toMatchObject({ sessionId: persisted.sessionId, outcome: 'failed' });
     expect(reports[0]!.reason).toMatch(/operational proof/);
+    expect(await sessionStore.get(persisted.sessionId)).toMatchObject({ state: 'DEGRADED' });
+  });
+
+  it('fails closed and marks DEGRADED when recovered egress throughput is below the reserved class', async () => {
+    const { service, sessionStore, persisted } = await setup(
+      {},
+      {
+        deps: {
+          verifyEgress: async () => ({
+            verified: true,
+            egressVerified: true,
+            measuredThroughputMbps: 5,
+            verifiedAt: new Date().toISOString(),
+          }),
+        },
+      },
+    );
+
+    const reports = await service.recoverActiveSessions();
+
+    expect(reports[0]).toMatchObject({ sessionId: persisted.sessionId, outcome: 'failed' });
+    expect(reports[0]!.reason).toMatch(/below the offer throughput class of 10 Mbps/);
     expect(await sessionStore.get(persisted.sessionId)).toMatchObject({ state: 'DEGRADED' });
   });
 

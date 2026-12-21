@@ -136,4 +136,45 @@ describe('Unified Product API', () => {
     expect(response.json().data.capabilities).not.toContain('devices.session');
     await app.close();
   });
+
+  it('exposes capacity.provision to a principal with runtime.execute', async () => {
+    const app = createTestApp({
+      principal: { id: 'user-1', roles: ['operator'], scopes: ['runtime'] },
+      authorize: async (permission) => permission === 'runtime.execute',
+    });
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/v1/product/context',
+      headers: { authorization: 'Bearer test-token' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.capabilities).toContain('capacity.provision');
+    await app.close();
+  });
+
+  it('hides capacity.provision from a principal without runtime.execute', async () => {
+    const app = createTestApp({
+      principal: { id: 'user-1', roles: ['operator'], scopes: ['runtime'] },
+      authorize: async () => false,
+    });
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/v1/product/context',
+      headers: { authorization: 'Bearer test-token' },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.capabilities).not.toContain('capacity.provision');
+    await app.close();
+  });
+
+  it('publishes capacity.provision as an implemented capability in the manifest', async () => {
+    const capacity = PRODUCT_API_MANIFEST.capabilities.find((c) => c.id === 'capacity.provision');
+    expect(capacity).toBeDefined();
+    expect(capacity?.status).toBe('implemented');
+    expect(capacity?.authentication).toBe('bearer');
+    expect(capacity?.requiredPermissions).toContain('runtime.execute');
+    expect(capacity?.paths).toContain('/api/v1/capacity/provision');
+  });
 });

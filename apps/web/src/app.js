@@ -47,6 +47,7 @@
     'subscription-plans': ['Plans', 'Available Plans'],
     'member-devices': ['Devices', 'My Devices'],
     'member-connection': ['Connection', 'Connection Status'],
+    'member-capacity': ['Capacity', 'Bandwidth Capacity'],
   };
 
   // ── Auth state ────────────────────────────────────────────────────────
@@ -563,6 +564,122 @@
     }
   }
 
+  async function renderMemberCapacity() {
+    try {
+      // Load capacity status and sessions filtered by the authenticated tenant.
+      const [statusRes, sessionsRes] = await Promise.all([
+        apiJson('/api/v1/capacity', { headers: { authorization: `Bearer ${accessToken}` } }).catch(() => null),
+        apiJson('/api/v1/capacity/sessions', { headers: { authorization: `Bearer ${accessToken}` } }).catch(() => null),
+      ]);
+
+      const status = statusRes?.data || {};
+      const sessions = sessionsRes?.data?.sessions || [];
+
+      // Show the most recent session.
+      const latest = sessions.length > 0 ? sessions[0] : null;
+      $('#member-cap-session').textContent = latest ? latest.sessionId : '—';
+      $('#member-cap-plan').textContent = latest ? latest.planId : '—';
+      $('#member-cap-state').textContent = latest ? latest.state : '—';
+      $('#member-cap-throughput').textContent = latest?.verification?.measuredThroughputMbps !== undefined
+        ? latest.verification.measuredThroughputMbps.toFixed(2) + ' Mbps'
+        : '—';
+      $('#member-cap-usage-gap').textContent = status.usageGaps ? status.usageGaps : '—';
+
+      const resultNode = $('#member-cap-result');
+      if (latest) {
+        const ver = latest.verification || {};
+        resultNode.innerHTML = `<div style="padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-control);background:var(--surface-raised)">
+          <div><strong>Session:</strong> ${escapeHtml(latest.sessionId)}</div>
+          <div><strong>State:</strong> ${escapeHtml(latest.state)}</div>
+          <div><strong>Verified:</strong> ${ver.verified ? 'Yes' : 'No'}</div>
+          ${ver.measuredThroughputMbps !== undefined ? `<div><strong>Measured throughput:</strong> ${ver.measuredThroughputMbps.toFixed(2)} Mbps</div>` : ''}
+          ${ver.latencyMs !== undefined ? `<div><strong>Latency:</strong> ${ver.latencyMs} ms</div>` : ''}
+          ${ver.failureReason ? `<div style="color:var(--danger)"><strong>Failure:</strong> ${escapeHtml(ver.failureReason)}</div>` : ''}
+        </div>`;
+      } else {
+        resultNode.innerHTML = '<div class="muted">No capacity session yet.</div>';
+      }
+
+      // Load plans from the subscription API.
+      try {
+        const plansRes = await apiJson('/api/v1/subscriptions/plans', { headers: { authorization: `Bearer ${accessToken}` } });
+        const plans = plansRes.data.plans || [];
+        const node = $('#member-cap-plans');
+        const selfServe = plansRes.data.selfServePayments === true;
+        if (plans.length === 0) {
+          node.innerHTML = '<p class="muted">No plans available.</p>';
+        } else {
+          node.innerHTML = plans.map((p) => {
+            const features = p.planFeatures || p.features || {};
+            const featureList = Object.entries(features)
+              .filter(([k, v]) => v === true)
+              .map(([k]) => escapeHtml(k))
+              .join(', ') || 'None';
+            const action = selfServe
+              ? `<button class="button button-primary" onclick="appSelectPlan('${escapeHtml(p.slug)}')">Select</button>`
+              : '<p class="muted">An administrator activates this plan for your account.</p>';
+            return `<article class="plan-card">
+              <div><strong>${escapeHtml(p.name)}</strong><span class="plan-price">$${(p.priceUsd / 100).toFixed(2)}<span>/mo</span></span></div>
+              <p style="color:var(--muted);font-size:13px;margin:0">${escapeHtml(p.description)}</p>
+              <ul class="plan-features">${featureList.split(',').map(f => `<li>${f}</li>`).join('')}</ul>
+              <div class="button-group">${action}</div>
+            </article>`;
+          }).join('');
+        }
+        $('#member-cap-plan-note').textContent = selfServe
+          ? 'Select a plan, then click Activate Capacity. Payment is processed through our development test provider.'
+          : 'An administrator must activate a plan before you can provision capacity.';
+      } catch (err) {
+        $('#member-cap-plans').innerHTML = '<p class="muted">Unable to load plans.</p>';
+        $('#member-cap-plan-note').textContent = '';
+      }
+    } catch (err) {
+      $('#member-cap-state').textContent = 'Unable to load';
+    }
+  }
+
+  let pendingPlanSlug = null;
+
+  window.appSelectPlan = (planSlug) => {
+    pendingPlanSlug = planSlug;
+    $('#member-cap-activate-btn').textContent = 'Activate: ' + escapeHtml(planSlug);
+    $('#member-cap-activate-btn').disabled = false;
+  };
+
+  window.appActivateCapacity = async () => {
+    if (!pendingPlanSlug) { alert('Please select a plan first.'); return; }
+    const btn = $('#member-cap-activate-btn');
+    const original = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Activating…';
+    try {
+      const res = await apiRequest('/api/v1/capacity/provision', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'authorization': `Bearer ${accessToken}`,
+          'idempotency-key': 'cap-' + Date.now(),
+        },
+        body: JSON.stringify({
+          planId: pendingPlanSlug,
+          targetThroughputMbps: 10,
+          durationDays: 7,
+        }),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error?.message || `Activation failed: ${res.status}`);
+      }
+      alert('Capacity activation requested. The daemon is provisioning through the canonical path.');
+      await renderMemberCapacity();
+    } catch (err) {
+      alert('Activation failed: ' + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  };
+
   // ── Views ─────────────────────────────────────────────────────────────
   function showView(name, moveFocus) {
     if (!VIEWS[name]) name = 'system-map';
@@ -582,6 +699,7 @@
     if (name === 'subscription-plans') renderMemberPlans();
     if (name === 'member-devices') renderMemberDevices();
     if (name === 'member-connection') renderMemberConnection();
+    if (name === 'member-capacity') renderMemberCapacity();
   }
 
   // ── Platform status ───────────────────────────────────────────────────
@@ -1524,6 +1642,12 @@
   });
   $('#member-disconnect-btn').addEventListener('click', () => {
     alert('Disconnect feature: use the Devices view to disconnect individual devices.');
+  });
+
+  // Member capacity wiring
+  $('#member-cap-activate-btn').addEventListener('click', appActivateCapacity);
+  $('#member-cap-refresh-btn').addEventListener('click', () => {
+    renderMemberCapacity();
   });
 
   // Sidebar toggle (mobile)

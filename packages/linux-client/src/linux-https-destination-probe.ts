@@ -27,6 +27,10 @@
  *   redirect could validate a different destination.
  * - The probe is read-only: it opens one TLS connection and closes it. It mutates no routes,
  *   addresses, DNS or firewall state.
+ * - Throughput measurement is bounded and never fabricated: an opt-in `transferBytes` caps the
+ *   requested range and response size, and `throughputBps` is emitted only for an HTTP 2xx
+ *   response from which curl actually measured positive downloaded bytes and speed. Zero-byte
+ *   responses, non-2xx responses and failures never report throughput.
  * - A probe that cannot run (missing `curl`, missing privilege for `ip netns exec`) is reported
  *   as `unknown` with the cause. It is never reported as `reachable`.
  *
@@ -48,6 +52,8 @@ const MIN_PROBE_TIMEOUT_MS = 500;
 const MAX_PROBE_TIMEOUT_MS = 30_000;
 /** Extra wall-clock allowance for the curl child to start, connect and report. */
 const PROBE_PROCESS_SLACK_MS = 3_000;
+/** Upper bound for an opt-in bounded throughput transfer in one HTTPS probe. */
+export const MAX_HTTPS_PROBE_TRANSFER_BYTES = 16 * 1024 * 1024;
 const NETNS_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const INTERFACE_NAME_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}$/;
 const HOSTNAME_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
@@ -75,6 +81,12 @@ export interface HttpsProbeResult {
   readonly detail?: string;
   /** The HTTP status line returned by the server, when a response was received. */
   readonly httpStatus?: number;
+  /**
+   * Measured download throughput in bits/sec, reported by curl only when an HTTP 2xx
+   * response actually carried body bytes and curl measured a positive transfer rate.
+   * Absent when nothing was downloaded or the outcome was not a successful response.
+   */
+  readonly throughputBps?: number;
 }
 
 /** Result of running one external command; never throws. */
@@ -144,6 +156,14 @@ export interface LinuxHttpsDestinationProbeOptions {
   readonly expectedHttpStatus?: number;
   /** Path to send the HTTP GET to. Default `/`. */
   readonly path?: string;
+  /**
+   * Opt-in bounded response-body transfer used to measure download throughput. When greater
+   * than zero, curl requests at most this many bytes (`--range 0-(N-1)`), refuses responses
+   * larger than the bound (`--max-filesize`), and is given transfer time in addition to the
+   * connection timeout. The measured `%{speed_download}` is surfaced as `throughputBps` only
+   * for an HTTP 2xx response that actually downloaded bytes. Default 0 (no range request).
+   */
+  readonly transferBytes?: number;
 }
 
 function assertValidPort(port: number, label: string): void {
@@ -263,6 +283,7 @@ export class LinuxHttpsDestinationProbe {
   private readonly runner: HttpsProbeCommandRunner;
   private readonly timeoutMs: number;
   private readonly curlBinary: string;
+  private readonly transferBytes: number;
 
   constructor(private readonly options: LinuxHttpsDestinationProbeOptions) {
     assertValidPort(options.port, 'probe port');
@@ -272,9 +293,20 @@ export class LinuxHttpsDestinationProbe {
     if (options.interfaceName !== undefined && !INTERFACE_NAME_PATTERN.test(options.interfaceName)) {
       throw new RangeError(`invalid interface name '${options.interfaceName}'`);
     }
+    if (
+      options.transferBytes !== undefined &&
+      (!Number.isInteger(options.transferBytes) ||
+        options.transferBytes < 0 ||
+        options.transferBytes > MAX_HTTPS_PROBE_TRANSFER_BYTES)
+    ) {
+      throw new RangeError(
+        `probe transferBytes must be an integer between 0 and ${MAX_HTTPS_PROBE_TRANSFER_BYTES}, received ${String(options.transferBytes)}`,
+      );
+    }
     this.runner = options.runner ?? new ExecFileProbeCommandRunner();
     this.timeoutMs = clampTimeout(options.timeoutMs);
     this.curlBinary = options.curlBinary ?? 'curl';
+    this.transferBytes = options.transferBytes ?? 0;
   }
 
   /**
@@ -373,6 +405,10 @@ export class LinuxHttpsDestinationProbe {
 
     const path = this.options.path ?? '/';
     const url = `https://${urlHost}${path}`;
+    const transferBytes = this.transferBytes;
+    const transferAllowanceMs =
+      transferBytes > 0 ? 5_000 + Math.ceil(transferBytes / (1024 * 1024)) * 2_000 : 0;
+    const maxTimeMs = this.timeoutMs + PROBE_PROCESS_SLACK_MS + transferAllowanceMs;
 
     // Try each candidate address until one yields a definitive response.
     // Connection failures try the next address; definitive responses (ok, http-failed,
@@ -387,18 +423,26 @@ export class LinuxHttpsDestinationProbe {
       if (useResolve) {
         curlArgs.push('--resolve', `${host}:${port}:${probeIp}`);
       }
+      if (transferBytes > 0) {
+        curlArgs.push(
+          '--range',
+          `0-${transferBytes - 1}`,
+          '--max-filesize',
+          String(transferBytes),
+        );
+      }
       curlArgs.push(
         '--connect-timeout',
         String(Math.trunc(this.timeoutMs / 1000) || 1),
         '--max-time',
-        String(Math.trunc((this.timeoutMs + PROBE_PROCESS_SLACK_MS) / 1000) || 1),
+        String(Math.trunc(maxTimeMs / 1000) || 1),
         '--no-redirect',
         '--fail',
         '-sS',
         '-o',
         '/dev/null',
         '-w',
-        '%{http_code} %{time_total} %{local_ip} %{remote_ip}',
+        '%{http_code} %{time_total} %{local_ip} %{remote_ip} %{size_download} %{speed_download}',
         url,
       );
 
@@ -408,7 +452,7 @@ export class LinuxHttpsDestinationProbe {
           : ([this.curlBinary, curlArgs] as const);
 
       const result = await this.runner.run(file, args, {
-        timeoutMs: this.timeoutMs + PROBE_PROCESS_SLACK_MS,
+        timeoutMs: maxTimeMs,
       });
       const elapsedMs = Date.now() - started;
 
@@ -491,6 +535,10 @@ export class LinuxHttpsDestinationProbe {
         const latencySec = Number(parts[1]);
         const localIp = parts[2];
         const remoteIp = parts[3];
+        // Extended fields are only present when the writer emitted them; older or scripted
+        // outputs with four fields yield no throughput instead of a fabricated number.
+        const sizeDownload = parts.length >= 5 ? Number(parts[4]) : Number.NaN;
+        const speedDownload = parts.length >= 6 ? Number(parts[5]) : Number.NaN;
 
         let outcome: HttpsProbeOutcome;
         if (httpStatus >= 200 && httpStatus < 300) {
@@ -498,6 +546,14 @@ export class LinuxHttpsDestinationProbe {
         } else {
           outcome = 'http-failed';
         }
+        const throughputBps =
+          outcome === 'ok' &&
+          Number.isFinite(sizeDownload) &&
+          sizeDownload > 0 &&
+          Number.isFinite(speedDownload) &&
+          speedDownload > 0
+            ? Math.round(speedDownload * 8)
+            : undefined;
 
         const resultObj: HttpsProbeResult = {
           ...base,
@@ -508,6 +564,7 @@ export class LinuxHttpsDestinationProbe {
             ? Math.trunc(latencySec * 1000)
             : elapsedMs,
           ...(httpStatus !== undefined ? { httpStatus } : {}),
+          ...(throughputBps !== undefined ? { throughputBps } : {}),
           ...(localIp !== undefined ? { detail: `local=${localIp}` } : {}),
           ...(remoteIp !== undefined && localIp === undefined ? { code: `remote=${remoteIp}` } : {}),
         };
@@ -573,6 +630,9 @@ export class LinuxHttpsDestinationProbe {
           status: 'reachable',
           latencyMs: result.latencyMs,
           service: `${target} HTTP ${result.httpStatus}`,
+          ...(result.throughputBps === undefined
+            ? {}
+            : { throughputBps: result.throughputBps }),
         };
       case 'http-failed':
         return {

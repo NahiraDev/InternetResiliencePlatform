@@ -49,6 +49,9 @@ describe('IRP Web Control Center', () => {
     expect(js).toContain('/api/v1/platform/status');
     expect(js).toContain('/api/v1/auth/login');
     expect(js).toContain('/api/v1/auth/register');
+    expect(js).toContain('/api/v1/capacity/provision');
+    expect(js).toContain('/api/v1/capacity/sessions');
+    expect(js).toContain('/api/v1/subscriptions/plans');
     expect(js).toContain('accessToken');
     // Must not contain actual mock data generation patterns
     expect(js).not.toMatch(/Math\.random\(\)/);

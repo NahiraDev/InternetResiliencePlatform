@@ -236,6 +236,22 @@ export const PRODUCT_API_MANIFEST = Object.freeze({
       description: 'Per-device autonomous mode policy. Reads use a device token; writes require an administrator session with runtime.execute.',
     },
     {
+      id: 'capacity.provision',
+      status: 'implemented',
+      kind: 'mutate',
+      methods: ['GET', 'POST'],
+      paths: [
+        `${PRODUCT_API_PATH}/capacity/provision`,
+        `${PRODUCT_API_PATH}/capacity`,
+        `${PRODUCT_API_PATH}/capacity/sessions`,
+        `${PRODUCT_API_PATH}/capacity/sessions/:id`,
+      ],
+      authentication: 'bearer',
+      requiredPermissions: ['runtime.execute'],
+      description:
+        'One-click tenant-facing capacity provisioning through the canonical intent path; delegates privileged provisioning to the daemon control socket. Tenant id is derived server-side from the authenticated principal.',
+    },
+    {
       id: 'gateway.inventory',
       status: 'planned',
       kind: 'read',
