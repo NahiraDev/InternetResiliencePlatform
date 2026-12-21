@@ -436,6 +436,51 @@ export class UsageAccountingGapError extends Error {
   }
 }
 
+/**
+ * Resolves the throughput class the selected offer (or persisted allocation) promised.
+ * Returns undefined when no positive class is persisted, so verification fails closed.
+ */
+function requiredEgressThroughputMbps(session: ProvisioningSession): number | undefined {
+  const offerClass = session.offer?.throughputClassMbps;
+  if (typeof offerClass === 'number' && Number.isFinite(offerClass) && offerClass > 0) {
+    return offerClass;
+  }
+  const reserved = session.allocation?.reservedThroughputMbps;
+  if (typeof reserved === 'number' && Number.isFinite(reserved) && reserved > 0) {
+    return reserved;
+  }
+  return undefined;
+}
+
+/**
+ * Issue #463 gate G6: egress verification is accepted only when the canonical destination
+ * verification proves the external destination is reachable through the provisioned path AND
+ * a real measured throughput meets the selected offer's throughput class. Reachability alone
+ * is not proof of the throughput class; a missing or below-class measurement fails closed.
+ * Returns the failure reason, or undefined when verification satisfies the offer.
+ */
+function egressVerificationFailure(
+  session: ProvisioningSession,
+  verification: VerificationResult,
+  fallbackReason: string,
+): string | undefined {
+  if (!verification.verified || !verification.egressVerified) {
+    return verification.failureReason ?? fallbackReason;
+  }
+  const requiredMbps = requiredEgressThroughputMbps(session);
+  if (requiredMbps === undefined) {
+    return 'egress verification cannot be accepted: session has no persisted offer or allocation throughput class';
+  }
+  const measuredMbps = verification.measuredThroughputMbps;
+  if (typeof measuredMbps !== 'number' || !Number.isFinite(measuredMbps) || measuredMbps < 0) {
+    return `egress verification did not measure throughput; offer throughput class requires at least ${requiredMbps} Mbps`;
+  }
+  if (measuredMbps < requiredMbps) {
+    return `measured egress throughput ${measuredMbps} Mbps is below the offer throughput class of ${requiredMbps} Mbps`;
+  }
+  return undefined;
+}
+
 export class CapacityProvisioningService {
   private readonly deps: CapacityProvisioningDependencies;
   private readonly activeSessions = new Map<string, ProvisioningSession>();
@@ -850,8 +895,13 @@ export class CapacityProvisioningService {
       const verification = await this.deps.verifyEgress(tunnelResult.tunnelId, destinationPrefix);
       session.verificationResult = verification;
 
-      if (!verification.verified || !verification.egressVerified) {
-        throw new Error(verification.failureReason ?? 'verification failed');
+      const verificationFailure = egressVerificationFailure(
+        session,
+        verification,
+        'verification failed',
+      );
+      if (verificationFailure !== undefined) {
+        throw new Error(verificationFailure);
       }
       session.operationalProof = {
         tunnelId: tunnelResult.tunnelId,
@@ -2139,8 +2189,13 @@ export class CapacityProvisioningService {
       session.destinationPrefix,
     );
     session.verificationResult = verification;
-    if (!verification.verified || !verification.egressVerified) {
-      return failed(verification.failureReason ?? 'egress verification failed after recovery');
+    const verificationFailure = egressVerificationFailure(
+      session,
+      verification,
+      'egress verification failed after recovery',
+    );
+    if (verificationFailure !== undefined) {
+      return failed(verificationFailure);
     }
 
     try {
@@ -2459,8 +2514,13 @@ export class CapacityProvisioningService {
         session.destinationPrefix,
       );
       session.verificationResult = verification;
-      if (!verification.verified || !verification.egressVerified) {
-        throw new Error(verification.failureReason ?? 'egress verification failed');
+      const verificationFailure = egressVerificationFailure(
+        session,
+        verification,
+        'egress verification failed',
+      );
+      if (verificationFailure !== undefined) {
+        throw new Error(verificationFailure);
       }
       // Account the restart gap from the durable ledger baseline exactly once, then resume.
       await this.recordUsageSample(session);

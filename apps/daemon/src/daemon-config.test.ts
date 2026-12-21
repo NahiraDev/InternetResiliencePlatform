@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DaemonConfigError,
+  resolveCapacityDestinationTransferBytes,
   resolveControlSocketMode,
   resolveControlSocketPath,
   resolveRuntimeMode,
@@ -73,6 +74,30 @@ describe('resolveStateDirectory / resolveControlSocketPath', () => {
   it('is off under test unless a directory is named', () => {
     expect(resolveStateDirectory({ VITEST: 'true' }, { uid: 0 })).toBeUndefined();
     expect(resolveControlSocketPath({ VITEST: 'true' }, { uid: 0 })).toBeUndefined();
+  });
+});
+
+describe('resolveCapacityDestinationTransferBytes', () => {
+  it('is unset unless explicitly configured', () => {
+    expect(resolveCapacityDestinationTransferBytes({})).toBeUndefined();
+    expect(resolveCapacityDestinationTransferBytes({ IRP_CAPACITY_DESTINATION_TRANSFER_BYTES: '  ' })).toBeUndefined();
+  });
+  it('accepts 0 and bounded positive integers', () => {
+    expect(
+      resolveCapacityDestinationTransferBytes({ IRP_CAPACITY_DESTINATION_TRANSFER_BYTES: '0' }),
+    ).toBe(0);
+    expect(
+      resolveCapacityDestinationTransferBytes({ IRP_CAPACITY_DESTINATION_TRANSFER_BYTES: '1048576' }),
+    ).toBe(1_048_576);
+  });
+  it('rejects malformed, negative and oversized values', () => {
+    for (const raw of ['-1', '1.5', '1e6', '16MiB', String(16 * 1024 * 1024 + 1)]) {
+      expect(() =>
+        resolveCapacityDestinationTransferBytes({
+          IRP_CAPACITY_DESTINATION_TRANSFER_BYTES: raw,
+        }),
+      ).toThrow(DaemonConfigError);
+    }
   });
 });
 
