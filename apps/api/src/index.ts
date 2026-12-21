@@ -89,6 +89,7 @@ import {
   type ObservationProvider,
 } from '@irp/resilience-runtime';
 import { registerIntentRoutes } from './intent-api.js';
+import { registerCapacityRoutes } from './capacity-api.js';
 import { registerSubscriptionRoutes } from './subscription-api.js';
 import { registerTenancyRoutes } from './tenancy/routes.js';
 import { sharedRateLimitPreHandler } from './security/rate-limit.js';
@@ -1020,7 +1021,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
   const runtimeResponse = <T>(request: FastifyRequest, data: T) =>
     runtimeEnvelope(data, request.headers['x-correlation-id']?.toString() ?? request.id);
 
-  registerIntentRoutes(app, {
+  const intentStore = registerIntentRoutes(app, {
     ...(process.env.DATABASE_URL ? { database: db } : {}),
     onActivated: async (intent) => {
       const result = await resilienceRuntime.runIntent(intent, {
@@ -1041,6 +1042,14 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
         }),
       );
     },
+  });
+
+  // Tenant-facing capacity provisioning (issue #463, gate G8): one-click
+  // create + activate through the canonical intent path, delegating the
+  // privileged provisioning mutation to the daemon over the control socket.
+  registerCapacityRoutes(app, {
+    store: intentStore.store as import('./intent-api.js').IntentApiStore,
+    sql: process.env.DATABASE_URL ? createSqlClient(process.env.DATABASE_URL) : undefined,
   });
 
   // The legacy /autopilot API remains a compatibility surface, but it must not
