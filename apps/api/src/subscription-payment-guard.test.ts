@@ -12,6 +12,7 @@ import { resolveRemoteClientKeys } from './remote-client-api.js';
 import { createPostgresRemoteClientStore } from './remote-client-store.js';
 import { createPostgresDeviceCommandStore } from './device-command-store.js';
 import { createPostgresDeviceTelemetryStore } from './device-telemetry-store.js';
+import { createPostgresDevicePolicyStore } from './device-policy-store.js';
 
 /**
  * Regression tests for issue #412: the `test` payment provider must be rejected
@@ -70,6 +71,7 @@ maybe('subscription payment provider guard (real database)', () => {
       settings: createPostgresSettingsStore(sql),
       deviceCommandStore: createPostgresDeviceCommandStore(sql),
       deviceTelemetryStore: createPostgresDeviceTelemetryStore(sql),
+      devicePolicyStore: createPostgresDevicePolicyStore(sql),
     });
     return { repos, mailer, app, sql, restore: () => (process.env = origEnv) };
   };
@@ -180,12 +182,12 @@ maybe('subscription payment provider guard (real database)', () => {
     const e = await instance({ NODE_ENV: 'development' });
     try {
       // Earlier tests in this file already consumed the per-IP auth rate-limit budget.
-      await e.sql.query(`DELETE FROM "RateLimitBucket"`);
+      await e.sql.query(`DELETE FROM \"RateLimitBucket\"`);
       const token = await registerAndVerifyUser(e, `renew-${randomUUID()}@example.com`);
       const auth = { authorization: `Bearer ${token}` };
       const plan = { slug: `renew-plan-${randomUUID().slice(0, 8)}`, durationDays: 30 };
       await e.sql.query(
-        `INSERT INTO "SubscriptionPlan" ("slug","name","priceUsd","durationDays","maxDevices","features") VALUES ($1,'Renewal test',500,$2,1,$3)`,
+        `INSERT INTO \"SubscriptionPlan\" (\"slug\",\"name\",\"priceUsd\",\"durationDays\",\"maxDevices\",\"features\") VALUES ($1,'Renewal test',500,$2,1,$3)`,
         [plan.slug, plan.durationDays, JSON.stringify({ remote_access: true })],
       );
       const durationMs = Number(plan.durationDays) * 86_400_000;
@@ -209,14 +211,14 @@ maybe('subscription payment provider guard (real database)', () => {
       const read = async () =>
         (
           await e.sql.query(
-            `SELECT "startedAt" AT TIME ZONE 'UTC' AS "startedAt", "expiresAt" AT TIME ZONE 'UTC' AS "expiresAt", "renewedAt" FROM "Subscription" WHERE "id" = $1`,
+            `SELECT \"startedAt\" AT TIME ZONE 'UTC' AS \"startedAt\", \"expiresAt\" AT TIME ZONE 'UTC' AS \"expiresAt\", \"renewedAt\" FROM \"Subscription\" WHERE \"id\" = $1`,
             [subscriptionId],
           )
         )[0]!;
       const before = await read();
       const beforeExpiry = new Date(before.expiresAt as string).getTime();
       const entBefore = await e.sql.query(
-        `SELECT "expiresAt" AT TIME ZONE 'UTC' AS "expiresAt" FROM "Entitlement" WHERE "subscriptionId" = $1 AND "status" = 'ACTIVE'`,
+        `SELECT \"expiresAt\" AT TIME ZONE 'UTC' AS \"expiresAt\" FROM \"Entitlement\" WHERE \"subscriptionId\" = $1 AND \"status\" = 'ACTIVE'`,
         [subscriptionId],
       );
 
@@ -243,7 +245,7 @@ maybe('subscription payment provider guard (real database)', () => {
       );
       expect(after.renewedAt).not.toBeNull();
       const entAfter = await e.sql.query(
-        `SELECT "expiresAt" AT TIME ZONE 'UTC' AS "expiresAt" FROM "Entitlement" WHERE "subscriptionId" = $1 AND "status" = 'ACTIVE'`,
+        `SELECT \"expiresAt\" AT TIME ZONE 'UTC' AS \"expiresAt\" FROM \"Entitlement\" WHERE \"subscriptionId\" = $1 AND \"status\" = 'ACTIVE'`,
         [subscriptionId],
       );
       expect(entAfter.length).toBe(entBefore.length);
