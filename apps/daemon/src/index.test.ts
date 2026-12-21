@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, afterEach, vi } from 'vitest';
@@ -921,6 +921,72 @@ describe('RuntimeDaemonHost capacity control', () => {
     } finally {
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('persists capacity events to capacity-audit.jsonl via FileCapacityAuditLog (issue #463 gate G10)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-capacity-audit-host-'));
+    process.env.IRP_STATE_DIR = dir;
+    try {
+      const host = createRuntimeDaemonHost();
+      expect(host.stateDirectory).toBe(dir);
+      expect((host as unknown as { capacityAuditLog: unknown }).capacityAuditLog).toBeDefined();
+
+      host.lifecycle = 'running';
+      (host as unknown as { authorization: HostAuthorization }).authorization = {
+        ...host.authorization,
+        effectiveMode: 'live',
+        liveActive: true,
+      };
+
+      const service = host.capacityIntegration.service;
+      vi.spyOn(service, 'getSession').mockResolvedValue(undefined);
+      vi.spyOn(host.runtime, 'provisionCapacity').mockResolvedValue({
+        outcome: 'provisioned',
+        sessionId: 'prov-1',
+      });
+
+      const port = host.controlPort();
+      const result = await port.capacityProvision({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+      });
+
+      expect(result).toMatchObject({ outcome: 'provisioned', sessionId: 'prov-1' });
+
+      // The durable audit file must exist and contain the curated event record.
+      const auditFile = join(dir, 'capacity-audit.jsonl');
+      expect(existsSync(auditFile)).toBe(true);
+      const content = readFileSync(auditFile, 'utf8').trim();
+      const lines = content.split('\n').filter((line) => line.trim().length > 0);
+      expect(lines.length).toBeGreaterThan(0);
+
+      const lastLine = lines[lines.length - 1];
+      expect(lastLine).toBeDefined();
+      const lastRecord = JSON.parse(lastLine!);
+      expect(lastRecord.event).toBe('daemon.capacity-provision');
+      expect(lastRecord.payload).toMatchObject({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        outcome: 'provisioned',
+        sessionId: 'prov-1',
+      });
+
+      // No secrets, credentials, or tunnel configuration in the audit record.
+      const serialized = JSON.stringify(lastRecord);
+      expect(serialized).not.toContain('secret');
+      expect(serialized).not.toContain('credential');
+      expect(serialized).not.toContain('token');
+      expect(serialized).not.toContain('fencing');
+      expect(serialized).not.toContain('tunnelConfig');
+
+      // The audit file is owner-only (0600).
+      expect(statSync(auditFile).mode & 0o777).toBe(0o600);
+    } finally {
+      delete process.env.IRP_STATE_DIR;
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
