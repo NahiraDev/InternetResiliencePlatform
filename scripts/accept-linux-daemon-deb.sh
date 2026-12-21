@@ -599,17 +599,20 @@ gateway_acceptance() {
   echo '== gateway: systemd credential delivery on this machine'
   install -d -m 0700 /etc/credstore
   printf 'probe\n' >/etc/credstore/irp-acceptance-probe; chmod 0600 /etc/credstore/irp-acceptance-probe
-  cat >/run/irp-credential-probe.sh <<'PROBE'
+  # /run is noexec on some hardened images (e.g. Debian 13 cloud), so the probe
+  # executable lives on the root filesystem; the unit file itself may stay in /run.
+  install -d -m 0755 /usr/local/lib/irp-acceptance
+  cat >/usr/local/lib/irp-acceptance/credential-probe.sh <<'PROBE'
 #!/bin/sh
 test "$(cat "$CREDENTIALS_DIRECTORY/irp-acceptance-probe")" = probe
 PROBE
-  chmod 0755 /run/irp-credential-probe.sh
+  chmod 0755 /usr/local/lib/irp-acceptance/credential-probe.sh
   cat >/run/systemd/system/irp-credential-probe.service <<'UNIT'
 [Service]
 Type=oneshot
 User=irp
 ImportCredential=irp-acceptance-probe
-ExecStart=/run/irp-credential-probe.sh
+ExecStart=/usr/local/lib/irp-acceptance/credential-probe.sh
 UNIT
   systemctl daemon-reload
   if systemctl start irp-credential-probe.service 2>/dev/null; then
@@ -637,7 +640,8 @@ DROPIN
     rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service
     fail 'this machine cannot deliver systemd credentials to a service (environment limitation, independent of irp-daemon)'
   fi
-  rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service /run/irp-credential-probe.sh
+  rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service /usr/local/lib/irp-acceptance/credential-probe.sh
+  rmdir /usr/local/lib/irp-acceptance 2>/dev/null || true
   systemctl daemon-reload
 
   cp "$ENV_FILE" "$env_backup"
