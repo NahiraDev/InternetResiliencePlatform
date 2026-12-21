@@ -1,5 +1,6 @@
 import { ConnectivityManager, type ConnectivitySource } from '@irp/connectivity';
 import type { GatewayProbeEvidence } from '@irp/gateway-registry';
+import type { GatewayUsageLedger } from './gateway/gateway-usage-metering.js';
 import type { TunnelConfiguration } from '@irp/tunnel';
 import {
   RoutingEngine,
@@ -145,6 +146,8 @@ export interface CanonicalGatewayApplyResult {
 export interface CanonicalGatewaySelectionPlane {
   readonly configured: boolean;
   readonly currentGatewayId: string | undefined;
+  /** The plane's single durable usage ledger, when metering is configured. */
+  readonly usageLedger?: GatewayUsageLedger | undefined;
   readonly gateways: () => readonly unknown[];
   synchronize(): Promise<void>;
   evaluate(): Promise<CanonicalGatewaySelectionDecision>;

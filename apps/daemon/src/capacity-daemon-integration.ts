@@ -540,6 +540,12 @@ export interface CapacityDaemonIntegration {
   readonly service: CapacityProvisioningService;
   /** The entitlement store (for test/setup: insert plan-issued entitlements). */
   readonly entitlementStore: EntitlementStore;
+  /**
+   * The single durable usage ledger backing capacity accounting: the gateway selection
+   * plane's metering ledger when one is configured, otherwise a state-directory-backed
+   * ledger. Never a second writer on the same file.
+   */
+  readonly usageLedger: GatewayUsageLedger | undefined;
   /** The acquisition adapters map (for test/setup: register acquisition adapters). */
   readonly adapters: Map<string, AcquisitionAdapter>;
   /** The shared-infrastructure acquisition adapter, if registry/fleetManager were provided. */
@@ -602,10 +608,7 @@ export function createCapacityDaemonIntegration(
     fleetManager,
     mutationBoundary,
     requireDurableStores = false,
-    // gatewaySelection is accepted for future gateway lifecycle integration but is not
-    // yet wired into the capacity service flow. Acquisition uses authorizedGatewayIds
-    // via SharedInfrastructureAdapter when registry/fleetManager are provided.
-    gatewaySelection: _gatewaySelection,
+    gatewaySelection,
   } = config;
 
   // Persistence boundary: with a state directory, capacity state is durable and survives a
@@ -684,11 +687,13 @@ export function createCapacityDaemonIntegration(
     adapters.set(sharedInfrastructureAdapter.adapterId, sharedInfrastructureAdapter);
   }
 
-  // Wire stateDirectory to FileGatewayUsageLedger for durable usage accounting.
-  // The usage ledger is independent of the capacity stores above; all four are file-backed
-  // when a state directory is configured.
-  let usageLedger: GatewayUsageLedger | undefined;
-  if (stateDirectory) {
+  // Wire durable usage accounting. When the gateway selection plane already owns the
+  // metering ledger (the same gateway-usage.json), reuse that exact instance: a second
+  // FileGatewayUsageLedger on the same file would be a competing read-modify-write author
+  // and could lose concurrent updates. Only when the plane has no ledger do we open one
+  // from stateDirectory.
+  let usageLedger: GatewayUsageLedger | undefined = gatewaySelection?.usageLedger;
+  if (!usageLedger && stateDirectory) {
     try {
       usageLedger = new FileGatewayUsageLedger(join(stateDirectory, 'gateway-usage.json'));
     } catch (error) {
@@ -815,17 +820,17 @@ export function createCapacityDaemonIntegration(
       }
       // A gateway-selection-owned tunnel is a different authority. Never adopt or share it for
       // capacity metering just because it happens to use the same interface.
-      if (_gatewaySelection?.currentGatewayId) {
+      if (gatewaySelection?.currentGatewayId) {
         let gatewayInterface: string | undefined;
         try {
-          const inspection = await _gatewaySelection.inspect?.();
+          const inspection = await gatewaySelection.inspect?.();
           gatewayInterface = inspection?.record?.interfaceName;
         } catch {
           gatewayInterface = undefined;
         }
         if (gatewayInterface === undefined || gatewayInterface === expectedInterfaceName) {
           throw new Error(
-            `capacity tunnel recovery conflicts with gateway selection ownership (gateway ${_gatewaySelection.currentGatewayId}, interface ${gatewayInterface ?? 'unknown'})`,
+            `capacity tunnel recovery conflicts with gateway selection ownership (gateway ${gatewaySelection.currentGatewayId}, interface ${gatewayInterface ?? 'unknown'})`,
           );
         }
       }
@@ -1106,6 +1111,7 @@ export function createCapacityDaemonIntegration(
   return {
     service,
     entitlementStore,
+    usageLedger,
     adapters,
     sharedInfrastructureAdapter,
     adapter,
