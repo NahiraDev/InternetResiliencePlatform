@@ -55,6 +55,7 @@ export interface ControlPort {
   capacityRelease(sessionId: string): Promise<unknown>;
   capacityRollback(sessionId: string): Promise<unknown>;
   capacityRecover(): Promise<unknown>;
+  capacityReplace(sessionId: string): Promise<unknown>;
 }
 
 export interface GatewayOperationResult {
@@ -404,6 +405,12 @@ export class ControlServer {
             res,
             200,
             await this.port.capacityRollback(sessionIdRequest(await readJson(req)).sessionId),
+          );
+        case 'POST /v1/capacity/replace':
+          return send(
+            res,
+            200,
+            await this.port.capacityReplace(sessionIdRequest(await readJson(req)).sessionId),
           );
         case 'POST /v1/capacity/recovery': {
           emptyRequest(await readJson(req));

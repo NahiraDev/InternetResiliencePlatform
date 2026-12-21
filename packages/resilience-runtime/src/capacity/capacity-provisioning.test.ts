@@ -7,6 +7,7 @@ import {
   InMemoryUsageLedgerStore,
   estimateProvisioningBytes,
   usageLedgerEntryFromCounterSnapshots,
+  type CapacityEndCode,
   type CapacityProvisioningDependencies,
   type ProvisioningRequest,
   type ProvisioningSession,
@@ -1761,5 +1762,372 @@ describe('CapacityProvisioningService operator lifecycle', () => {
       failures: [],
     });
     expect(await service.verifyRollback('idempotent-rollback')).toBe(true);
+  });
+});
+
+/**
+ * Capacity-end detection and the fail-closed release-and-replace decision (issue #463, gate G7).
+ *
+ * These tests use in-memory doubles and a scripted counter reader; they prove the decision logic
+ * and the canonical release/re-acquire path only. They are NOT real-provider or real-egress
+ * evidence — no real capacity source, tunnel or external destination is involved.
+ */
+describe('CapacityProvisioningService capacity-end detection and automatic replacement', () => {
+  const BASE_TIME = '2026-12-20T00:00:00.000Z';
+  const DAY = 86_400_000;
+  // 10 Mbps over 7 days is the conservative reservation estimate the admission checks reserve.
+  const ESTIMATE_BYTES = estimateProvisioningBytes({
+    tenantId: 'tenant-1',
+    planId: 'plan-1',
+    targetThroughputMbps: 10,
+    durationDays: 7,
+  });
+
+  type EndInternals = {
+    detectCapacityEnd(
+      session: ProvisioningSession,
+    ): Promise<{ code: CapacityEndCode; reason: string } | undefined>;
+  };
+
+  const freshOffer = (now: number, offerId: string) => ({
+    offerId,
+    providerId: 'provider-1',
+    region: 'us',
+    model: 'shared-infrastructure',
+    protocols: ['wireguard'],
+    throughputClassMbps: 10,
+    quotaBytes: 0,
+    expiresAt: new Date(now + DAY).toISOString(),
+    termsRef: 'terms-1',
+    trust: 0.9,
+    failureDomain: 'domain-1',
+    entitlementScope: 'bandwidth.mbps.10.region.us',
+    validatedAt: new Date(now).toISOString(),
+    providerMetadata: {},
+  });
+
+  function makeHarness(
+    options: {
+      quotaBytes?: number;
+      usedBytes?: number;
+      entitlementStatus?: 'active' | 'exhausted' | 'expired' | 'revoked';
+      counterReads?: UsageCounterSnapshot[];
+    } = {},
+  ) {
+    // Relative to the current clock: under fake timers (the metering test sets the system time
+    // before building the harness) this is BASE_TIME; otherwise it is the real now, so offers and
+    // entitlements are never born expired.
+    const now = Date.now();
+    // Reference-based stores so a test can drive the exact capacity-end state the service reads.
+    const entitlement = {
+      entitlementId: 'ent-1',
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      scope: 'bandwidth.mbps.10.region.us',
+      quotaBytes: options.quotaBytes ?? ESTIMATE_BYTES * 10,
+      usedBytes: options.usedBytes ?? 0,
+      expiresAt: new Date(now + 30 * DAY).toISOString(),
+      renewal: { autoRenew: false },
+      status: options.entitlementStatus ?? ('active' as const),
+    };
+    const entitlements = new Map<string, Record<string, unknown>>([['ent-1', entitlement]]);
+    const allocations = new Map<string, Record<string, unknown>>();
+    const sessions = new Map<string, ProvisioningSession>();
+    const counterReads = options.counterReads;
+    let readIndex = 0;
+
+    const adapters = new Map<string, AcquisitionAdapter>([
+      [
+        'shared-infrastructure',
+        {
+          adapterId: 'shared-infrastructure',
+          model: 'shared-infrastructure',
+          acquire: async () => ({
+            acquisitionId: 'acq-1',
+            providerResourceId: 'gateway-1',
+            credentialsRef: 'cred-1',
+            tunnelConfig: {
+              protocol: 'wireguard',
+              localEndpoint: { host: '10.0.0.1', port: 51820, family: 'ipv4' },
+              remoteEndpoint: { host: '198.51.100.10', port: 51820, family: 'ipv4' },
+              parameters: {
+                gatewayId: 'gateway-1',
+                offerId: 'offer-1',
+                credentialRef: 'cred-1',
+                interfaceName: 'wg-test',
+              },
+            },
+            acquiredAt: new Date(now).toISOString(),
+            providerMetadata: {},
+          }),
+          release: async () => ({ released: true, releasedAt: new Date(now + 1000).toISOString() }),
+          discoverOffers: async () => [freshOffer(now, 'offer-1')],
+          verify: async () => ({
+            verified: true,
+            egressVerified: true,
+            verifiedAt: new Date(now).toISOString(),
+          }),
+        } as unknown as AcquisitionAdapter,
+      ],
+    ]);
+
+    const deps = {
+      entitlementStore: {
+        get: async (id: string) => entitlements.get(id),
+        getByTenantAndScope: async (tenantId: string, scope: string) => {
+          for (const e of entitlements.values())
+            if (e.tenantId === tenantId && e.scope === scope) return e;
+          return undefined;
+        },
+        put: async (e: Record<string, unknown>) => {
+          entitlements.set(String(e.entitlementId), e);
+        },
+        updateUsage: async (id: string, bytes: number) => {
+          const e = entitlements.get(id);
+          if (!e) return;
+          e.usedBytes = Number(e.usedBytes) + bytes;
+          if (Number(e.quotaBytes) > 0 && Number(e.usedBytes) >= Number(e.quotaBytes))
+            e.status = 'exhausted';
+        },
+        reconcileUsage: async (id: string, _allocationId: string, total: number) => {
+          const e = entitlements.get(id);
+          if (!e) return;
+          e.usedBytes = total;
+          if (Number(e.quotaBytes) > 0 && Number(e.usedBytes) >= Number(e.quotaBytes))
+            e.status = 'exhausted';
+        },
+      },
+      allocationStore: {
+        get: async (id: string) => allocations.get(id),
+        put: async (a: Record<string, unknown>) => {
+          allocations.set(String(a.allocationId), a);
+        },
+        release: async (id: string) => {
+          const a = allocations.get(id);
+          if (a) a.status = 'released';
+        },
+      },
+      usageLedgerStore: {
+        append: async () => undefined,
+        getByAllocation: async () => [],
+        getTotalUsage: async () => ({ bytesIn: 0, bytesOut: 0 }),
+      },
+      sessionStore: {
+        get: async (id: string) => sessions.get(id),
+        put: async (s: ProvisioningSession) => {
+          sessions.set(s.sessionId, s);
+        },
+        findByTenantAndPlan: async (tenantId: string, planId: string) => {
+          for (const s of sessions.values())
+            if (s.tenantId === tenantId && s.planId === planId) return s;
+          return undefined;
+        },
+        findAllByTenantAndPlan: async (tenantId: string, planId: string) =>
+          [...sessions.values()].filter((s) => s.tenantId === tenantId && s.planId === planId),
+        findByCorrelationId: async (correlationId: string) => {
+          for (const s of sessions.values()) if (s.correlationId === correlationId) return s;
+          return undefined;
+        },
+        list: async () => [...sessions.values()],
+      },
+      adapters,
+      establishTunnel: async () => ({ success: true, tunnelId: 'tunnel-1', interfaceName: 'wg-test' }),
+      installRoute: async () => true,
+      rollbackRoute: async () => true,
+      teardownTunnel: async () => true,
+      verifyEgress: async () => ({
+        verified: true,
+        egressVerified: true,
+        verifiedAt: new Date(now + 1000).toISOString(),
+      }),
+      usageCounterReader: {
+        read: async () => {
+          if (counterReads) {
+            const snapshot = counterReads[Math.min(readIndex, counterReads.length - 1)]!;
+            readIndex += 1;
+            return snapshot;
+          }
+          readIndex += 1;
+          return {
+            bytesIn: 1000,
+            bytesOut: 2000,
+            measuredAt: new Date().toISOString(),
+            source: 'tunnel-counter' as const,
+          };
+        },
+      },
+      getDecisionEpoch: () => 1,
+      generateFencingToken: () => 'fence-1',
+    } as unknown as CapacityProvisioningDependencies;
+
+    const service = new CapacityProvisioningService(deps);
+    return {
+      service,
+      entitlement,
+      entitlements,
+      allocations,
+      sessions,
+      internals: service as unknown as EndInternals,
+    };
+  }
+
+  const request = (correlationId: string): ProvisioningRequest => ({
+    tenantId: 'tenant-1',
+    planId: 'plan-1',
+    targetThroughputMbps: 10,
+    durationDays: 7,
+    region: 'us',
+    destinationPrefix: '198.51.100.0/24',
+    correlationId,
+  });
+
+  it('detects each genuine capacity end and leaves a healthy session untouched', async () => {
+    const h = makeHarness();
+    const session = {
+      sessionId: 's1',
+      tenantId: 'tenant-1',
+      planId: 'plan-1',
+      state: 'ACTIVE',
+      entitlement: { entitlementId: 'ent-1' },
+      allocation: { allocationId: 'alloc-1', expiresAt: new Date(Date.now() + DAY).toISOString() },
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME,
+      decisionEpoch: 1,
+      correlationId: 'c1',
+    } as unknown as ProvisioningSession;
+
+    expect(await h.internals.detectCapacityEnd(session)).toBeUndefined();
+
+    h.entitlement.status = 'revoked';
+    expect((await h.internals.detectCapacityEnd(session))?.code).toBe('entitlement-revoked');
+
+    h.entitlement.status = 'expired';
+    expect((await h.internals.detectCapacityEnd(session))?.code).toBe('entitlement-expired');
+
+    h.entitlement.status = 'active';
+    h.entitlement.usedBytes = h.entitlement.quotaBytes;
+    expect((await h.internals.detectCapacityEnd(session))?.code).toBe('quota-exhausted');
+
+    h.entitlement.usedBytes = 0;
+    (session.allocation as { expiresAt: string }).expiresAt = new Date(
+      Date.now() - 1000,
+    ).toISOString();
+    expect((await h.internals.detectCapacityEnd(session))?.code).toBe('allocation-expired');
+  });
+
+  it('replaceCapacity refuses to tear down a healthy session', async () => {
+    const h = makeHarness();
+    const session = await h.service.provisionAndWait(request('corr-healthy'), 5_000);
+    expect(session.state).toBe('ACTIVE');
+    await expect(h.service.replaceCapacity(session.sessionId)).rejects.toThrow(
+      /no genuine capacity end/,
+    );
+    expect(h.sessions.get(session.sessionId)?.state).toBe('ACTIVE');
+  });
+
+  it('replaceCapacity tears down an exhausted-quota session and does not replace it', async () => {
+    const h = makeHarness();
+    const session = await h.service.provisionAndWait(request('corr-exhausted'), 5_000);
+    // Drive the entitlement to exhaustion the way real metering would.
+    h.entitlement.status = 'active';
+    h.entitlement.usedBytes = h.entitlement.quotaBytes;
+
+    const report = await h.service.replaceCapacity(session.sessionId);
+
+    expect(report.breach).toBe('quota-exhausted');
+    expect(report.replaced).toBe(false);
+    expect(report.replacementNote).toMatch(/exhausted|quota/i);
+    // The ended session is verified-torn-down to a terminal state with the marker preserved.
+    expect(h.sessions.get(session.sessionId)?.state).toBe('FAILED');
+    expect(h.sessions.get(session.sessionId)?.capacityEnd?.code).toBe('quota-exhausted');
+    expect(h.sessions.get(session.sessionId)?.rollbackResult?.success).toBe(true);
+  });
+
+  it('replaceCapacity tears down a revoked-entitlement session and does not replace it', async () => {
+    const h = makeHarness();
+    const session = await h.service.provisionAndWait(request('corr-revoked'), 5_000);
+    h.entitlement.status = 'revoked';
+
+    const report = await h.service.replaceCapacity(session.sessionId);
+
+    expect(report.breach).toBe('entitlement-revoked');
+    expect(report.replaced).toBe(false);
+    expect(h.sessions.get(session.sessionId)?.state).toBe('FAILED');
+  });
+
+  it('replaceCapacity tears down an allocation-expired session and re-acquires a replacement', async () => {
+    const h = makeHarness();
+    const session = await h.service.provisionAndWait(request('corr-alloc-expired'), 5_000);
+    // The allocation TTL elapsed while the entitlement is still active with quota.
+    const alloc = h.allocations.get(session.allocation!.allocationId)!;
+    alloc.expiresAt = new Date(Date.now() - 1000).toISOString();
+
+    const report = await h.service.replaceCapacity(session.sessionId);
+
+    expect(report.breach).toBe('allocation-expired');
+    expect(report.replaced).toBe(true);
+    expect(report.replacementSessionId).toBeDefined();
+    expect(h.sessions.get(session.sessionId)?.state).toBe('FAILED');
+    const replacement = h.sessions.get(report.replacementSessionId!);
+    expect(replacement?.state).toBe('ACTIVE');
+    expect(replacement?.tenantId).toBe('tenant-1');
+    expect(replacement?.planId).toBe('plan-1');
+    expect(replacement?.correlationId).toMatch(/^repl-/);
+    // The replacement re-used the persisted intent, not fabricated parameters.
+    expect(replacement?.request?.destinationPrefix).toBe('198.51.100.0/24');
+  });
+
+  it('replaceCapacity refuses to fabricate a request for a session with no persisted intent', async () => {
+    const h = makeHarness();
+    const session = await h.service.provisionAndWait(request('corr-no-intent'), 5_000);
+    // Simulate a legacy session persisted before the intent field existed.
+    const stored = h.sessions.get(session.sessionId)!;
+    delete (stored as { request?: ProvisioningRequest }).request;
+    h.entitlement.status = 'active';
+    h.entitlement.usedBytes = h.entitlement.quotaBytes; // quota-exhausted end
+
+    const report = await h.service.replaceCapacity(session.sessionId);
+
+    expect(report.replaced).toBe(false);
+    expect(report.replacementNote).toMatch(/no persisted provisioning intent/i);
+    expect(h.sessions.get(session.sessionId)?.state).toBe('FAILED');
+  });
+
+  it('a live metering sample that exhausts the quota fails closed and releases the session', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(BASE_TIME));
+    const quota = ESTIMATE_BYTES * 2;
+    const baseline: UsageCounterSnapshot = {
+      bytesIn: 1000,
+      bytesOut: 2000,
+      measuredAt: BASE_TIME,
+      source: 'tunnel-counter',
+    };
+    const exhaustingSample: UsageCounterSnapshot = {
+      bytesIn: 1000 + quota,
+      bytesOut: 2000,
+      measuredAt: new Date(Date.parse(BASE_TIME) + 60_000).toISOString(),
+      source: 'tunnel-counter',
+    };
+    const h = makeHarness({ quotaBytes: quota, counterReads: [baseline, exhaustingSample] });
+    const session = await h.service.provisionAndWait(request('corr-live-exhaust'), 5_000);
+    expect(session.state).toBe('ACTIVE');
+
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      // Let the detached capacity-end chain (detect -> track -> teardown) settle.
+      for (let i = 0; i < 200; i += 1) {
+        await vi.advanceTimersByTimeAsync(0);
+        if (h.sessions.get(session.sessionId)?.state === 'FAILED') break;
+      }
+      const stored = h.sessions.get(session.sessionId);
+      expect(stored?.state).toBe('FAILED');
+      expect(stored?.capacityEnd?.code).toBe('quota-exhausted');
+      // An exhausted entitlement cannot back a replacement, so no second session exists.
+      const active = [...h.sessions.values()].filter((s) => s.state === 'ACTIVE');
+      expect(active).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

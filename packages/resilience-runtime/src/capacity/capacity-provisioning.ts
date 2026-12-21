@@ -242,6 +242,44 @@ export interface ProvisioningSession {
   failureReason?: string;
   decisionEpoch: number;
   correlationId: string;
+  /**
+   * The original provisioning intent that created this session. Persisted so an automatic
+   * capacity-end replacement can re-acquire the exact same tenant/plan/throughput/duration/
+   * destination instead of fabricating request parameters. Absent on sessions persisted before
+   * this field existed; replacement fails closed rather than guessing for those.
+   */
+  request?: ProvisioningRequest;
+  /**
+   * Set when metering or recovery observed that this session's capacity genuinely ended (the
+   * entitlement was revoked/expired/exhausted or the allocation expired). It is the durable
+   * trigger for the fail-closed release-and-replace decision; merely stale evidence never sets
+   * it. Mirrors the gateway plane's capacityBreach semantics.
+   */
+  capacityEnd?: {
+    readonly code: CapacityEndCode;
+    readonly reason: string;
+    readonly detectedAt: string;
+  };
+}
+
+/** Why an active session's capacity genuinely ended and must be released/replaced. */
+export type CapacityEndCode =
+  | 'entitlement-revoked'
+  | 'entitlement-expired'
+  | 'quota-exhausted'
+  | 'allocation-expired';
+
+/** Outcome of one capacity-end release-and-replace decision. */
+export interface CapacityReplacementReport {
+  readonly sessionId: string;
+  readonly breach: CapacityEndCode;
+  readonly reason: string;
+  /** True when the ended session was released and a replacement session was provisioned. */
+  readonly replaced: boolean;
+  /** The replacement session, when one was provisioned. */
+  readonly replacementSessionId?: string;
+  /** Why replacement was not attempted or not possible, when it did not happen. */
+  readonly replacementNote?: string;
 }
 
 export interface ProvisioningRequest {
@@ -415,6 +453,13 @@ export class CapacityProvisioningService {
    * winner's last-write-wins persistence.
    */
   private readonly sessionOperations = new Map<string, string>();
+  /**
+   * In-flight capacity-end release-and-replace decisions, keyed by session id. The live
+   * metering loop triggers these as tracked operations that are deliberately NOT part of the
+   * usage sample's in-flight promise: {@link releaseExclusive} waits for in-flight samples, so
+   * nesting the response inside the sample that observed the breach would deadlock.
+   */
+  private readonly capacityEndResponses = new Map<string, Promise<CapacityReplacementReport>>();
   private recoveryInProgress = false;
 
   constructor(deps: CapacityProvisioningDependencies) {
@@ -496,6 +541,9 @@ export class CapacityProvisioningService {
         : {}),
       decisionEpoch: this.deps.getDecisionEpoch(),
       correlationId,
+      // Persist the intent so an automatic capacity-end replacement re-acquires the exact same
+      // tenant/plan/throughput/duration/destination instead of fabricating parameters.
+      request: { ...request, correlationId },
     };
     await this.deps.sessionStore.put(session);
     this.activeSessions.set(session.sessionId, session);
@@ -648,6 +696,9 @@ export class CapacityProvisioningService {
       ...(request.destinationPrefix !== undefined
         ? { destinationPrefix: request.destinationPrefix }
         : {}),
+      // Persist the intent so an automatic capacity-end replacement re-acquires the exact same
+      // tenant/plan/throughput/duration/destination instead of fabricating parameters.
+      request: { ...request, correlationId },
     };
 
     // Provisioning itself registers in the per-session serialization BEFORE the session is
@@ -1321,6 +1372,24 @@ export class CapacityProvisioningService {
             else this.usageBaselines.delete(sessionId);
           });
         this.usageInFlight.set(sessionId, sample);
+
+        // Capacity-end handling is deliberately chained OUTSIDE the in-flight sample promise:
+        // releaseExclusive waits for in-flight samples, so running the release inside this chain
+        // would deadlock on the very sample that observed the breach. This separate chain runs
+        // after the sample settles and usageInFlight is cleared, is tracked in
+        // capacityEndResponses (never lost, awaitable) and never crashes the metering loop.
+        void sample
+          .then(async () => {
+            if (this.usageStopped.has(sessionId)) return;
+            const current = (await this.deps.sessionStore.get(sessionId)) ?? session;
+            if (current.state !== 'ACTIVE') return;
+            const breach = await this.detectCapacityEnd(current);
+            if (breach) await this.trackCapacityEndResponse(current, breach);
+          })
+          .catch(() => {
+            // Detection failure leaves the session untouched; the next sample or a restart
+            // recovery retries. Never let it surface as an unhandled rejection.
+          });
       }, 60_000);
       timer.unref?.();
       this.usageTimers.set(sessionId, timer);
@@ -1504,6 +1573,328 @@ export class CapacityProvisioningService {
       return session.acquisitionResult.providerResourceId;
     }
     return session.offer?.providerId;
+  }
+
+  /**
+   * Why an ACTIVE/DEGRADED session's capacity genuinely ended, or undefined. Mirrors the
+   * gateway plane's `capacityBreach`: only what the issuer or provider has ended (entitlement
+   * revoked, expired or used up; the allocation TTL elapsed) is a capacity end. Merely stale
+   * evidence, a missing file or an unreadable counter is never treated as an end here — those
+   * are surfaced by the existing metering/recovery failure paths instead.
+   *
+   * The authoritative entitlement is re-read from the store, because its status and used bytes
+   * advance as real samples are recorded.
+   */
+  private async detectCapacityEnd(
+    session: ProvisioningSession,
+  ): Promise<{ code: CapacityEndCode; reason: string } | undefined> {
+    if (!session.entitlement) return undefined;
+    const now = Date.now();
+    const entitlement =
+      (await this.deps.entitlementStore.get(session.entitlement.entitlementId)) ??
+      session.entitlement;
+    if (entitlement.status === 'revoked')
+      return {
+        code: 'entitlement-revoked',
+        reason: `entitlement ${entitlement.entitlementId} was revoked`,
+      };
+    if (entitlement.status === 'expired' || !(new Date(entitlement.expiresAt).getTime() > now))
+      return {
+        code: 'entitlement-expired',
+        reason: `entitlement ${entitlement.entitlementId} has expired`,
+      };
+    if (
+      entitlement.status === 'exhausted' ||
+      (entitlement.quotaBytes > 0 && entitlement.usedBytes >= entitlement.quotaBytes)
+    )
+      return {
+        code: 'quota-exhausted',
+        reason: `entitlement ${entitlement.entitlementId} quota is exhausted (${entitlement.usedBytes}/${entitlement.quotaBytes} bytes)`,
+      };
+    // The allocation TTL elapsed. The entitlement may still be valid, so a replacement offer can
+    // still be admitted; this is the one capacity end where re-acquisition is possible.
+    if (session.allocation && !(new Date(session.allocation.expiresAt).getTime() > now))
+      return {
+        code: 'allocation-expired',
+        reason: `allocation ${session.allocation.allocationId} has expired`,
+      };
+    return undefined;
+  }
+
+  /**
+   * Executes the fail-closed capacity-end decision for one session: stop metering, persist the
+   * capacity-end marker, drain, then verified-tear-down the ended session (route, tunnel,
+   * provider allocation and usage accounting) and attempt an automatic replacement only when the
+   * teardown verified clean and replacement is unambiguously safe. The caller MUST hold the
+   * session operation lock (or be the recovery path, which serializes itself). Never throws:
+   * every path leaves a safe, user-visible state.
+   */
+  private async respondToCapacityEnd(
+    session: ProvisioningSession,
+    breach: { code: CapacityEndCode; reason: string },
+    allowAutomaticReplacement = true,
+  ): Promise<CapacityReplacementReport> {
+    const base = {
+      sessionId: session.sessionId,
+      breach: breach.code,
+      reason: breach.reason,
+      replaced: false,
+    };
+    try {
+      // Stop future samples and record why this session ended. The marker is durable so a
+      // restart recovers the same decision instead of silently resuming ended capacity.
+      this.stopUsageMetering(session.sessionId);
+      session.capacityEnd = {
+        code: breach.code,
+        reason: breach.reason,
+        detectedAt: new Date().toISOString(),
+      };
+      await this.transition(
+        session,
+        'DRAINING',
+        `capacity ended (${breach.code}): ${breach.reason}`,
+      );
+
+      // Full verified teardown in the correct order (route -> tunnel -> provider -> allocation ->
+      // usage close): traffic stops before any resource is released. A plain release would keep
+      // the tunnel/route alive, and re-acquiring on top of it would stack a second tunnel on the
+      // single-tunnel control plane. The session ends terminal with a persisted rollback result;
+      // the capacity-end marker stays visible.
+      const rollback = await this.rollbackProvisioningExclusive(session.sessionId);
+      const ended = (await this.deps.sessionStore.get(session.sessionId)) ?? session;
+      if (!rollback.success) {
+        // Teardown did not verify clean, so a tunnel/route/resource may remain. Re-acquiring now
+        // could stack onto it, so stop and surface the cleanup failures instead of replacing.
+        return {
+          ...base,
+          replacementNote: `capacity-end teardown did not verify clean (${rollback.failures.join(
+            '; ',
+          )}); replacement was not attempted`,
+        };
+      }
+
+      const replacement = await this.tryProvisionReplacement(
+        ended,
+        breach,
+        allowAutomaticReplacement,
+      );
+      return {
+        ...base,
+        replaced: replacement.replaced,
+        ...(replacement.replacementSessionId !== undefined
+          ? { replacementSessionId: replacement.replacementSessionId }
+          : {}),
+        ...(replacement.replacementNote !== undefined
+          ? { replacementNote: replacement.replacementNote }
+          : {}),
+      };
+    } catch (error) {
+      // Fail closed: the session is already DRAINING with the capacity-end marker. Surface the
+      // failure on the session instead of pretending the decision succeeded.
+      const reason = error instanceof Error ? error.message : String(error);
+      try {
+        const current = await this.deps.sessionStore.get(session.sessionId);
+        if (current && !isTerminalSessionState(current.state)) {
+          await this.transition(
+            current,
+            'DEGRADED',
+            `capacity-end response failed (${breach.code}): ${reason}`,
+          );
+        }
+      } catch {
+        // A persistence failure here is surfaced by the session store on the next read.
+      }
+      return { ...base, replacementNote: `capacity-end response failed: ${reason}` };
+    }
+  }
+
+  /**
+   * Attempts to re-acquire capacity for a released session. Replacement is only attempted when
+   * it is unambiguously safe: the original intent was persisted, the entitlement is still active
+   * and unexpired, and its remaining quota can back the replacement reservation. Revoked,
+   * expired or exhausted entitlements can never admit a replacement, so those release only.
+   * Any failure in the replacement provisioning is reported, never thrown.
+   */
+  private async tryProvisionReplacement(
+    session: ProvisioningSession,
+    breach: { code: CapacityEndCode; reason: string },
+    allowAutomaticReplacement: boolean,
+  ): Promise<{
+    replaced: boolean;
+    replacementSessionId?: string;
+    replacementNote?: string;
+  }> {
+    // Bound the automatic chain: a session that is itself an automatic replacement is released
+    // but never auto-replaced again. This keeps the autonomous path obviously bounded; an
+    // operator can still replace it explicitly via replaceCapacity().
+    if (!allowAutomaticReplacement && session.correlationId.startsWith('repl-'))
+      return {
+        replaced: false,
+        replacementNote:
+          'this session is already an automatic replacement; automatic replacement is bounded to one level, so it is released without a further replacement',
+      };
+    if (!session.request)
+      return {
+        replaced: false,
+        replacementNote:
+          'session has no persisted provisioning intent; a replacement would fabricate request parameters, so it is refused',
+      };
+    const request = session.request;
+    const entitlementId = session.entitlement?.entitlementId;
+    const entitlement = entitlementId
+      ? await this.deps.entitlementStore.get(entitlementId)
+      : undefined;
+    if (!entitlement)
+      return {
+        replaced: false,
+        replacementNote: 'no entitlement is available to back a replacement; the session is released',
+      };
+    if (entitlement.status !== 'active')
+      return {
+        replaced: false,
+        replacementNote: `entitlement is ${entitlement.status}; a replacement cannot be admitted, so the session is released`,
+      };
+    if (!(new Date(entitlement.expiresAt).getTime() > Date.now()))
+      return {
+        replaced: false,
+        replacementNote: 'entitlement has expired; a replacement cannot be admitted',
+      };
+    // The durable ledger is the accounting authority; mirror authorizeAndGetEntitlement's
+    // effective-usage computation so the feasibility check cannot race past running samples.
+    const meteredBytes = await this.deps.usageLedgerStore.getMeteredUsageForEntitlement?.(
+      entitlement.entitlementId,
+    );
+    const effectiveUsed = entitlement.usedBytes + (meteredBytes ?? 0);
+    let estimatedBytes: number;
+    try {
+      estimatedBytes = estimateProvisioningBytes(request);
+    } catch (error) {
+      return {
+        replaced: false,
+        replacementNote: `replacement request is invalid: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const remaining =
+      entitlement.quotaBytes > 0 ? entitlement.quotaBytes - effectiveUsed : Number.POSITIVE_INFINITY;
+    if (!Number.isFinite(remaining) || remaining < estimatedBytes)
+      return {
+        replaced: false,
+        replacementNote:
+          'entitlement remaining quota cannot back a replacement reservation; the session is released',
+      };
+
+    // Re-acquire through the canonical provisioning path with a fresh correlation identity. The
+    // ended session is already terminal, so tenant/plan uniqueness is preserved. Authorization,
+    // admission, fencing, verification and rollback all run exactly as for a first provisioning;
+    // a replacement that cannot be admitted fails closed here and is reported.
+    const replacementCorrelationId = `repl-${session.correlationId}-${randomUUID()}`;
+    try {
+      const replacement = await this.provisionAndWait({ ...request, correlationId: replacementCorrelationId });
+      if (replacement.state === 'ACTIVE')
+        return { replaced: true, replacementSessionId: replacement.sessionId };
+      return {
+        replaced: false,
+        replacementSessionId: replacement.sessionId,
+        replacementNote: `replacement provisioning ended in ${replacement.state}${
+          replacement.failureReason ? `: ${replacement.failureReason}` : ''
+        }`,
+      };
+    } catch (error) {
+      return {
+        replaced: false,
+        replacementNote: `replacement provisioning failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /**
+   * Runs the capacity-end decision as a tracked, serialized operation. Used by the live
+   * metering loop, which must not nest the release inside the sample's in-flight promise.
+   * Deduplicates per session and records the promise so operators/tests can await it.
+   */
+  private trackCapacityEndResponse(
+    session: ProvisioningSession,
+    breach: { code: CapacityEndCode; reason: string },
+  ): Promise<CapacityReplacementReport> {
+    const existing = this.capacityEndResponses.get(session.sessionId);
+    if (existing) return existing;
+    const run = this.withSessionOperation(session.sessionId, 'capacity-end', async () => {
+      // Re-detect under the lock: concurrent operator work or a racing sample may have changed
+      // the state since the breach was first observed.
+      const current = (await this.deps.sessionStore.get(session.sessionId)) ?? session;
+      if (isTerminalSessionState(current.state))
+        return {
+          sessionId: current.sessionId,
+          breach: breach.code,
+          reason: breach.reason,
+          replaced: false,
+          replacementNote: `session is already terminal (${current.state})`,
+        };
+      const fresh = await this.detectCapacityEnd(current);
+      if (!fresh)
+        return {
+          sessionId: current.sessionId,
+          breach: breach.code,
+          reason: breach.reason,
+          replaced: false,
+          replacementNote: 'capacity end is no longer present; the session is left untouched',
+        };
+      // Automatic replacement is bounded to one level: a replacement session is released but
+      // not auto-replaced again. Explicit replaceCapacity() still works on any session.
+      return this.respondToCapacityEnd(
+        current,
+        fresh,
+        !current.correlationId.startsWith('repl-'),
+      );
+    });
+    const tracked = run.finally(() => {
+      if (this.capacityEndResponses.get(session.sessionId) === tracked)
+        this.capacityEndResponses.delete(session.sessionId);
+    });
+    this.capacityEndResponses.set(session.sessionId, tracked);
+    return tracked;
+  }
+
+  /**
+   * Resolves once any in-flight capacity-end response for this session has settled. Returns
+   * undefined when none is pending. Operators, the daemon and tests use this to await the
+   * asynchronous release-and-replace decision instead of racing it.
+   */
+  async whenCapacityEndHandled(sessionId: string): Promise<CapacityReplacementReport | undefined> {
+    const pending = this.capacityEndResponses.get(sessionId);
+    if (!pending) return undefined;
+    try {
+      return await pending;
+    } catch {
+      // respondToCapacityEnd never rejects; a rejection here would be a programming error.
+      return undefined;
+    }
+  }
+
+  /**
+   * Explicit capacity-end replacement for one session. Detects a genuine capacity end (or acts
+   * on an already-persisted `capacityEnd` marker) and runs the fail-closed teardown-and-replace
+   * decision. Fails closed when the session is not in a replaceable state or no capacity end is
+   * present, so it can never be used to tear down a healthy session.
+   */
+  async replaceCapacity(sessionId: string): Promise<CapacityReplacementReport> {
+    return this.withSessionOperation(sessionId, 'capacity-end', async () => {
+      const session = await this.deps.sessionStore.get(sessionId);
+      if (!session) throw new Error(`session ${sessionId} not found`);
+      if (isTerminalSessionState(session.state))
+        throw new Error(`session ${sessionId} is terminal (${session.state}); nothing to replace`);
+      if (session.state !== 'ACTIVE' && session.state !== 'DEGRADED')
+        throw new Error(
+          `session ${sessionId} is ${session.state}; only an active or degraded session can be replaced`,
+        );
+      const breach = session.capacityEnd ?? (await this.detectCapacityEnd(session));
+      if (!breach)
+        throw new Error(
+          `session ${sessionId} has no genuine capacity end; refusing to replace a healthy session`,
+        );
+      // An explicit operator replacement is never subject to the automatic one-level bound.
+      return this.respondToCapacityEnd(session, breach, true);
+    });
   }
 
   /**
