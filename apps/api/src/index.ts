@@ -63,6 +63,8 @@ import {
   prometheusContentType,
   renderPrometheusMetrics,
   runWithSpan,
+  setDependencyPoolStats,
+  setDependencyReady,
   statusClass,
   traceContextFromHeaders,
 } from '@irp/telemetry';
@@ -74,7 +76,7 @@ import {
   type Principal,
 } from '@irp/auth';
 import { InMemoryEventBus } from '@irp/events';
-import { checkDatabaseHealth, createPrismaClient, createSqlClient } from '@irp/database';
+import { checkDatabaseHealth, createPrismaClient, createSqlClient, createSqlDatabaseClient } from '@irp/database';
 import { PostgresHistoricalMeasurementStore } from '@irp/historical-analysis';
 import { AuthService } from './identity/auth-service.js';
 import { resolveEmailSender, resolvePublicBaseUrl, type EmailSender } from './identity/mailer.js';
@@ -269,11 +271,18 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
     const value = Array.isArray(raw) ? raw[0] : raw;
     return value?.startsWith('Bearer ') ? value.slice(7) : null;
   };
-  // One connection pool backs identity, remote-client and settings state. When a test injects only the
+  // One shared connection pool backs every route/store (identity, remote-client, device, settings,
+  // intents, history, notifications, capacity and subscriptions). When a test injects only the
   // identity repositories the other stores must be injected too, or fall back to development memory
   // (never in production/staging: requireDurableOrDevelopment throws there).
+  const databaseUrl = process.env.DATABASE_URL;
+  const sharedSql = databaseUrl
+    ? createSqlClient(databaseUrl, { max: Number(process.env.IRP_DB_POOL_MAX ?? 5) })
+    : undefined;
   const remoteKeys = resolveRemoteClientKeys();
-  const durable = options.identity ? undefined : resolveDurableStores(remoteKeys);
+  const durable = options.identity
+    ? undefined
+    : resolveDurableStores(remoteKeys, process.env, undefined, sharedSql);
   const repos = options.identity ?? durable!.identity;
   const developmentRemoteClientStore = (): RemoteClientStore => {
     requireDurableOrDevelopment('remote-client store', false);
@@ -323,7 +332,7 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
   // only fans out `user.registered`, which is also written durably to AuditLog by the auth service.
   // There is deliberately no queue: nothing enqueues work, so none is created or reported as healthy.
   const events = new InMemoryEventBus();
-  const db = createPrismaClient(process.env.DATABASE_URL);
+  const db = sharedSql ? createSqlDatabaseClient(sharedSql) : createPrismaClient(undefined);
   app.decorateRequest('jwtAuth', undefined as unknown as JwtAuthenticationProvider);
   app.decorateRequest('rbac', undefined as unknown as RbacAuthorization);
   app.decorateRequest(
@@ -469,8 +478,10 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
         (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
       );
       dbLatencyMs = health.latencyMs;
+      setDependencyReady('postgresql', true);
     } catch (error) {
       database = 'degraded';
+      setDependencyReady('postgresql', false);
       logger.warn('database readiness check failed', {
         component: 'database',
         operation: 'readiness',
@@ -502,9 +513,11 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
   app.get('/api/v1/version', async () =>
     ok({ name: config.app.name, version: config.app.version, environment: config.app.environment }),
   );
-  app.get('/api/v1/metrics', async (_r, reply) =>
-    reply.type(prometheusContentType()).send(await renderPrometheusMetrics()),
-  );
+  app.get('/api/v1/metrics', async (_r, reply) => {
+    // The API owns one pool; expose its bounded state for saturation alerts at scrape time.
+    setDependencyPoolStats('postgresql', sharedSql?.poolStats?.());
+    return reply.type(prometheusContentType()).send(await renderPrometheusMetrics());
+  });
 
   // Vercel Analytics & Speed Insights Example Endpoint
   // This demonstrates how Web Analytics and Speed Insights can be integrated if this API serves HTML
@@ -759,8 +772,10 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
         (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
       );
       dbLatencyMs = health.latencyMs;
+      setDependencyReady('postgresql', true);
     } catch (error) {
       database = 'degraded';
+      setDependencyReady('postgresql', false);
       logger.warn('database readiness check failed', {
         component: 'database',
         operation: 'readiness',
@@ -1022,7 +1037,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     runtimeEnvelope(data, request.headers['x-correlation-id']?.toString() ?? request.id);
 
   const intentStore = registerIntentRoutes(app, {
-    ...(process.env.DATABASE_URL ? { database: db } : {}),
+    ...(databaseUrl ? { database: db } : {}),
     onActivated: async (intent) => {
       const result = await resilienceRuntime.runIntent(intent, {
         mode: 'simulation',
@@ -1049,7 +1064,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
   // privileged provisioning mutation to the daemon over the control socket.
   registerCapacityRoutes(app, {
     store: intentStore.store as import('./intent-api.js').IntentApiStore,
-    sql: process.env.DATABASE_URL ? createSqlClient(process.env.DATABASE_URL) : undefined,
+    sql: sharedSql,
   });
 
   // The legacy /autopilot API remains a compatibility surface, but it must not
@@ -1560,7 +1575,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
 
   // Subscription & entitlement lifecycle (customer product).
   registerSubscriptionRoutes(app, {
-    sql: process.env.DATABASE_URL ? createSqlClient(process.env.DATABASE_URL) : undefined,
+    sql: sharedSql,
     repos,
   });
 
@@ -1568,7 +1583,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
   // (not just the Vercel handler) serves the full surface. The shared rate-limit
   // store (PostgreSQL-backed in production) keeps limits consistent across instances.
   registerUnifiedProductRoutes(app, { rateLimitStore: repos.rateLimits });
-  if (process.env.DATABASE_URL) {
+  if (databaseUrl) {
     registerHistoryRoutes(app, new PostgresHistoricalMeasurementStore(db));
   } else {
     registerHistoryRoutes(app);
@@ -1579,14 +1594,18 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     ...(deviceCommandStore ? { commandStore: deviceCommandStore } : {}),
   });
   registerProbeFederationRoutes(app);
-  registerNotificationIncidentRoutes(app);
+  registerNotificationIncidentRoutes(app, databaseUrl ? { database: db } : {});
 
   const retentionJob = startRetentionJob(repos, resolveRetention());
 
+  // resolveDurableStores' identity repository closes the shared pool in production/staging.
+  // When a test injects identity repositories, buildServer owns the pool it created itself.
+  const ownsSharedSql = Boolean(sharedSql && options.identity);
   app.addHook('onClose', async () => {
     retentionJob.stop();
     await db.$disconnect();
     await repos.close();
+    if (ownsSharedSql) await sharedSql!.end();
   });
 
   return app;

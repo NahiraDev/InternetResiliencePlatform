@@ -6,6 +6,14 @@ export type DatabaseClient = {
   $disconnect(): Promise<void>;
 };
 
+const taggedQuery = (strings: TemplateStringsArray, values: readonly unknown[]) => ({
+  text: strings.reduce(
+    (sql, part, index) => `${sql}${part}${index < values.length ? `$${index + 1}` : ''}`,
+    '',
+  ),
+  values,
+});
+
 const createMemoryDatabaseClient = (): DatabaseClient => ({
   async $queryRaw(): Promise<unknown> {
     return [{ ok: 1 }];
@@ -112,11 +120,8 @@ export const createPrismaClient = (
   pool.on('error', options.onIdleClientError ?? reportIdleClientError);
   return {
     async $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown> {
-      const text = strings.reduce(
-        (sql, part, index) => `${sql}${part}${index < values.length ? `$${index + 1}` : ''}`,
-        '',
-      );
-      const result = await pool.query(text, values);
+      const query = taggedQuery(strings, values);
+      const result = await pool.query(query.text, [...query.values]);
       return result.rows;
     },
     async $disconnect(): Promise<void> {
@@ -124,6 +129,19 @@ export const createPrismaClient = (
     },
   };
 };
+
+/**
+ * Adapts the single shared SqlClient to the Prisma-style tagged `$queryRaw` interface used by the
+ * intent repository, historical measurements and notification/incident center. It opens no pool of
+ * its own and `$disconnect()` is a no-op: the owner closes the shared pool exactly once.
+ */
+export const createSqlDatabaseClient = (sql: Pick<SqlClient, 'query'>): DatabaseClient => ({
+  async $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown> {
+    const query = taggedQuery(strings, values);
+    return sql.query(query.text, query.values);
+  },
+  async $disconnect(): Promise<void> {},
+});
 export const createGeneratedPrismaClient = async (
   databaseUrl = process.env.DATABASE_URL,
   options: DatabaseClientOptions = {},
@@ -137,18 +155,27 @@ export const createGeneratedPrismaClient = async (
 export interface SqlExecutor {
   query<T = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<T[]>;
 }
+export interface PoolStats {
+  total: number;
+  idle: number;
+  waiting: number;
+  max: number;
+}
 export interface SqlClient extends SqlExecutor {
   transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
   end(): Promise<void>;
+  /** Snapshot of the underlying pg pool; optional for test doubles. */
+  poolStats?(): PoolStats;
 }
 export interface SqlClientOptions extends DatabaseClientOptions {
   idleTimeoutMs?: number;
 }
 export const createSqlClient = (databaseUrl: string, options: SqlClientOptions = {}): SqlClient => {
   if (!databaseUrl) throw new Error('createSqlClient requires a DATABASE_URL.');
+  const max = options.max ?? 5;
   const pool = new Pool({
     ...resolvePostgresConnection(databaseUrl),
-    max: options.max ?? 5,
+    max,
     connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
     idleTimeoutMillis: options.idleTimeoutMs ?? 10_000,
     statement_timeout: resolveStatementTimeout(options.statementTimeoutMs),
@@ -180,6 +207,14 @@ export const createSqlClient = (databaseUrl: string, options: SqlClientOptions =
     },
     async end() {
       await pool.end();
+    },
+    poolStats() {
+      return {
+        total: pool.totalCount,
+        idle: pool.idleCount,
+        waiting: pool.waitingCount,
+        max,
+      };
     },
   };
 };

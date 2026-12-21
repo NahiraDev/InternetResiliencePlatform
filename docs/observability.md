@@ -80,11 +80,23 @@ Implemented metric families include:
 - `irp_runtime_event_loop_lag_ms`
 - `irp_dependency_latency_ms`
 - `irp_dependency_failures_total`
+- `irp_dependency_pool_connections` (PostgreSQL pool `total`/`idle`/`waiting` by dependency)
+- `irp_dependency_pool_max` (configured pool bound, e.g. `IRP_DB_POOL_MAX`)
+- `irp_dependency_ready` (last readiness result per dependency, 1 healthy / 0 degraded)
 - `irp_probe_success_total`
 - `irp_probe_failure_total`
 - `irp_network_latency_ms`
 - `irp_network_health_score`
 - `irp_telemetry_failures_total`
+
+## Operational alerts
+
+Prometheus alert rules for the hosted API's PostgreSQL dependency live in
+`ops/observability/prometheus/irp-database-alerts.yml` (loaded by `ops/observability/prometheus/prometheus.yml`).
+They cover API scrape/down, database readiness failure and slow readiness, connection-pool saturation and
+waiting callers. They assume a production scrape job named `irp-api` targeting `GET /api/v1/metrics`; see
+`docs/guides/production-database.md` for conditions and the scrape example. Metric labels are dependency,
+operation, status/category and pool state only — never connection strings or credentials.
 
 ## Health and diagnostics
 

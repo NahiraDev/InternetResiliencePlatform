@@ -1,4 +1,4 @@
-import { createSqlClient, type SqlExecutor } from '@irp/database';
+import { createSqlClient, type SqlClient, type SqlExecutor } from '@irp/database';
 import { createMemoryIdentityRepositories } from './identity/memory.js';
 import { createPostgresIdentityRepositories } from './identity/postgres.js';
 import type { IdentityRepositories } from './identity/types.js';
@@ -110,10 +110,11 @@ export const resolveDurableStores = (
   keys: RemoteClientKeys,
   env: NodeJS.ProcessEnv = process.env,
   warn: (message: string) => void = (m) => process.stderr.write(`${m}\n`),
+  sharedSql?: SqlClient,
 ): DurableStores => {
   const url = env.DATABASE_URL;
   if (url) {
-    const sql = createSqlClient(url, { max: Number(env.IRP_DB_POOL_MAX ?? 5) });
+    const sql = sharedSql ?? createSqlClient(url, { max: Number(env.IRP_DB_POOL_MAX ?? 5) });
     return {
       kind: 'postgres',
       identity: createPostgresIdentityRepositories(sql),

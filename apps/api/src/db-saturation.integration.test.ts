@@ -122,4 +122,54 @@ maybe('database saturation returns errors, never hangs', () => {
     expect((await app.inject({ method: 'GET', url: '/api/v1/ready' })).statusCode).toBe(200);
     await app.close();
   }, 30_000);
+
+  it('production composition shares one bounded pool across every route and reports pool metrics', async () => {
+    // Close pools left open by earlier tests so pg_stat_activity only sees this app's pool.
+    await Promise.allSettled(pools.splice(0).map((pool) => pool.end()));
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const previousDatabaseUrl = process.env.DATABASE_URL;
+    const previousPoolMax = process.env.IRP_DB_POOL_MAX;
+    process.env.DATABASE_URL = url;
+    process.env.IRP_DB_POOL_MAX = '2';
+    const admin = new pg.Client({ connectionString: adminUrl });
+    await admin.connect();
+    const appUser = decodeURIComponent(new URL(adminUrl!).username);
+    let app: Awaited<ReturnType<typeof buildServer>> | undefined;
+    try {
+      app = await buildServer({ mailer: new CapturingEmailSender() });
+      let peak = 0;
+      const sampler = (async () => {
+        for (let i = 0; i < 25; i += 1) {
+          const result = await admin.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND usename = $2`,
+            [dbName, appUser],
+          );
+          peak = Math.max(peak, result.rows[0]?.n ?? 0);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+      })();
+      const responses = await Promise.all(
+        Array.from({ length: 40 }, () => app!.inject({ method: 'GET', url: '/api/v1/ready' })),
+      );
+      await sampler;
+      expect(responses.every((response) => response.statusCode === 200)).toBe(true);
+      expect(peak).toBeGreaterThan(0);
+      // One shared pool capped at IRP_DB_POOL_MAX: no route opens its own pool.
+      expect(peak).toBeLessThanOrEqual(2);
+
+      const metrics = await app.inject({ method: 'GET', url: '/api/v1/metrics' });
+      expect(metrics.statusCode).toBe(200);
+      expect(metrics.body).toContain('irp_dependency_pool_max{dependency="postgresql"} 2');
+      expect(metrics.body).toMatch(
+        /irp_dependency_pool_connections\{dependency="postgresql",state="total"\} [012](\.\d+)?/,
+      );
+    } finally {
+      await app?.close();
+      await admin.end();
+      if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+      else process.env.DATABASE_URL = previousDatabaseUrl;
+      if (previousPoolMax === undefined) delete process.env.IRP_DB_POOL_MAX;
+      else process.env.IRP_DB_POOL_MAX = previousPoolMax;
+    }
+  }, 30_000);
 });

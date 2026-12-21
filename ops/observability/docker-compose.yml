@@ -28,6 +28,7 @@ services:
       - --storage.tsdb.path=/prometheus
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/irp-database-alerts.yml:/etc/prometheus/irp-database-alerts.yml:ro
       - prometheus-data:/prometheus
     ports:
       - '9090:9090'
