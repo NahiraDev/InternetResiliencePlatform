@@ -175,6 +175,12 @@ FINALIZED=0
 EVIDENCE_RESULT=FAIL
 EVIDENCE_REASON=""
 LAB_PID=""
+# Set only after THIS run created the corresponding artifact, so the EXIT trap
+# never removes pre-existing operator files and read-only preflights clean nothing.
+GATEWAY_CRED_PREEXISTED=0
+GATEWAY_CRED_PROVISIONED=0
+GATEWAY_DROPIN_WRITTEN=0
+ACCEPT_PROBE_WRITTEN=0
 
 finalize_evidence() {
   local rc=$?
@@ -184,6 +190,31 @@ finalize_evidence() {
   if [ -n "${LAB_PID:-}" ]; then
     kill "$LAB_PID" 2>/dev/null || true
     LAB_PID=""
+  fi
+  # A failed or interrupted run must never leave its own test artifacts behind: apt purge
+  # only removes package-owned files, so anything this run provisioned outside the package
+  # (the gateway credential, the credential-delivery test drop-in, the credential probe
+  # unit) would survive and poison the next run. Every removal is flag-guarded: the success
+  # path already removes these itself, pre-existing files are never touched, and the key
+  # material staged in $WORK is dropped even when the evidence-write fallback keeps $WORK.
+  rm -f "$WORK/credential.hold" "$WORK/priv.pattern"
+  local test_artifacts_cleaned=0
+  if [ "$ACCEPT_PROBE_WRITTEN" = 1 ]; then
+    rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service
+    rm -f /usr/local/lib/irp-acceptance/credential-probe.sh
+    rmdir /usr/local/lib/irp-acceptance 2>/dev/null || true
+    test_artifacts_cleaned=1
+  fi
+  if [ "$GATEWAY_DROPIN_WRITTEN" = 1 ]; then
+    rm -f /etc/systemd/system/irp-daemon.service.d/zz-test-credential-delivery.conf
+    rm -rf /run/irp-test-credentials
+    test_artifacts_cleaned=1
+  fi
+  if [ "$test_artifacts_cleaned" = 1 ]; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  if [ "$GATEWAY_CRED_PROVISIONED" = 1 ]; then
+    rm -f /etc/credstore/irp-wireguard-key
   fi
   if [ "$EVIDENCE_RESULT" = PASS ] && [ "$rc" != 0 ]; then
     EVIDENCE_RESULT=FAIL
@@ -337,6 +368,13 @@ wait_up() {
   fail "daemon did not answer irp status within 60s: $(cat "$WORK/status.err")"
 }
 
+# The package must never bake a credential in. Remember whether one pre-existed so the
+# post-install check can attribute creation correctly: a credential already on the host is
+# operator state, not package output. The gateway section still requires a strictly clean
+# host before it provisions anything of its own.
+GATEWAY_CRED_PREEXISTED=0
+if [ -e /etc/credstore/irp-wireguard-key ]; then GATEWAY_CRED_PREEXISTED=1; fi
+
 echo '== install'
 # apt resolves the package's declared dependencies (wireguard-tools, iproute2, ...): a clean host
 # must not need them pre-installed. dpkg -i is the fallback where no package archive is reachable.
@@ -359,7 +397,11 @@ echo '== gateway provisioning files'
 [ -f /usr/share/doc/irp-daemon/debian-wireguard-gateway.md ] || fail 'gateway doc missing'
 dpkg-query -W -f='${Depends}\n' irp-daemon | grep -q 'wireguard-tools' || fail 'wireguard-tools is not a dependency'
 command -v wg >/dev/null || fail 'wg not installed by the dependency'
-[ ! -e /etc/credstore/irp-wireguard-key ] || fail 'the package must not create a credential'
+if [ "$GATEWAY_CRED_PREEXISTED" = 1 ]; then
+  echo 'NOTE  a credential pre-existed on this host; it is not attributed to the package (the gateway section still requires a clean host)'
+else
+  [ ! -e /etc/credstore/irp-wireguard-key ] || fail 'the package must not create a credential'
+fi
 ! grep -Eq '^(IRP_TUNNEL_ENABLED|IRP_WIREGUARD_[A-Z_]+|IRP_GATEWAY_[A-Z_]+)=' "$ENV_FILE" || fail 'gateway enabled by default'
 pass 'provisioning tool and doc installed, wireguard-tools required, gateway off by default'
 
@@ -599,6 +641,7 @@ gateway_acceptance() {
   echo '== gateway: systemd credential delivery on this machine'
   install -d -m 0700 /etc/credstore
   printf 'probe\n' >/etc/credstore/irp-acceptance-probe; chmod 0600 /etc/credstore/irp-acceptance-probe
+  ACCEPT_PROBE_WRITTEN=1
   # /run is noexec on some hardened images (e.g. Debian 13 cloud), so the probe
   # executable lives on the root filesystem; the unit file itself may stay in /run.
   install -d -m 0755 /usr/local/lib/irp-acceptance
@@ -634,6 +677,7 @@ UNIT
 Environment=CREDENTIALS_DIRECTORY=/run/irp-test-credentials
 ExecStartPre=+/bin/sh -c 'rm -rf /run/irp-test-credentials; if [ -f /etc/credstore/irp-wireguard-key ]; then install -d -m 0700 -o irp /run/irp-test-credentials; install -m 0400 -o irp /etc/credstore/irp-wireguard-key /run/irp-test-credentials/irp-wireguard-key; fi'
 DROPIN
+    GATEWAY_DROPIN_WRITTEN=1
     systemctl daemon-reload
     CREDENTIAL_DELIVERY=test-dropin
   else
@@ -649,6 +693,10 @@ DROPIN
 
   echo '== gateway: secure credential provisioning'
   [ ! -e "$cred" ] || fail 'credential exists on a clean host'
+  # The strict check above guarantees no credential exists here, so any file appearing
+  # after this point belongs to this run — flag it before provisioning so even a partial
+  # write from a failed run is cleaned up by the EXIT trap.
+  GATEWAY_CRED_PROVISIONED=1
   pub="$(irp-provision-wireguard-key --generate 2>"$WORK/provision.err")" || fail "key provisioning failed: $(cat "$WORK/provision.err")"
   [ "$(stat -c '%U:%G %a' "$cred")" = 'root:root 600' ] || fail "credential is not root:root 0600: $(stat -c '%U:%G %a' "$cred")"
   priv="$(cat "$cred")"
