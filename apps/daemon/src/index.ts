@@ -87,6 +87,7 @@ import {
   type ControlPort,
 } from './control-server.js';
 import { summarizeCapacitySession } from './capacity-control.js';
+import { FileCapacityAuditLog } from './capacity-audit-log.js';
 import {
   resolveControlSocketMode,
   resolveControlSocketPath,
@@ -126,6 +127,15 @@ export class RuntimeDaemonHost {
   lifecycle: 'created' | 'initialized' | 'ready' | 'running' | 'stopping' | 'stopped' = 'created';
   /** Durable state root; undefined only for hermetic test runs that named no directory. */
   readonly stateDirectory = resolveStateDirectory(process.env);
+  /**
+   * Durable capacity audit sink (issue #463 gate G10). The runtime event sink retains events
+   * only in a bounded in-memory buffer for the life of the process; this persists the same
+   * curated capacity events to the host so the audit trail survives a restart. Undefined only
+   * when no state directory is configured (hermetic tests).
+   */
+  private readonly capacityAuditLog = this.stateDirectory
+    ? new FileCapacityAuditLog(join(this.stateDirectory, 'capacity-audit.jsonl'))
+    : undefined;
   /** Fixed by daemon configuration. Nothing received over the control socket can change it. */
   readonly modeResolution = resolveRuntimeMode(process.env);
   /**
@@ -1243,6 +1253,20 @@ export class RuntimeDaemonHost {
     } catch {
       // The mutation result returned to the caller carries the outcome; a lost audit
       // event must not turn a committed cleanup into a reported failure.
+    }
+    // Durable audit sink (issue #463 gate G10): persist the same curated capacity event so the
+    // trail survives a restart. Best-effort and visible — a write failure is logged, never
+    // turned into a committed capacity operation's failure.
+    if (this.capacityAuditLog) {
+      try {
+        this.capacityAuditLog.append({
+          at: new Date().toISOString(),
+          event,
+          payload,
+        });
+      } catch (error) {
+        console.warn(`capacity audit sink write failed for ${event}:`, error);
+      }
     }
   }
 
