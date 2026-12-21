@@ -70,7 +70,7 @@ check "live mutation flag is commented out in example env" "grep -q '#IRP_ENABLE
 echo
 echo "== control plane: no live mutation over socket"
 check "control-server rejects live cycle mode" "grep -Fq 'mode must be simulation or safe' apps/daemon/src/control-server.ts"
-check "bounded closed loop runs in the host effective mode" "grep -Fq 'mode: this.authorization.effectiveMode' apps/daemon/src/index.ts"
+check "bounded closed loop runs in the host effective mode" "grep -Fq 'mode: this.effectiveCycleMode()' apps/daemon/src/index.ts && grep -Fq 'return resolveRestrictedCycleMode(' apps/daemon/src/index.ts"
 
 echo
 echo "== PrivilegedMutationBoundary (sole live mutation path)"
