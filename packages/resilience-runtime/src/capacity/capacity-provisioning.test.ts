@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { AcquisitionAdapter } from '@irp/gateway-registry';
+import type { AcquisitionAdapter, CapacityOffer } from '@irp/gateway-registry';
 import {
   assertUsageCounterSnapshot,
   CapacityProvisioningService,
@@ -2129,5 +2129,95 @@ describe('CapacityProvisioningService capacity-end detection and automatic repla
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/**
+ * Offer discovery at the provisioning-service boundary (issue #463, gate G2).
+ *
+ * The canonical SharedInfrastructureAdapter already enforces its bounded evidence-freshness
+ * window and admission; these tests cover the service-level discovery contract: every offer
+ * from every adapter is validated and malformed/expired/duplicate offers are rejected
+ * fail-closed before they can reach selection or allocation. In-memory doubles only — not
+ * real-provider discovery evidence.
+ */
+describe('CapacityProvisioningService offer discovery (issue #463 gate G2)', () => {
+  type DiscoveryInternals = {
+    discoverOffers(request: ProvisioningRequest): Promise<CapacityOffer[]>;
+  };
+
+  const baseOffer = (over: Record<string, unknown> = {}): CapacityOffer => {
+    const now = Date.now();
+    return {
+      offerId: 'offer-1',
+      providerId: 'provider-1',
+      region: 'us',
+      model: 'shared-infrastructure',
+      protocols: ['wireguard'],
+      throughputClassMbps: 10,
+      quotaBytes: 0,
+      expiresAt: new Date(now + 86_400_000).toISOString(),
+      termsRef: 'terms-1',
+      trust: 0.9,
+      failureDomain: 'domain-1',
+      entitlementScope: 'bandwidth.mbps.10.region.us',
+      validatedAt: new Date(now).toISOString(),
+      providerMetadata: {},
+      ...over,
+    } as CapacityOffer;
+  };
+
+  const serviceWith = (offers: CapacityOffer[]): CapacityProvisioningService => {
+    const adapter = {
+      adapterId: 'test-adapter',
+      model: 'shared-infrastructure',
+      discoverOffers: async () => offers,
+      acquire: async () => {
+        throw new Error('acquire must not be called during discovery');
+      },
+      release: async () => ({ released: true, releasedAt: new Date().toISOString() }),
+      verify: async () => ({
+        verified: true,
+        egressVerified: true,
+        verifiedAt: new Date().toISOString(),
+      }),
+    } as unknown as AcquisitionAdapter;
+    return new CapacityProvisioningService({
+      adapters: new Map([['test-adapter', adapter]]),
+    } as unknown as CapacityProvisioningDependencies);
+  };
+
+  const discoveryRequest: ProvisioningRequest = {
+    tenantId: 'tenant-1',
+    planId: 'plan-1',
+    targetThroughputMbps: 10,
+    durationDays: 7,
+    region: 'us',
+  };
+
+  it('rejects malformed, expired and duplicate offers fail-closed and keeps the valid one', async () => {
+    const service = serviceWith([
+      baseOffer({ offerId: 'valid-1' }),
+      baseOffer({ offerId: 'expired-1', expiresAt: new Date(Date.now() - 1000).toISOString() }),
+      baseOffer({ offerId: 'malformed-1', trust: 5 }), // trust outside [0,1]
+      baseOffer({ offerId: 'valid-1' }), // duplicate of the first
+    ]);
+    const internals = service as unknown as DiscoveryInternals;
+
+    const offers = await internals.discoverOffers(discoveryRequest);
+
+    expect(offers.map((offer) => offer.offerId)).toEqual(['valid-1']);
+  });
+
+  it('drops an offer below the requested throughput class', async () => {
+    const service = serviceWith([
+      baseOffer({ offerId: 'slow-1', throughputClassMbps: 5 }),
+      baseOffer({ offerId: 'fast-1', throughputClassMbps: 20 }),
+    ]);
+    const internals = service as unknown as DiscoveryInternals;
+
+    const offers = await internals.discoverOffers(discoveryRequest);
+
+    expect(offers.map((offer) => offer.offerId)).toEqual(['fast-1']);
   });
 });

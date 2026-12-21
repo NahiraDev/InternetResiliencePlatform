@@ -26,6 +26,7 @@ import {
   UsageLedgerEntry,
   canEntitlementSatisfy,
   assertAllocation,
+  assertCapacityOffer,
   assertEntitlement,
   assertUsageLedgerEntry,
   TunnelConfig,
@@ -922,27 +923,46 @@ export class CapacityProvisioningService {
   }
 
   /**
-   * Discover capacity offers from all adapters
+   * Discover capacity offers from all adapters.
+   *
+   * G2 discovery contract: an offer is only discovered when it carries valid, unexpired
+   * metadata (freshness/validatedAt, trust, capacity, quota, failure domain, terms). Every
+   * offer from every adapter is validated with {@link assertCapacityOffer} and rejected
+   * fail-closed when malformed or expired, so a bad or stale offer can never reach selection
+   * or allocation. The adapter's own bounded evidence-freshness window (maxEvidenceAgeMs) is
+   * enforced by the adapter; this boundary additionally guarantees the full offer contract and
+   * de-duplicates offers across adapters.
    */
   private async discoverOffers(request: ProvisioningRequest): Promise<CapacityOffer[]> {
-    const allOffers: CapacityOffer[] = [];
+    const discovered: CapacityOffer[] = [];
+    const seenOfferIds = new Set<string>();
 
     for (const [, adapter] of this.deps.adapters) {
+      let offers: CapacityOffer[];
       try {
-        const offers = await adapter.discoverOffers(request.region);
-        allOffers.push(...offers);
+        offers = await adapter.discoverOffers(request.region);
       } catch (error) {
         // Log but continue with other adapters
         console.warn(`Adapter ${adapter.adapterId} discovery failed:`, error);
+        continue;
+      }
+      for (const offer of offers) {
+        if (seenOfferIds.has(offer.offerId)) continue;
+        try {
+          assertCapacityOffer(offer);
+        } catch (error) {
+          // A malformed/expired/invalid offer is rejected here, never carried forward.
+          console.warn(`Adapter ${adapter.adapterId} offer ${offer.offerId} rejected:`, error);
+          continue;
+        }
+        seenOfferIds.add(offer.offerId);
+        discovered.push(offer);
       }
     }
 
-    // Filter by freshness and minimum throughput
-    return allOffers.filter(
-      (offer) =>
-        offer.throughputClassMbps >= request.targetThroughputMbps &&
-        new Date(offer.expiresAt) > new Date(),
-    );
+    // Minimum throughput the request needs. Expiry/freshness is already enforced by
+    // assertCapacityOffer above.
+    return discovered.filter((offer) => offer.throughputClassMbps >= request.targetThroughputMbps);
   }
 
   /**
