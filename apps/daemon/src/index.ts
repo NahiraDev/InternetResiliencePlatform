@@ -59,6 +59,7 @@ import {
   type RuntimeSchedulerConfig,
   type RuntimeMode,
   type CapacityRecoveryReport,
+  type CapacityReplacementReport,
   type ProvisioningSession,
   type ProvisioningRequest,
 } from '@irp/resilience-runtime';
@@ -1394,6 +1395,47 @@ export class RuntimeDaemonHost {
     return result;
   }
 
+  /**
+   * Explicit capacity-end replacement for one session. The service detects the genuine capacity
+   * end (or acts on its persisted marker), verified-releases the ended session and re-acquires
+   * the next eligible offer only when it is unambiguously safe; otherwise it fails closed. This
+   * never tears down a healthy session.
+   */
+  private async capacityReplace(sessionId: string) {
+    this.assertCapacityMutationAuthorized();
+    const service = this.capacityIntegration.service;
+    if (!(await service.getSession(sessionId))) throw this.capacitySessionNotFound(sessionId);
+    let report: CapacityReplacementReport;
+    try {
+      report = await service.replaceCapacity(sessionId);
+    } catch (error) {
+      throw this.mapCapacityOperationError(error);
+    }
+    let updated: ProvisioningSession | undefined;
+    let sessionReadError: string | undefined;
+    try {
+      updated = await service.getSession(sessionId);
+      if (!updated) sessionReadError = `capacity session ${sessionId} not found after replace`;
+    } catch (error) {
+      sessionReadError = error instanceof Error ? error.message : String(error);
+    }
+    await this.emitCapacityEvent('daemon.capacity-replace', {
+      sessionId,
+      breach: report.breach,
+      replaced: report.replaced,
+      ...(report.replacementSessionId !== undefined
+        ? { replacementSessionId: report.replacementSessionId }
+        : {}),
+      ...(report.replacementNote !== undefined ? { replacementNote: report.replacementNote } : {}),
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
+    });
+    return {
+      ...report,
+      ...(sessionReadError !== undefined ? { sessionReadError } : {}),
+      session: updated ? summarizeCapacitySession(updated) : null,
+    };
+  }
+
   /** The recorded gateway next to what the host shows now. Read-only. */
   private async gatewayStatus() {
     return {
@@ -1531,6 +1573,7 @@ export class RuntimeDaemonHost {
       capacityRelease: (sessionId) => this.capacityRelease(sessionId),
       capacityRollback: (sessionId) => this.capacityRollback(sessionId),
       capacityRecover: () => this.capacityRecover(),
+      capacityReplace: (sessionId) => this.capacityReplace(sessionId),
     };
   }
 

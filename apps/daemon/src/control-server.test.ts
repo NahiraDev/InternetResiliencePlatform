@@ -70,6 +70,18 @@ const port: ControlPort = {
     calls.push('capacity-recover');
     return { total: 0, recovered: 0, released: 0, failed: 0, skipped: 0, reports: [] };
   },
+  capacityReplace: async (sessionId) => {
+    calls.push(`capacity-replace:${sessionId}`);
+    if (sessionId === 'healthy')
+      throw Object.assign(new Error('no genuine capacity end'), { status: 409 });
+    return {
+      sessionId,
+      breach: 'quota-exhausted',
+      reason: 'quota exhausted',
+      replaced: false,
+      replacementNote: 'entitlement remaining quota cannot back a replacement reservation',
+    };
+  },
   capacityProvision: async (request) => {
     calls.push(
       `capacity-provision:${request.tenantId}/${request.planId}/${request.targetThroughputMbps}/${request.durationDays}/${request.region ?? '-'}/${request.destinationPrefix ?? '-'}/${request.correlationId ?? '-'}`,
@@ -254,6 +266,23 @@ describe('ControlServer capacity operations', () => {
     });
   });
 
+  it('serves a capacity replace request and surfaces the replacement report', async () => {
+    const path = fresh();
+    await start(path);
+    expect(
+      await controlRequest(path, 'POST', '/v1/capacity/replace', { sessionId: 'prov-1' }),
+    ).toMatchObject({ sessionId: 'prov-1', breach: 'quota-exhausted', replaced: false });
+    expect(calls).toContain('capacity-replace:prov-1');
+  });
+
+  it('propagates a capacity-end refusal on a healthy session as 409', async () => {
+    const path = fresh();
+    await start(path);
+    await expect(
+      controlRequest(path, 'POST', '/v1/capacity/replace', { sessionId: 'healthy' }),
+    ).rejects.toMatchObject({ status: 409, message: 'no genuine capacity end' });
+  });
+
   it.each([
     ['no id', '/v1/capacity/release', {}],
     ['an empty id', '/v1/capacity/release', { sessionId: '' }],
@@ -262,6 +291,8 @@ describe('ControlServer capacity operations', () => {
     ['a path in the id', '/v1/capacity/release', { sessionId: '../prov-1' }],
     ['a rollback with no id', '/v1/capacity/rollback', {}],
     ['a recovery with options', '/v1/capacity/recovery', { force: true }],
+    ['a replace with no id', '/v1/capacity/replace', {}],
+    ['a replace with a path in the id', '/v1/capacity/replace', { sessionId: '../prov-1' }],
   ])('rejects %s before it reaches the daemon', async (_name, route, body) => {
     const path = fresh();
     await start(path);

@@ -388,6 +388,19 @@ export const createProgram = (): Command => {
     printJson(result);
     if ((result.failed ?? 0) > 0) process.exitCode = EXIT.error;
   });
+  remote(
+    capacity
+      .command('replace <sessionId>')
+      .description(
+        'Release a capacity-ended session and re-acquire the next eligible offer when safe; refuses a healthy session',
+      ),
+  ).action(async (sessionId: string, opts: { socket?: string }) => {
+    const result = (await ask(opts, 'POST', '/v1/capacity/replace', { sessionId }, 120_000)) as {
+      replaced?: boolean;
+      breach?: string;
+    };
+    printJson(result);
+  });
 
   const runtime = program
     .command('runtime')
