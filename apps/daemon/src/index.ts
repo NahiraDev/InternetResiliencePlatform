@@ -389,6 +389,7 @@ export class RuntimeDaemonHost {
     // Reuse the canonical gateway registry and fleet manager from the gateway selection plane
     // (this.gatewayRegistry / this.gatewayFleetManager). Never create a second registry
     // when one already exists.
+    const destinationTransferBytes = resolveCapacityDestinationTransferBytes(process.env);
     this.capacityIntegration = createCapacityDaemonIntegration({
       tunnelPlane: this.tunnelPlane ?? undefined,
       routing: this.routing,
