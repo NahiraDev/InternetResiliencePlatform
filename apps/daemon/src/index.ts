@@ -401,7 +401,7 @@ export class RuntimeDaemonHost {
       authorizedGatewayIds: this.authorizedGatewayIds,
       runtimeId: 'daemon-capacity',
       netns: undefined,
-      ...(destinationTransferBytes !== undefined ? { destinationTransferBytes } : {}),
+      destinationTransferBytes: resolveCapacityDestinationTransferBytes(process.env),
       mutationBoundary: this.composition.runtime.mutationBoundary,
       // Production live mode requires durable session, allocation, entitlement and usage-ledger
       // stores. The integration validates each durable store before provisioning can start and
