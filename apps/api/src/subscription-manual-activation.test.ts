@@ -12,6 +12,7 @@ import { resolveRemoteClientKeys } from './remote-client-api.js';
 import { createPostgresRemoteClientStore } from './remote-client-store.js';
 import { createPostgresDeviceCommandStore } from './device-command-store.js';
 import { createPostgresDeviceTelemetryStore } from './device-telemetry-store.js';
+import { createPostgresDevicePolicyStore } from './device-policy-store.js';
 
 /**
  * P0-5 (issue #673): manual administrator subscription activation.
@@ -78,8 +79,9 @@ maybe('manual administrator subscription activation (real database)', () => {
       settings: createPostgresSettingsStore(sql),
       deviceCommandStore: createPostgresDeviceCommandStore(sql),
       deviceTelemetryStore: createPostgresDeviceTelemetryStore(sql),
+      devicePolicyStore: createPostgresDevicePolicyStore(sql),
     });
-    await sql.query(`DELETE FROM "RateLimitBucket"`);
+    await sql.query(`DELETE FROM \"RateLimitBucket\"`);
     return { repos, mailer, app, sql, restore: () => (process.env = origEnv) };
   };
 
@@ -129,6 +131,7 @@ maybe('manual administrator subscription activation (real database)', () => {
         method: 'GET',
         url: '/api/v1/subscriptions/plans',
         headers: { authorization: `Bearer ${customer.token}` },
+        payload: {},
       });
       expect(plans.statusCode).toBe(200);
       expect(plans.json().data.selfServePayments).toBe(false);
@@ -184,7 +187,7 @@ maybe('manual administrator subscription activation (real database)', () => {
         payload: { email: `nobody-${randomUUID()}@example.com`, planSlug: 'starter' },
       });
       expect(unknownEmail.statusCode).toBe(404);
-      const customerEmail = (await e.sql.query(`SELECT "email" FROM "User" WHERE "id" = $1`, [
+      const customerEmail = (await e.sql.query(`SELECT \"email\" FROM \"User\" WHERE \"id\" = $1`, [
         customer.userId,
       ]))[0]!.email as string;
       const activated = await e.app.inject({
@@ -203,7 +206,7 @@ maybe('manual administrator subscription activation (real database)', () => {
 
       // The payment ledger records the manual settlement.
       const ledger = await e.sql.query(
-        `SELECT "status","provider","amountUsd","currency" FROM "PaymentTransaction" WHERE "id" = $1`,
+        `SELECT \"status\",\"provider\",\"amountUsd\",\"currency\" FROM \"PaymentTransaction\" WHERE \"id\" = $1`,
         [activation.paymentTransactionId],
       );
       expect(ledger[0]).toMatchObject({
@@ -248,7 +251,7 @@ maybe('manual administrator subscription activation (real database)', () => {
 
       // The audit trail records who activated the subscription.
       const audit = await e.sql.query(
-        `SELECT "actorUserId","action","resourceId" FROM "AuditLog" WHERE "action" = 'admin.subscription.activated' AND "resourceId" = $1`,
+        `SELECT \"actorUserId\",\"action\",\"resourceId\" FROM \"AuditLog\" WHERE \"action\" = 'admin.subscription.activated' AND \"resourceId\" = $1`,
         [activation.subscriptionId],
       );
       expect(audit).toHaveLength(1);
@@ -293,13 +296,13 @@ maybe('manual administrator subscription activation (real database)', () => {
       );
 
       const oldSub = await e.sql.query(
-        `SELECT "status","canceledAt" FROM "Subscription" WHERE "id" = $1`,
+        `SELECT \"status\",\"canceledAt\" FROM \"Subscription\" WHERE \"id\" = $1`,
         [pending.subscriptionId],
       );
       expect(oldSub[0]!.status).toBe('CANCELLED');
       expect(oldSub[0]!.canceledAt).not.toBeNull();
       const oldTx = await e.sql.query(
-        `SELECT "status","failureReason" FROM "PaymentTransaction" WHERE "id" = $1`,
+        `SELECT \"status\",\"failureReason\" FROM \"PaymentTransaction\" WHERE \"id\" = $1`,
         [pending.paymentTransactionId],
       );
       expect(oldTx[0]!.status).toBe('FAILED');
