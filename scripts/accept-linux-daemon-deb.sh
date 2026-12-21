@@ -437,13 +437,74 @@ if [ "$SYSTEMD" = 1 ]; then
   systemctl is-active --quiet systemd-resolved.service || fail 'systemd-resolved.service is not active'
   (
     set -euo pipefail
-    # systemd-resolved deliberately rejects SetLinkDNS for the loopback device.
-    # Select a real link in this disposable container and never touch the host network.
-    dns_link="$(ip -o link show | awk -F': ' '{ name=$2; sub(/@.*/, "", name); if (name != "" && name != "lo") { print name; exit } }')"
-    [ -n "$dns_link" ] || {
-      echo 'FAIL  no non-loopback network link is available for the DNS authorization test' >&2
-      exit 1
+    # systemd-resolved deliberately rejects SetLinkDNS for the loopback device, and
+    # deliberately answers LinkBusy for links owned by another network manager
+    # (systemd-networkd / NetworkManager). IRP never stops, disables or reconfigures a
+    # manager, so the end-to-end test needs a link that resolved itself manages:
+    # prefer the first non-loopback link no manager owns. When every link is
+    # manager-owned, verify the packaged Polkit grants directly via pkcheck and record
+    # the end-to-end skip honestly instead of mutating a managed link.
+    link_is_unmanaged() { # $1 = link name; exit 0 only when no network manager owns it
+      local link=$1 setup state
+      if command -v networkctl >/dev/null 2>&1; then
+        setup="$(networkctl list 2>/dev/null | awk -v l="$link" '$2 == l { print $5 }')"
+        case "$setup" in unmanaged | "") ;; *) return 1 ;; esac
+      fi
+      if command -v nmcli >/dev/null 2>&1; then
+        state="$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v l="$link" '$1 == l { print $2; exit }')"
+        case "$state" in unmanaged | disconnected | "") ;; *) return 1 ;; esac
+      fi
+      return 0
     }
+    dns_link=""
+    while read -r candidate; do
+      if [ -z "$candidate" ] || [ "$candidate" = lo ]; then continue; fi
+      if link_is_unmanaged "$candidate"; then dns_link="$candidate"; break; fi
+    done < <(ip -o link show | awk -F': ' '{ name=$2; sub(/@.*/, "", name); print name }')
+
+    if [ -z "$dns_link" ]; then
+      # Every non-loopback link is owned by a network manager. resolved answers
+      # LinkBusy to SetDNS on such links, and the manager's own D-Bus API needs
+      # Polkit actions IRP intentionally does not grant. Prove the exact packaged
+      # grants via pkcheck rather than touching DNS on a managed link.
+      echo 'WARN  every non-loopback link is owned by a network manager; systemd-resolved returns'
+      echo 'WARN  LinkBusy on manager-owned links and IRP never reconfigures the manager.'
+      echo 'WARN  verifying the packaged Polkit grants directly via pkcheck (end-to-end SetDNS skipped).'
+      for action in org.freedesktop.resolve1.set-dns-servers \
+        org.freedesktop.resolve1.set-domains \
+        org.freedesktop.resolve1.revert \
+        org.freedesktop.resolve1.set-default-route; do
+        pkaction --action-id "$action" --verbose >/dev/null 2>&1 || {
+          echo "FAIL  Polkit action does not exist: $action" >&2
+          exit 1
+        }
+      done
+      pkcheck_granted() { # $1 = Polkit action id; exit 0 only when the irp account is authorized
+        local action=$1 rc=0
+        runuser -u irp -- env IRP_PKCHECK_ACTION="$action" bash -c '
+          sleep 15 & probe=$!
+          pkcheck --action-id "$IRP_PKCHECK_ACTION" --process "$probe" >/dev/null 2>&1 || rc=$?
+          kill "$probe" 2>/dev/null
+          exit "$rc"
+        ' || rc=$?
+        return "$rc"
+      }
+      pkcheck_granted org.freedesktop.resolve1.set-dns-servers || {
+        echo 'FAIL  User=irp is not authorized for org.freedesktop.resolve1.set-dns-servers; the packaged Polkit rule is not effective' >&2
+        exit 1
+      }
+      for neg in org.freedesktop.resolve1.set-domains \
+        org.freedesktop.resolve1.revert \
+        org.freedesktop.resolve1.set-default-route; do
+        if pkcheck_granted "$neg"; then
+          echo "FAIL  User=irp unexpectedly received authorization for $neg" >&2
+          exit 1
+        fi
+      done
+      pass 'User=irp is authorized only for resolve1.set-dns-servers (pkcheck); end-to-end SetDNS skipped because every link is owned by a network manager'
+      exit 0
+    fi
+
     original_dns="$(resolvectl dns "$dns_link" | sed 's/^[^:]*:[[:space:]]*//')"
     restore_link_dns() {
       if [ -n "${original_dns//[[:space:]]/}" ]; then
