@@ -98,6 +98,7 @@
           <a href="#subscription-plans" data-view="subscription-plans" class="nav-item"><span class="nav-glyph" aria-hidden="true">💳</span><span>Plans</span></a>
           <a href="#member-devices" data-view="member-devices" class="nav-item"><span class="nav-glyph" aria-hidden="true">📱</span><span>Devices</span></a>
           <a href="#member-connection" data-view="member-connection" class="nav-item"><span class="nav-glyph" aria-hidden="true">⚡</span><span>Connection</span></a>
+          <a href="#member-capacity" data-view="member-capacity" class="nav-item"><span class="nav-glyph" aria-hidden="true">📶</span><span>Capacity</span></a>
         </nav>
         <div class="sidebar-footer">
           <div class="user-badge" id="user-badge">
@@ -436,6 +437,36 @@
               <article class="card">
                 <header class="card-head"><div><p class="eyebrow">Connection History</p><h2>Recent Events</h2></div></header>
                 <div id="member-conn-history" class="list"><div class="muted">No connection events yet.</div></div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Member: Capacity Provisioning (issue #463, gate G8) -->
+          <section class="view" id="view-member-capacity" data-view="member-capacity" aria-label="Bandwidth Capacity" hidden>
+            <div class="grid two">
+              <article class="card kpi-primary">
+                <header class="card-head"><div><p class="eyebrow">Bandwidth Capacity</p><h2>One-Click Provisioning</h2></div></header>
+                <dl class="kv">
+                  <div><dt>Session</dt><dd id="member-cap-session">—</dd></div>
+                  <div><dt>Plan</dt><dd id="member-cap-plan">—</dd></div>
+                  <div><dt>State</dt><dd id="member-cap-state">—</dd></div>
+                  <div><dt>Throughput</dt><dd id="member-cap-throughput">—</dd></div>
+                  <div><dt>Usage Gap</dt><dd id="member-cap-usage-gap">—</dd></div>
+                </dl>
+                <div class="button-group" style="margin-top:16px">
+                  <button class="button button-primary" id="member-cap-activate-btn">Activate Capacity</button>
+                  <button class="button" id="member-cap-refresh-btn" style="margin-left:8px">Refresh</button>
+                </div>
+                <p class="note" style="margin-top:12px">Select a bandwidth package and activate. IRP provisions and verifies usable connectivity through the canonical runtime path. Errors are surfaced as-is — nothing is hidden or retried silently.</p>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Available Packages</p><h2>Choose Capacity</h2></div></header>
+                <div id="member-cap-plans" class="tile-grid"><div class="skeleton"></div></div>
+                <div id="member-cap-plan-note" class="note" style="margin-top:12px"></div>
+              </article>
+              <article class="card">
+                <header class="card-head"><div><p class="eyebrow">Provisioning Result</p><h2>Last Activation</h2></div></header>
+                <div id="member-cap-result" class="list"><div class="muted">No capacity session yet.</div></div>
               </article>
             </div>
           </section>

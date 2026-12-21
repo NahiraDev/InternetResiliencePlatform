@@ -786,6 +786,7 @@ export * from './linux-route-executor.js';
 export * from './linux-destination-probe.js';
 export {
   createLinuxHttpsDestinationVerifier,
+  MAX_HTTPS_PROBE_TRANSFER_BYTES,
   type LinuxHttpsDestinationProbeOptions,
   type HttpsProbeOutcome,
   type HttpsProbeResult,

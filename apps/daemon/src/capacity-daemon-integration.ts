@@ -56,6 +56,7 @@ import { FileGatewayUsageLedger } from '@irp/linux-client/dist/gateway-usage-led
 import {
   createFileEntitlementSource,
   createLinuxHttpsDestinationVerifier,
+  MAX_PROBE_TRANSFER_BYTES,
   type LinuxHttpsDestinationProbeOptions,
 } from '@irp/linux-client';
 import {
@@ -243,6 +244,36 @@ function buildTunnelRoutePlan(
     },
     dryRun: false,
     createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Maps the canonical `verifyDestination` outcome into a `VerificationResult`.
+ *
+ * Throughput is forwarded only when the destination probe actually measured it on a reachable
+ * path (`throughputBps` -> Mbps). It is never fabricated: a reachable outcome without a
+ * measurement omits `measuredThroughputMbps`, so the provisioning service fails closed against
+ * the selected offer's throughput class (issue #463 gate G6).
+ */
+function verificationResultFromOutcome(
+  outcome: CanonicalDestinationOutcome,
+  fallbackFailure?: string,
+): VerificationResult {
+  const reason = outcome.reason ?? fallbackFailure;
+  const measuredThroughputMbps =
+    outcome.status === 'reachable' &&
+    typeof outcome.throughputBps === 'number' &&
+    Number.isFinite(outcome.throughputBps) &&
+    outcome.throughputBps >= 0
+      ? outcome.throughputBps / 1_000_000
+      : undefined;
+  return {
+    verified: outcome.status === 'reachable',
+    egressVerified: outcome.status === 'reachable',
+    verifiedAt: new Date().toISOString(),
+    ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
+    ...(measuredThroughputMbps !== undefined ? { measuredThroughputMbps } : {}),
+    ...(outcome.status !== 'reachable' && reason !== undefined ? { failureReason: reason } : {}),
   };
 }
 
@@ -518,6 +549,13 @@ export interface CapacityDaemonIntegrationConfig {
     destination: RoutingDestination,
     context: RuntimeContext,
   ) => Promise<CanonicalDestinationOutcome>;
+  /**
+   * Opt-in bounded response-body transfer in bytes for the HTTPS destination verifier's
+   * throughput measurement (`transferBytes`). Only applies to the production tunnel-bound
+   * HTTPS probe; unset/0 leaves the ordinary GET response body measurement and no Range
+   * request. See `LinuxHttpsDestinationProbeOptions.transferBytes`.
+   */
+  readonly destinationTransferBytes?: number;
   /** The canonical gateway registry (no second inventory is maintained). */
   readonly registry?: GatewayRegistry;
   /** The canonical fleet manager used for live capacity checks and reservations. */
@@ -604,12 +642,24 @@ export function createCapacityDaemonIntegration(
     authorizedGatewayIds = [],
     usageCounterReader: customCounterReader,
     customDestinationProbe,
+    destinationTransferBytes,
     registry,
     fleetManager,
     mutationBoundary,
     requireDurableStores = false,
     gatewaySelection,
   } = config;
+
+  if (
+    destinationTransferBytes !== undefined &&
+    (!Number.isInteger(destinationTransferBytes) ||
+      destinationTransferBytes < 0 ||
+      destinationTransferBytes > MAX_PROBE_TRANSFER_BYTES)
+  ) {
+    throw new RangeError(
+      `destinationTransferBytes must be an integer between 0 and ${MAX_PROBE_TRANSFER_BYTES}, received ${String(destinationTransferBytes)}`,
+    );
+  }
 
   // Persistence boundary: with a state directory, capacity state is durable and survives a
   // restart. Without one, state is in-memory; requireDurableStores makes that volatile
@@ -675,13 +725,7 @@ export function createCapacityDaemonIntegration(
             securityContext: { trusted: true, principal: runtimeId },
           }),
         );
-        return {
-          verified: outcome.status === 'reachable',
-          egressVerified: outcome.status === 'reachable',
-          verifiedAt: new Date().toISOString(),
-          ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
-          ...(outcome.status !== 'reachable' ? { failureReason: outcome.reason } : {}),
-        };
+        return verificationResultFromOutcome(outcome);
       },
     });
     adapters.set(sharedInfrastructureAdapter.adapterId, sharedInfrastructureAdapter);
@@ -1040,13 +1084,7 @@ export function createCapacityDaemonIntegration(
           };
         }
         const outcome = await customDestinationProbe(parsedDestination, context);
-        return {
-          verified: outcome.status === 'reachable',
-          egressVerified: outcome.status === 'reachable',
-          verifiedAt: new Date().toISOString(),
-          ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
-          ...(outcome.status !== 'reachable' ? { failureReason: outcome.reason } : {}),
-        };
+        return verificationResultFromOutcome(outcome);
       }
 
       // Tunnel-interface-bound production verification. The interface name is resolved from the
@@ -1073,26 +1111,20 @@ export function createCapacityDaemonIntegration(
         interfaceName,
         path: '/',
         ...(netns !== undefined ? { netns } : {}),
+        ...(destinationTransferBytes !== undefined ? { transferBytes: destinationTransferBytes } : {}),
       };
       const httpsVerify = createLinuxHttpsDestinationVerifier(probeOptions);
       const outcome = await httpsVerify(parsedDestination, context);
 
       // Fail closed: only a proven `reachable` result through the bound interface counts as
       // verified egress. `degraded` (non-2xx), `failed` (TLS/connection), `unknown` (probe
-      // could not run) all mean egress is not proven through the intended path.
-      return {
-        verified: outcome.status === 'reachable',
-        egressVerified: outcome.status === 'reachable',
-        verifiedAt: new Date().toISOString(),
-        ...(outcome.latencyMs !== undefined ? { latencyMs: outcome.latencyMs } : {}),
-        ...(outcome.status !== 'reachable'
-          ? {
-              failureReason:
-                outcome.reason ??
-                `destination ${destination} not reachable through tunnel interface ${interfaceName}`,
-            }
-          : {}),
-      };
+      // could not run) all mean egress is not proven through the intended path. When the probe
+      // measured `throughputBps`, it is forwarded as Mbps and the service checks it against the
+      // selected offer's throughput class; a missing or low measurement fails closed there.
+      return verificationResultFromOutcome(
+        outcome,
+        `destination ${destination} not reachable through tunnel interface ${interfaceName}`,
+      );
     },
     usageCounterReader,
     // Use the real decision epoch from the PrivilegedMutationBoundary, not a constant.

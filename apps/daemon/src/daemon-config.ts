@@ -49,6 +49,31 @@ export { resolveControlSocketPath, resolveStateDirectory } from '@irp/resilience
  * the `irp` group (operators) while state files stay owner-only. The owner must
  * always keep read+write, or the daemon itself could be locked out of its socket.
  */
+/**
+ * `IRP_CAPACITY_DESTINATION_TRANSFER_BYTES` bounds the response-body transfer used to measure
+ * egress throughput during capacity provisioning verification (issue #463 gate G6). It is an
+ * optional non-negative integer up to 16 MiB, matching the probe's own bound; unset means the
+ * probe performs its ordinary bounded-time GET without issuing a Range request. An invalid
+ * value fails daemon startup closed instead of silently running an unbounded transfer.
+ */
+const MAX_CAPACITY_DESTINATION_TRANSFER_BYTES = 16 * 1024 * 1024;
+export const resolveCapacityDestinationTransferBytes = (
+  env: DaemonEnvironment,
+): number | undefined => {
+  const raw = env.IRP_CAPACITY_DESTINATION_TRANSFER_BYTES?.trim();
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d+$/.test(raw))
+    throw new DaemonConfigError(
+      `IRP_CAPACITY_DESTINATION_TRANSFER_BYTES must be a non-negative integer, got: ${raw}`,
+    );
+  const bytes = Number(raw);
+  if (!Number.isSafeInteger(bytes) || bytes > MAX_CAPACITY_DESTINATION_TRANSFER_BYTES)
+    throw new DaemonConfigError(
+      `IRP_CAPACITY_DESTINATION_TRANSFER_BYTES must be at most ${MAX_CAPACITY_DESTINATION_TRANSFER_BYTES}, got: ${raw}`,
+    );
+  return bytes;
+};
+
 export const resolveControlSocketMode = (env: DaemonEnvironment): number => {
   const raw = (env.IRP_CONTROL_SOCKET_MODE ?? '0600').trim();
   if (!/^[0-7]{3,4}$/.test(raw))

@@ -1,9 +1,9 @@
 # Capacity and Egress Security Review (Issue #463, Gate G10)
 
 **Status:** in-repository review completed — external provider-terms and owner sign-off pending.
-**Review date:** 2026-12-20
-**Reviewed base:** `main` at `d7e894b66e08a9562cfa9c519507dc98408ba349` (v0.4.0)
-**Scope:** the in-repository capacity acquisition/provisioning, entitlement, metering and operator-surface code paths added for issue #463. This review does **not** certify a real provider, tunnel or external egress; gate G9 (real-environment evidence) remains blocked and separate.
+**Review date:** 2026-12-21
+**Reviewed base:** `feature/issue-463-capacity-auto-replacement` at `c410c055` plus uncommitted G6/G8/G10 source work on that branch.
+**Scope:** the in-repository capacity acquisition/provisioning, entitlement, metering and operator-surface code paths added for issue #463, including the tenant-facing one-click capacity API (gate G8) and the durable capacity audit sink (gate G10). This review does **not** certify a real provider, tunnel or external egress; gate G9 (real-environment evidence) remains blocked and separate.
 
 This review is evidence for gate **G10** of #463 ("credential isolation, provider-term compliance, community-node trust/quarantine, tenant isolation, audit trail, fail-closed behavior"). It records what the current code enforces, which regression tests prove it, and which risks remain external. It does not change the canonical architecture or introduce a new authority.
 
@@ -36,8 +36,9 @@ This review is evidence for gate **G10** of #463 ("credential isolation, provide
 
 ### 1.5 Audit trail
 
-- Capacity operator actions emit runtime audit events: `daemon.capacity-provision`, `daemon.capacity-release-failed`, `daemon.capacity-release`, `daemon.capacity-rollback`, `daemon.capacity-recovery` (`apps/daemon/src/index.ts`). Payloads contain identifiers, state, outcome and counts; they do not include tunnel configuration, credentials or fencing tokens.
+- Capacity operator actions emit runtime audit events: `daemon.capacity-provision`, `daemon.capacity-release-failed`, `daemon.capacity-release`, `daemon.capacity-rollback`, `daemon.capacity-recovery`, `daemon.capacity-replace` (`apps/daemon/src/index.ts`). Payloads contain identifiers, state, outcome and counts; they do not include tunnel configuration, credentials or fencing tokens.
 - Emission is best-effort after the mutation commits so a lost audit event never masks a committed or cleaned-up outcome; the returned operator response still carries the outcome.
+- **Durable audit sink (issue #463 gate G10):** `FileCapacityAuditLog` (`apps/daemon/src/capacity-audit-log.ts`) appends each emitted capacity event as fsync'd JSON-lines to `<stateDirectory>/capacity-audit.jsonl` (owner-only 0600), complementing the runtime's bounded in-memory `EvidencePreservingEventSink` which loses the trail on restart. It adds no authority and is not a second event bus — it only records the curated, non-sensitive events the daemon already emitted; corrupt/torn lines are skipped on read, never fabricated. Regression tests: `apps/daemon/src/capacity-audit-log.test.ts` (6 tests) plus a daemon host integration test proving `emitCapacityEvent` persists to `capacity-audit.jsonl` (`apps/daemon/src/index.test.ts`).
 - Session lifecycle transitions remain inside `@irp/resilience-runtime` transactions (privileged mutation boundary with epoch fencing and rollback verification).
 
 ### 1.6 Provider terms
@@ -50,8 +51,8 @@ This review is evidence for gate **G10** of #463 ("credential isolation, provide
 | Item | Disposition |
 | --- | --- |
 | Provider/partner contract and terms review for an actual capacity source | **External / owner action.** Must be completed for the chosen provider before #463 can close; the code only enforces that a terms reference exists and is preserved. |
-| Durable, centralized audit sink for capacity events | **Not built.** Capacity audit events currently go to the runtime event stream; the cloud control-plane audit upload/orchestration remains part of the unbuilt cloud control-plane work in `PROJECT_STATE.md` §4. Local session records and the control-socket boundary are covered. |
-| One-click customer activation surface (G8) | **Not evidenced.** No end-user purchase/activation flow exists; subscription activation is administrator-driven. |
+| Durable, centralized audit sink for capacity events | **Built locally (G10).** `FileCapacityAuditLog` persists capacity events to `<stateDirectory>/capacity-audit.jsonl` (owner-only 0600, fsync before append). Cloud control-plane audit upload/orchestration remains part of the unbuilt cloud control-plane work in `PROJECT_STATE.md` §4. |
+| One-click customer activation surface (G8) | **Evidenced in source/tests.** `apps/api/src/capacity-api.ts` provides `POST /api/v1/capacity/provision` plus read routes (`GET /api/v1/capacity`, `GET /api/v1/capacity/sessions`, `GET /api/v1/capacity/sessions/:id`). Tenant id is derived server-side from the authenticated principal (`org:` / `principal:`). Caller-supplied tenant values are never trusted. Optional `deviceId` is verified against the `Device` table (fail closed). Provisioning delegates to the daemon over the control socket (`POST /v1/capacity/provision`); the API never calls the capacity service directly. Panel UI: `apps/web/index.html` + `apps/web/src/app.js` member `member-capacity` view. Regression tests: `apps/api/src/capacity-api.test.ts`, `apps/api/src/unified-product-api.test.ts` (`capacity.provision` manifest entry). No real provider session has been operated; G9 remains blocked. |
 | Real provider-backed tunnel → external destination → measured throughput (G6 outcome result / G9) | **Blocked externally.** No authorized provider, credentials or physical Linux host evidence exists; namespace and unit tests prove only the tested namespace behavior. |
 | Physical host acceptance (#323) | **Blocked externally** (hardware). |
 
@@ -60,10 +61,12 @@ This review is evidence for gate **G10** of #463 ("credential isolation, provide
 ```bash
 pnpm --filter @irp/gateway-registry test -- capacity-admission.test.ts entitlement-admission.test.ts shared-infrastructure-adapter.test.ts
 pnpm --filter @irp/resilience-runtime test -- capacity-provisioning.test.ts capacity-provisioning-recovery.test.ts
-pnpm --filter @irp/daemon test -- capacity-control.test.ts
+pnpm --filter @irp/daemon test -- capacity-control.test.ts capacity-audit-log.test.ts
 pnpm --filter @irp/linux-client test -- linux-gateway-enrollment.test.ts
+pnpm --filter @irp/api test -- capacity-api.test.ts unified-product-api.test.ts
+pnpm --filter @irp/web test
 ```
 
 ## 4. Conclusion
 
-In-repository G10 controls (fail-closed admission, measured-only entitlement, credential references and redacted operator projection, tenant/plan-scoped session ownership, enrollment trust/revocation, capacity audit events, required terms reference) are implemented and covered by the tests listed above. G10 is **not** fully closed until an actual provider's terms/contract are reviewed and signed off by the owner and a durable audit sink exists for cloud-deployed capacity events. Keep #463 open.
+In-repository G10 controls (fail-closed admission, measured-only entitlement, credential references and redacted operator projection, tenant/plan-scoped session ownership, enrollment trust/revocation, capacity audit events with durable `FileCapacityAuditLog` sink, required terms reference) are implemented and covered by the tests listed above. G8 (tenant-facing one-click capacity surface) is implemented in source and tests, with no privileged work in the interface layer — all privileged provisioning is delegated to the daemon control socket and the canonical `@irp/resilience-runtime` mutation boundary. G10 is **not** fully closed until an actual provider's terms/contract are reviewed and signed off by the owner and cloud-deployed audit upload exists. Keep #463 open.

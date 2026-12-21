@@ -411,6 +411,8 @@ describe('daemon capacity-provisioning adapter registration', () => {
       customDestinationProbe: async () => ({
         status: 'reachable' as const,
         latencyMs: 5,
+        // Measured 10 Mbps matches the offer's 10 Mbps throughput class (gate G6).
+        throughputBps: 10_000_000,
       }),
     });
 
@@ -485,10 +487,15 @@ describe('daemon capacity-provisioning lifecycle', () => {
   ) => Promise<CanonicalDestinationOutcome> = async () => ({
     status: 'reachable' as const,
     latencyMs: 5,
+    throughputBps: 10_000_000,
   });
 
   beforeEach(() => {
-    customDestinationProbeImpl = async () => ({ status: 'reachable' as const, latencyMs: 5 });
+    customDestinationProbeImpl = async () => ({
+      status: 'reachable' as const,
+      latencyMs: 5,
+      throughputBps: 10_000_000,
+    });
     tunnelPlane = makeTunnelControlPlane();
     networkControlPlane = makeNetworkControlPlane();
     routing = makeRoutingEngine();
@@ -532,6 +539,60 @@ describe('daemon capacity-provisioning lifecycle', () => {
 
     expect(result.status).toBe('success');
     expect(result.afterState).toMatchObject({ applied: true, state: 'ACTIVE' });
+    // The measured throughputBps from the canonical destination outcome is mapped to Mbps
+    // and persisted as verification evidence (issue #463 gate G6).
+    const session = await integration.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+    expect(session?.verificationResult?.measuredThroughputMbps).toBe(10);
+    expect(session?.verificationResult?.egressVerified).toBe(true);
+  });
+
+  it('refuses activation when measured egress throughput is below the offer throughput class', async () => {
+    setupProvisioning(integration);
+    customDestinationProbeImpl = async () => ({
+      status: 'reachable' as const,
+      latencyMs: 5,
+      throughputBps: 5_000_000,
+    });
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/below the offer throughput class/);
+  });
+
+  it('refuses activation when reachability is reported without measured throughput', async () => {
+    setupProvisioning(integration);
+    customDestinationProbeImpl = async () => ({
+      status: 'reachable' as const,
+      latencyMs: 5,
+    });
+
+    const adapter = registry.findForAction('tunnel_switch', ['tunnel.write', 'route.write'])!;
+    const result = await adapter.execute(
+      makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+      }),
+      makeContext(),
+    );
+
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(/did not measure throughput/);
   });
 
   it('fails closed when tunnel establishment fails', async () => {
@@ -1356,7 +1417,11 @@ describe('capacity tunnel interface identity', () => {
       netns: undefined,
       authorizedGatewayIds: [],
       usageCounterReader: makeUsageCounterReader(),
-      customDestinationProbe: async () => ({ status: 'reachable' as const, latencyMs: 5 }),
+      customDestinationProbe: async () => ({
+        status: 'reachable' as const,
+        latencyMs: 5,
+        throughputBps: 10_000_000,
+      }),
     });
     setupProvisioning(integration);
     const registry = new RuntimeAdapterRegistry();
@@ -1449,6 +1514,28 @@ describe('capacity tunnel interface identity', () => {
     await expect(integration.service.verifyRollback(sessionId)).resolves.toBe(false);
   });
 
+  it('rejects an out-of-range destinationTransferBytes for the HTTPS throughput probe', () => {
+    const base = {
+      tunnelPlane: makeTunnelControlPlane(),
+      routing: makeRoutingEngine() as never,
+      networkControlPlane: makeNetworkControlPlane() as never,
+      gatewaySelection: undefined,
+      stateDirectory: undefined,
+      runtimeId: 'daemon-capacity',
+      netns: undefined,
+      authorizedGatewayIds: [],
+      usageCounterReader: makeUsageCounterReader(),
+    };
+    for (const destinationTransferBytes of [-1, 1.5, 16 * 1024 * 1024 + 1]) {
+      expect(() =>
+        createCapacityDaemonIntegration({ ...base, destinationTransferBytes }),
+      ).toThrow(RangeError);
+    }
+    expect(() =>
+      createCapacityDaemonIntegration({ ...base, destinationTransferBytes: 0 }),
+    ).not.toThrow();
+  });
+
   it('does not tear the plane down twice when rollback is retried after a route failure', async () => {
     const tunnelPlane = makeTunnelControlPlane();
     const routing = makeRoutingEngine();
@@ -1485,7 +1572,11 @@ describe('daemon capacity-provisioning durable state', () => {
     netns: undefined,
     authorizedGatewayIds: [],
     usageCounterReader: makeUsageCounterReader(),
-    customDestinationProbe: async () => ({ status: 'reachable' as const, latencyMs: 5 }),
+    customDestinationProbe: async () => ({
+      status: 'reachable' as const,
+      latencyMs: 5,
+      throughputBps: 10_000_000,
+    }),
   });
 
   it('fails closed when durable stores are required but no state directory is configured', () => {

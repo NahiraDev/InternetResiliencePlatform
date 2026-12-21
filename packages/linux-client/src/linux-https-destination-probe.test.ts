@@ -90,6 +90,19 @@ function curlError(exitCode: number, stderr: string): ProbeCommandResult {
   return { stdout: '', stderr, exitCode, timedOut: false };
 }
 
+function curlWithBody(
+  httpCode: string,
+  sizeDownload: number,
+  speedDownload: number,
+): ProbeCommandResult {
+  return {
+    stdout: `${httpCode} 0.250 10.0.0.2 198.51.100.10 ${sizeDownload} ${speedDownload}\n`,
+    stderr: '',
+    exitCode: 0,
+    timedOut: false,
+  };
+}
+
 describe('LinuxHttpsDestinationProbe', () => {
   it('connects an IPv4 literal directly without --resolve', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
@@ -262,6 +275,80 @@ describe('LinuxHttpsDestinationProbe', () => {
     const args = runner.lastArgs()!;
     expect(args).toContain('--fail');
   });
+
+  it('reports measured throughput only from a 2xx response with downloaded bytes', async () => {
+    const { probe, runner } = makeProbe();
+    // curl reports size_download in bytes and speed_download in bytes/sec.
+    runner.setScript('curl', curlWithBody('200', 1_048_576, 524_288));
+
+    const result = await probe.probe('198.51.100.10', 443);
+
+    expect(result.outcome).toBe('ok');
+    expect(result.throughputBps).toBe(4_194_304);
+  });
+
+  it('omits throughput when no bytes were downloaded', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlWithBody('200', 0, 0));
+
+    const result = await probe.probe('198.51.100.10', 443);
+
+    expect(result.outcome).toBe('ok');
+    expect(result.throughputBps).toBeUndefined();
+  });
+
+  it('omits throughput for non-2xx responses even when a body was downloaded', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlWithBody('404', 1_048_576, 524_288));
+
+    const result = await probe.probe('198.51.100.10', 443);
+
+    expect(result.outcome).toBe('http-failed');
+    expect(result.throughputBps).toBeUndefined();
+  });
+
+  it('treats legacy four-field curl output as unmeasured instead of fabricating throughput', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    const result = await probe.probe('198.51.100.10', 443);
+
+    expect(result.outcome).toBe('ok');
+    expect(result.throughputBps).toBeUndefined();
+  });
+
+  it('requests a bounded transfer when transferBytes is configured', async () => {
+    const { probe, runner } = makeProbe({ transferBytes: 1024 });
+    runner.setScript('curl', curlWithBody('206', 1024, 1024));
+
+    const result = await probe.probe('198.51.100.10', 443);
+    const args = runner.lastArgs()!;
+
+    expect(args).toContain('--range');
+    expect(args).toContain('0-1023');
+    expect(args).toContain('--max-filesize');
+    expect(args).toContain('1024');
+    expect(result.outcome).toBe('ok');
+    expect(result.throughputBps).toBe(8192);
+  });
+
+  it('does not request a range when transferBytes is unset or zero', async () => {
+    for (const overrides of [{}, { transferBytes: 0 }]) {
+      const { probe, runner } = makeProbe(overrides);
+      runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+      await probe.probe('198.51.100.10', 443);
+      const args = runner.lastArgs()!;
+      expect(args).not.toContain('--range');
+      expect(args).not.toContain('--max-filesize');
+    }
+  });
+
+  it('rejects transferBytes outside the bounded range', () => {
+    for (const transferBytes of [-1, 1.5, 16 * 1024 * 1024 + 1]) {
+      expect(() => makeProbe({ transferBytes })).toThrow(RangeError);
+    }
+  });
 });
 
 describe('LinuxHttpsDestinationProbe.verifyDestination', () => {
@@ -274,6 +361,30 @@ describe('LinuxHttpsDestinationProbe.verifyDestination', () => {
       context,
     );
     expect(outcome.status).toBe('reachable');
+  });
+
+  it('maps ok to reachable with measured throughput when available', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlWithBody('200', 1_048_576, 524_288));
+
+    const outcome = await probe.verifyDestination(
+      { kind: 'hostname', value: '198.51.100.10', port: 443 },
+      context,
+    );
+    expect(outcome.status).toBe('reachable');
+    expect(outcome.throughputBps).toBe(4_194_304);
+  });
+
+  it('does not attach throughput to reachable when the response carried no bytes', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlWithBody('200', 0, 0));
+
+    const outcome = await probe.verifyDestination(
+      { kind: 'hostname', value: '198.51.100.10', port: 443 },
+      context,
+    );
+    expect(outcome.status).toBe('reachable');
+    expect(outcome.throughputBps).toBeUndefined();
   });
 
   it('maps http-failed to degraded', async () => {
