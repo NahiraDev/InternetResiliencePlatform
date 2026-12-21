@@ -439,3 +439,24 @@ describe('irp capacity', () => {
     expect(process.exitCode).toBe(1);
   });
 });
+
+  it('replaces an ended capacity session through the daemon', async () => {
+    const seen: string[] = [];
+    const socket = await serve((url, method, body) => {
+      seen.push(`${method} ${url} ${body}`);
+      if (url === '/v1/capacity/replace')
+        return {
+          sessionId: 'prov-1',
+          replaced: true,
+          newSessionId: 'prov-2',
+          teardownVerified: true,
+          reason: 'entitlement-exhausted',
+        };
+      return {};
+    });
+    const output = await run('capacity', 'replace', 'prov-1', '--socket', socket);
+    expect(seen).toEqual(['POST /v1/capacity/replace {"sessionId":"prov-1"}']);
+    expect(output).toContain('"replaced": true');
+    expect(output).toContain('"newSessionId": "prov-2"');
+    expect(process.exitCode).toBeUndefined();
+  });
