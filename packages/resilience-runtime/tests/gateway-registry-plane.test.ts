@@ -1772,6 +1772,16 @@ describe('GatewayRegistrySelectionPlane — entitlement, metering and enforcemen
     ).toThrow(/requires capacity admission/);
   });
 
+  it('exposes its single metering ledger so hosts reuse it instead of opening a competing writer', async () => {
+    const { plane, ledger } = await setup();
+    expect(plane.usageLedger).toBe(ledger);
+  });
+
+  it('exposes no usage ledger when metering is not configured', () => {
+    const plane = new GatewayRegistrySelectionPlane(createMockConnectivity(), baseOptions({}));
+    expect(plane.usageLedger).toBeUndefined();
+  });
+
   it.each([
     ['no entitlement', () => ({ unavailable: 'no entitlement file' }), 'no-entitlement'],
     ['revoked', () => ({ entitlement: entitlement({ status: 'revoked' }) }), 'entitlement-inactive'],

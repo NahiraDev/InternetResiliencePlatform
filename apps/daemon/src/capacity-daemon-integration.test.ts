@@ -10,7 +10,7 @@
  * entitlement, adapter, tunnel or counter reader.
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
@@ -31,6 +31,7 @@ import type { RoutingDestination } from '@irp/routing';
 import {
   createCapacityDaemonIntegration,
   type CapacityDaemonIntegration,
+  type CapacityDaemonIntegrationConfig,
   LedgerStoreAdapter,
 } from './capacity-daemon-integration.js';
 
@@ -1500,6 +1501,71 @@ describe('daemon capacity-provisioning durable state', () => {
       expect(() =>
         createCapacityDaemonIntegration({ ...config(dir), requireDurableStores: true }),
       ).toThrow(/usage ledger is unreadable/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses the gateway selection plane metering ledger instead of opening a competing writer', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-plane-ledger-'));
+    try {
+      let state: GatewayUsageState = { schemaVersion: 1, allocations: {}, closedBytes: {} };
+      const planeLedger: GatewayUsageLedger = {
+        read: () => state,
+        write: (next) => {
+          state = next;
+        },
+      };
+      const gatewaySelection = {
+        currentGatewayId: undefined,
+        usageLedger: planeLedger,
+      } as unknown as CapacityDaemonIntegrationConfig['gatewaySelection'];
+      const integration = createCapacityDaemonIntegration({
+        ...config(dir),
+        gatewaySelection,
+        requireDurableStores: true,
+      });
+      // The integration must adopt the plane's single ledger instance, not a second writer.
+      expect(integration.usageLedger).toBe(planeLedger);
+
+      setupProvisioning(integration);
+      const plan = makePlan({
+        tenantId: 'tenant-1',
+        planId: 'plan-1',
+        targetThroughputMbps: 10,
+        durationDays: 7,
+        region: 'us',
+        destinationPrefix: '198.51.100.0/24',
+        correlationId: 'corr-plane-ledger',
+      });
+      const result = await integration.adapter.execute(plan, makeContext());
+      expect(result.status).toBe('success');
+
+      const session = await integration.service.getSessionByTenantAndPlan('tenant-1', 'plan-1');
+      expect(session?.allocation?.allocationId).toBeDefined();
+      // Activation seeded the allocation through the plane's ledger instance...
+      expect(state.allocations[session!.allocation!.allocationId]).toMatchObject({
+        gatewayId: 'gateway-1',
+        interfaceName: 'wg-actual0',
+      });
+      // ...and no competing writer touched the state directory's ledger file.
+      expect(existsSync(join(dir, 'gateway-usage.json'))).toBe(false);
+      (integration.service as unknown as { stopUsageMetering(id: string): void }).stopUsageMetering(
+        session?.sessionId ?? '',
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('opens its own file-backed ledger when the plane has no metering ledger', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'irp-daemon-capacity-fallback-ledger-'));
+    try {
+      const integration = createCapacityDaemonIntegration({ ...config(dir) });
+      // No plane ledger configured: the integration falls back to a file-backed ledger on the
+      // state directory and validates it for durable mode.
+      expect(integration.usageLedger).toBeDefined();
+      expect(integration.usageLedger!.read()).toMatchObject({ schemaVersion: 1 });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
