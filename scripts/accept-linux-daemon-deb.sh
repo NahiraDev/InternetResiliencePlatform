@@ -175,6 +175,12 @@ FINALIZED=0
 EVIDENCE_RESULT=FAIL
 EVIDENCE_REASON=""
 LAB_PID=""
+# Set only after THIS run created the corresponding artifact, so the EXIT trap
+# never removes pre-existing operator files and read-only preflights clean nothing.
+GATEWAY_CRED_PREEXISTED=0
+GATEWAY_CRED_PROVISIONED=0
+GATEWAY_DROPIN_WRITTEN=0
+ACCEPT_PROBE_WRITTEN=0
 
 finalize_evidence() {
   local rc=$?
@@ -184,6 +190,31 @@ finalize_evidence() {
   if [ -n "${LAB_PID:-}" ]; then
     kill "$LAB_PID" 2>/dev/null || true
     LAB_PID=""
+  fi
+  # A failed or interrupted run must never leave its own test artifacts behind: apt purge
+  # only removes package-owned files, so anything this run provisioned outside the package
+  # (the gateway credential, the credential-delivery test drop-in, the credential probe
+  # unit) would survive and poison the next run. Every removal is flag-guarded: the success
+  # path already removes these itself, pre-existing files are never touched, and the key
+  # material staged in $WORK is dropped even when the evidence-write fallback keeps $WORK.
+  rm -f "$WORK/credential.hold" "$WORK/priv.pattern"
+  local test_artifacts_cleaned=0
+  if [ "$ACCEPT_PROBE_WRITTEN" = 1 ]; then
+    rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service
+    rm -f /usr/local/lib/irp-acceptance/credential-probe.sh
+    rmdir /usr/local/lib/irp-acceptance 2>/dev/null || true
+    test_artifacts_cleaned=1
+  fi
+  if [ "$GATEWAY_DROPIN_WRITTEN" = 1 ]; then
+    rm -f /etc/systemd/system/irp-daemon.service.d/zz-test-credential-delivery.conf
+    rm -rf /run/irp-test-credentials
+    test_artifacts_cleaned=1
+  fi
+  if [ "$test_artifacts_cleaned" = 1 ]; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  if [ "$GATEWAY_CRED_PROVISIONED" = 1 ]; then
+    rm -f /etc/credstore/irp-wireguard-key
   fi
   if [ "$EVIDENCE_RESULT" = PASS ] && [ "$rc" != 0 ]; then
     EVIDENCE_RESULT=FAIL
@@ -337,6 +368,13 @@ wait_up() {
   fail "daemon did not answer irp status within 60s: $(cat "$WORK/status.err")"
 }
 
+# The package must never bake a credential in. Remember whether one pre-existed so the
+# post-install check can attribute creation correctly: a credential already on the host is
+# operator state, not package output. The gateway section still requires a strictly clean
+# host before it provisions anything of its own.
+GATEWAY_CRED_PREEXISTED=0
+if [ -e /etc/credstore/irp-wireguard-key ]; then GATEWAY_CRED_PREEXISTED=1; fi
+
 echo '== install'
 # apt resolves the package's declared dependencies (wireguard-tools, iproute2, ...): a clean host
 # must not need them pre-installed. dpkg -i is the fallback where no package archive is reachable.
@@ -359,7 +397,11 @@ echo '== gateway provisioning files'
 [ -f /usr/share/doc/irp-daemon/debian-wireguard-gateway.md ] || fail 'gateway doc missing'
 dpkg-query -W -f='${Depends}\n' irp-daemon | grep -q 'wireguard-tools' || fail 'wireguard-tools is not a dependency'
 command -v wg >/dev/null || fail 'wg not installed by the dependency'
-[ ! -e /etc/credstore/irp-wireguard-key ] || fail 'the package must not create a credential'
+if [ "$GATEWAY_CRED_PREEXISTED" = 1 ]; then
+  echo 'NOTE  a credential pre-existed on this host; it is not attributed to the package (the gateway section still requires a clean host)'
+else
+  [ ! -e /etc/credstore/irp-wireguard-key ] || fail 'the package must not create a credential'
+fi
 ! grep -Eq '^(IRP_TUNNEL_ENABLED|IRP_WIREGUARD_[A-Z_]+|IRP_GATEWAY_[A-Z_]+)=' "$ENV_FILE" || fail 'gateway enabled by default'
 pass 'provisioning tool and doc installed, wireguard-tools required, gateway off by default'
 
@@ -437,13 +479,74 @@ if [ "$SYSTEMD" = 1 ]; then
   systemctl is-active --quiet systemd-resolved.service || fail 'systemd-resolved.service is not active'
   (
     set -euo pipefail
-    # systemd-resolved deliberately rejects SetLinkDNS for the loopback device.
-    # Select a real link in this disposable container and never touch the host network.
-    dns_link="$(ip -o link show | awk -F': ' '{ name=$2; sub(/@.*/, "", name); if (name != "" && name != "lo") { print name; exit } }')"
-    [ -n "$dns_link" ] || {
-      echo 'FAIL  no non-loopback network link is available for the DNS authorization test' >&2
-      exit 1
+    # systemd-resolved deliberately rejects SetLinkDNS for the loopback device, and
+    # deliberately answers LinkBusy for links owned by another network manager
+    # (systemd-networkd / NetworkManager). IRP never stops, disables or reconfigures a
+    # manager, so the end-to-end test needs a link that resolved itself manages:
+    # prefer the first non-loopback link no manager owns. When every link is
+    # manager-owned, verify the packaged Polkit grants directly via pkcheck and record
+    # the end-to-end skip honestly instead of mutating a managed link.
+    link_is_unmanaged() { # $1 = link name; exit 0 only when no network manager owns it
+      local link=$1 setup state
+      if command -v networkctl >/dev/null 2>&1; then
+        setup="$(networkctl list 2>/dev/null | awk -v l="$link" '$2 == l { print $5 }')"
+        case "$setup" in unmanaged | "") ;; *) return 1 ;; esac
+      fi
+      if command -v nmcli >/dev/null 2>&1; then
+        state="$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v l="$link" '$1 == l { print $2; exit }')"
+        case "$state" in unmanaged | disconnected | "") ;; *) return 1 ;; esac
+      fi
+      return 0
     }
+    dns_link=""
+    while read -r candidate; do
+      if [ -z "$candidate" ] || [ "$candidate" = lo ]; then continue; fi
+      if link_is_unmanaged "$candidate"; then dns_link="$candidate"; break; fi
+    done < <(ip -o link show | awk -F': ' '{ name=$2; sub(/@.*/, "", name); print name }')
+
+    if [ -z "$dns_link" ]; then
+      # Every non-loopback link is owned by a network manager. resolved answers
+      # LinkBusy to SetDNS on such links, and the manager's own D-Bus API needs
+      # Polkit actions IRP intentionally does not grant. Prove the exact packaged
+      # grants via pkcheck rather than touching DNS on a managed link.
+      echo 'WARN  every non-loopback link is owned by a network manager; systemd-resolved returns'
+      echo 'WARN  LinkBusy on manager-owned links and IRP never reconfigures the manager.'
+      echo 'WARN  verifying the packaged Polkit grants directly via pkcheck (end-to-end SetDNS skipped).'
+      for action in org.freedesktop.resolve1.set-dns-servers \
+        org.freedesktop.resolve1.set-domains \
+        org.freedesktop.resolve1.revert \
+        org.freedesktop.resolve1.set-default-route; do
+        pkaction --action-id "$action" --verbose >/dev/null 2>&1 || {
+          echo "FAIL  Polkit action does not exist: $action" >&2
+          exit 1
+        }
+      done
+      pkcheck_granted() { # $1 = Polkit action id; exit 0 only when the irp account is authorized
+        local action=$1 rc=0
+        runuser -u irp -- env IRP_PKCHECK_ACTION="$action" bash -c '
+          sleep 15 & probe=$!
+          pkcheck --action-id "$IRP_PKCHECK_ACTION" --process "$probe" >/dev/null 2>&1 || rc=$?
+          kill "$probe" 2>/dev/null
+          exit "$rc"
+        ' || rc=$?
+        return "$rc"
+      }
+      pkcheck_granted org.freedesktop.resolve1.set-dns-servers || {
+        echo 'FAIL  User=irp is not authorized for org.freedesktop.resolve1.set-dns-servers; the packaged Polkit rule is not effective' >&2
+        exit 1
+      }
+      for neg in org.freedesktop.resolve1.set-domains \
+        org.freedesktop.resolve1.revert \
+        org.freedesktop.resolve1.set-default-route; do
+        if pkcheck_granted "$neg"; then
+          echo "FAIL  User=irp unexpectedly received authorization for $neg" >&2
+          exit 1
+        fi
+      done
+      pass 'User=irp is authorized only for resolve1.set-dns-servers (pkcheck); end-to-end SetDNS skipped because every link is owned by a network manager'
+      exit 0
+    fi
+
     original_dns="$(resolvectl dns "$dns_link" | sed 's/^[^:]*:[[:space:]]*//')"
     restore_link_dns() {
       if [ -n "${original_dns//[[:space:]]/}" ]; then
@@ -538,17 +641,21 @@ gateway_acceptance() {
   echo '== gateway: systemd credential delivery on this machine'
   install -d -m 0700 /etc/credstore
   printf 'probe\n' >/etc/credstore/irp-acceptance-probe; chmod 0600 /etc/credstore/irp-acceptance-probe
-  cat >/run/irp-credential-probe.sh <<'PROBE'
+  ACCEPT_PROBE_WRITTEN=1
+  # /run is noexec on some hardened images (e.g. Debian 13 cloud), so the probe
+  # executable lives on the root filesystem; the unit file itself may stay in /run.
+  install -d -m 0755 /usr/local/lib/irp-acceptance
+  cat >/usr/local/lib/irp-acceptance/credential-probe.sh <<'PROBE'
 #!/bin/sh
 test "$(cat "$CREDENTIALS_DIRECTORY/irp-acceptance-probe")" = probe
 PROBE
-  chmod 0755 /run/irp-credential-probe.sh
+  chmod 0755 /usr/local/lib/irp-acceptance/credential-probe.sh
   cat >/run/systemd/system/irp-credential-probe.service <<'UNIT'
 [Service]
 Type=oneshot
 User=irp
 ImportCredential=irp-acceptance-probe
-ExecStart=/run/irp-credential-probe.sh
+ExecStart=/usr/local/lib/irp-acceptance/credential-probe.sh
 UNIT
   systemctl daemon-reload
   if systemctl start irp-credential-probe.service 2>/dev/null; then
@@ -570,13 +677,15 @@ UNIT
 Environment=CREDENTIALS_DIRECTORY=/run/irp-test-credentials
 ExecStartPre=+/bin/sh -c 'rm -rf /run/irp-test-credentials; if [ -f /etc/credstore/irp-wireguard-key ]; then install -d -m 0700 -o irp /run/irp-test-credentials; install -m 0400 -o irp /etc/credstore/irp-wireguard-key /run/irp-test-credentials/irp-wireguard-key; fi'
 DROPIN
+    GATEWAY_DROPIN_WRITTEN=1
     systemctl daemon-reload
     CREDENTIAL_DELIVERY=test-dropin
   else
     rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service
     fail 'this machine cannot deliver systemd credentials to a service (environment limitation, independent of irp-daemon)'
   fi
-  rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service /run/irp-credential-probe.sh
+  rm -f /etc/credstore/irp-acceptance-probe /run/systemd/system/irp-credential-probe.service /usr/local/lib/irp-acceptance/credential-probe.sh
+  rmdir /usr/local/lib/irp-acceptance 2>/dev/null || true
   systemctl daemon-reload
 
   cp "$ENV_FILE" "$env_backup"
@@ -584,6 +693,10 @@ DROPIN
 
   echo '== gateway: secure credential provisioning'
   [ ! -e "$cred" ] || fail 'credential exists on a clean host'
+  # The strict check above guarantees no credential exists here, so any file appearing
+  # after this point belongs to this run — flag it before provisioning so even a partial
+  # write from a failed run is cleaned up by the EXIT trap.
+  GATEWAY_CRED_PROVISIONED=1
   pub="$(irp-provision-wireguard-key --generate 2>"$WORK/provision.err")" || fail "key provisioning failed: $(cat "$WORK/provision.err")"
   [ "$(stat -c '%U:%G %a' "$cred")" = 'root:root 600' ] || fail "credential is not root:root 0600: $(stat -c '%U:%G %a' "$cred")"
   priv="$(cat "$cred")"

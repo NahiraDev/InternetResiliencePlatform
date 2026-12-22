@@ -49,7 +49,7 @@ confirmed inside a container) are listed beside the problems.
 |---|---|
 | `invalid-configuration` | an `IRP_WIREGUARD_*` value is malformed or missing; the message names the variable |
 | `credentials-directory-missing` | the unit did not hand over credentials (old systemd, unit overridden) |
-| `credential-unavailable` | no `/etc/credstore/irp-wireguard-key`, wrong mode (must not be group/other accessible), larger than 128 bytes, or not a valid key |
+| `credential-unavailable` | the key was not delivered, or the delivered file is unsafe: any other-access bit, any group write/execute bit, group-read on a file not owned by root:root (systemd delivers credentials as root:root `0440` plus an ACL for the service user), larger than 128 bytes, or not a valid key. The operator source in `/etc/credstore/irp-wireguard-key` stays root:root `0600` |
 | `tool-missing` | `wg` or `ip` not installed |
 | `capability-missing` | the process lacks `CAP_NET_ADMIN` (unit overridden) |
 | `wireguard-unavailable` | the host can create no WireGuard interface (module missing) |

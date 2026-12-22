@@ -500,17 +500,39 @@ export async function createGatewayEgressLab(
         'lo',
         ...(addressFamily === 'ipv6' ? ['nodad'] : []),
       ]);
+      // The lab's simulated uplinks install default routes in this namespace. The host may
+      // already carry its own default route — systemd-networkd and NetworkManager typically
+      // use metric 100 — and the kernel rejects a second default at the same prefix+metric
+      // with EEXIST. Pick the first free pair at or above 100 so the lab never collides with
+      // the host's routing. IRP's own reserved failover metrics (10 for IPv4,
+      // IPV6_UPLINK_RESERVED_METRIC for IPv6) stay below these, and the preferred-before-
+      // secondary ordering is preserved. Where no default route conflicts (the CI container),
+      // the selection is 100/200 exactly as before.
+      const usedDefaultMetrics = new Set(
+        (
+          await run('ip', [...ipFamilyArgs, 'route', 'show', 'default'])
+        ).stdout
+          .split('\n')
+          .flatMap((line) => [...line.matchAll(/\bmetric\s+(\d+)/g)].map((m) => Number(m[1]))),
+      );
+      const nextFreeMetric = (from: number): number => {
+        let metric = from;
+        while (usedDefaultMetrics.has(metric)) metric += 100;
+        return metric;
+      };
+      const primaryMetric = nextFreeMetric(100);
+      const secondaryMetric = nextFreeMetric(primaryMetric + 100);
       uplinks.push(
         {
           interfaceName: underlayInterface,
           nextHop: peerUnderlayAddress,
-          metric: 100,
+          metric: primaryMetric,
           family: addressFamily,
         },
         {
           interfaceName: secondUplink.client,
           nextHop: secondUplink.peerAddress,
-          metric: 200,
+          metric: secondaryMetric,
           family: addressFamily,
         },
       );
