@@ -1,32 +1,18 @@
 # Active Work
 
-## Superseding live reconciliation — 2026-12-22
+## Current live status — 2026-12-22
 
-The initial verified baseline at the start of this work was `8101df82d99d2e9716a00ef031caf987ac7a8941` (PR #698). PR #699 subsequently merged to `main` at `e9422a39b1b884345b62045089bd0475816dfc21`; the implementation branch was rebased/advanced onto that exact current main and is 6 commits ahead, 0 behind. This section supersedes older top-level SHA/PR/issue snapshots below; older records remain historical evidence and must not be read as the current live state.
+- **Repository:** `NahiraDev/InternetResiliencePlatform`
+- **Main:** `e9422a39b1b884345b62045089bd0475816dfc21` (PR #699 merge).
+- **Active PR:** [#700 — destination-aware autonomous Linux path scoring](https://github.com/NahiraDev/InternetResiliencePlatform/pull/700), branch `feature/linux-autonomous-destination-reachability`, head `96fd10e5d28f1ab66a0a66d01de7cc07cdb3e8a5`; 9 commits ahead, 0 behind main; open, not merged.
+- **Product status:** prerelease / developer-preview, not production-certified.
+- **User outcome:** after install and required OS authorization, the user turns on ordinary Wi-Fi/Ethernet; IRP automatically handles international destination/path selection without a separately configured VPN/proxy, personal VPS, country/gateway selection or manual network edits.
+- **Architecture:** preserve all existing subsystems and the single canonical `@irp/resilience-runtime`; do not introduce a parallel control plane.
+- **Latest exact-head checks:** Linux Primary Device, CI, Linux Daemon Package, Dependency Review and cross-platform workflows are pending/in progress on `96fd10e`. Earlier head `ed3db2d` passed Linux Primary Device, namespace E2E, Architecture Contract and .deb build; the package clean-install issue found there was fixed on a later commit. Verify the exact current SHA before any merge.
+- **Open trackers:** #272 (master mission), #323 (physical Linux acceptance/evidence), #411 (hosted API/database), #463 (real authorized international capacity and zero-touch bootstrap). #463 is OPEN again; real provider-backed egress is not yet proven.
+- **Known follow-on gaps:** platform-managed publisher trust/bootstrap, dynamic gateway provider registration/revocation without daemon restart, DNS path-specific resolution, real authorized capacity and credential lifecycle, real destination/throughput verification, physical host acceptance and sustained soak.
 
-- Live PR search returned no open PRs before this implementation branch was created.
-- Exact-SHA Actions on the initial main baseline: Runtime Lab, System Assurance and IRP Release passed; CI and Linux Daemon Package failed. See [CI](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066628889), [Linux Daemon Package](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066630397), [System Assurance](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066628790), [Runtime Lab](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066628754), and [IRP Release](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51072050683).
-- Current active branch: `feature/linux-autonomous-destination-reachability`, based on main `e9422a39b1b884345b62045089bd0475816dfc21`; latest head `6a906705fc26252a1e83fd72d1f14b658311e59b` (PR #700). It adds interface-bound HTTPS destination evidence to the existing Linux RoutingEngine, bypasses environment proxies, and bounds probes with TTL/LRU cache + in-flight coalescing. It is read-only; route mutation and final verification/rollback remain in the canonical runtime.
-- Issue #463 was CLOSED/completed while its own text still recorded real authorized egress and G9 evidence as blocked. It has been reopened; no real provider-backed egress or physical-hardware proof is inferred from source presence.
-- Product status remains prerelease/developer-preview, not production-certified. Namespace/QEMU/container evidence is not physical-device acceptance.
-
-
-Canonical coordination record for parallel agents. Keep this file short and factual. Detailed product intent lives in [`docs/PRODUCT_GOALS.md`](../docs/PRODUCT_GOALS.md); verified implementation truth lives in [`PROJECT_STATE.md`](../PROJECT_STATE.md).
-
-## Current baseline
-
-- Repository: `NahiraDev/InternetResiliencePlatform`
-- Default branch: `main`
-- Reviewed main SHA: `a7988612` (merge of PR #696 `fix/issue-323-final-validation`: daemon TS2379 build fix `27ea02de` + prerelease readiness check fix `21eb157d`; on top of `118b501c` — PR #684 capacity-end automatic replacement, PR #683 single usage ledger, PR #682 per-device cloud policy; tag `v0.4.0` target `d1801b8f`). Release workstreams #667/#669/#671/#673/#675/#677/#680/#682/#683 are merged, all workspace versions are `0.4.0`; one PR is pending owner merge: `fix/accept-dns-manager-aware-link` (#323 acceptance-tooling fixes).
-- Product status: prerelease / developer-preview; not production-certified.
-- Immediate delivery target: real Linux Full Client, Debian 13 reference platform.
-- Canonical production orchestration authority: `@irp/resilience-runtime`.
-- Latest merged slices on main (in addition to those listed below): PR #658 (ci: repair broken lockfile and network-intelligence merge damage on `05693673`).
-- **Local Linux validation against `7049cd96` (PR #658 source), namespace + disposable Debian 13 container evidence — not physical hardware:**
-  - Packaged-daemon namespace soak (`scripts/soak-linux-daemon.mjs`, `unshare -n`, 10 min, 6 rounds): PASS — 6/6 failovers verified (max 5025 ms), 108 samples, 0 scheduler failures, 0 violations; 12/12 opt-in controlled-failback checks passed (dwell gate first return 134626 ms, probe gate 19062 ms); committed routes preserved across SIGKILL + restart; route journal + capacity/decision/incident state files persisted; RSS 98956–118264 KB, fds 99–100. Report: `/tmp/opencode/soak-report-1797630184.json`.
-  - Debian 13 package lifecycle acceptance (`scripts/accept-linux-daemon-deb.sh` in Debian 13 systemd container, `IRP_ACCEPT_CREDENTIAL_WORKAROUND=1` for container systemd credential limitation): PASS — apt install with dependency resolution, root-owned no-symlink layout, `User=irp` + hardened systemd unit, CLI on PATH, `irp status` exit 3 before start / degraded after, 15s stability, restart, stop; config preserved across reinstall; credential root-only & never logged; gateway accepted on kernel WireGuard (handshake both sides, destination via tunnel, endpoint pinned), recovered after SIGKILL, reverted cleanly by operator (idempotent, survives restart), survives upgrade; remove/reinstall leaves no broken paths; purge removes user/group/state/config. Live systemd-resolved/DNS test skipped in this container (no external package mirror); Polkit rule file verified installed and scoped to `User=irp`/`SetLinkDNS` only. Report: `/tmp/opencode/acceptance-debian13-1797631244.log`.
-  - DNS/Polkit integration suite (`apps/daemon/src/linux-dns-polkitt.integration.test.ts`, 15/15 tests pass in Debian 13 container with real systemd-resolved + polkitd + D-Bus): irp service account can SetLinkDNS via packaged Polkit rule; unauthorized identities denied ("Interactive authentication required"); DNS state changes on link and is restored; DnsRestoreJournal captures/readbacks/restores resolvers; daemon startup restore consumes pending journal record; restore failure keeps record and reports pending; no unauthorized DNS mutation. Daemon tests run as `irp` with `CAP_NET_ADMIN`. Container evidence only; not physical hardware.
-- Open master/workstream trackers: #272, #323, #411, #463. #410 is CLOSED and must not be reopened without evidence of a regressed acceptance criterion.
+Historical snapshots further down this file may refer to earlier SHAs, issues or releases. The live status above takes precedence; inspect the current branch and exact-head CI before starting work.
 
 ## Current priority order
 
