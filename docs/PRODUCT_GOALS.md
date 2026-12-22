@@ -15,9 +15,17 @@ IRP is not merely a VPN client, proxy switcher, DNS changer, speed test, dashboa
 
 **The product outcome is reliable access to the networks, applications and services the user needs, with the least unnecessary disruption, overhead, cost and manual intervention.**
 
+### Explicit end-user outcome — automatic international access
+
+The intended first-use experience is: after installation and the one-time operating-system permissions required for safe network management, the user turns on ordinary Wi-Fi or Ethernet and IRP autonomously works to provide usable access to international destinations. The user must not have to install or configure a separate VPN/proxy application, rent or administer a personal VPS, choose a country, pick a gateway, or hand-edit DNS, routes or tunnels.
+
+IRP hides transport complexity from the user. It discovers available local uplinks and authorized remote capacity, measures destination reachability from candidate paths, selects and establishes the best policy-compliant path through the existing canonical runtime, verifies real destination/egress outcomes, and recovers or rolls back when a path fails. Existing routing, DNS, tunnel, gateway, capacity, multi-uplink, Direct Mode, security, observability, learning and recovery capabilities are retained and integrated; this goal does not authorize a parallel control plane.
+
+The product must not impose arbitrary country allowlists or require the user to select a region. This is not a promise of bandwidth from nowhere: a working international path needs a reachable physical/independent uplink or an authorized reachable remote peer/provider. IRP must keep discovering and retrying available legitimate paths and must report a real blocker honestly rather than fabricate connectivity.
+
 ## 2. The user's intended experience
 
-After installation and explicit configuration, a user should not need to manually diagnose every outage, choose a route for every application, repeatedly switch DNS, or keep a dashboard open.
+After installation and the one-time operating-system permissions required for safe network management, a user should only need to turn on ordinary Wi-Fi or Ethernet. IRP should handle destination analysis, path discovery, route selection, tunnel/gateway lifecycle, verification and recovery without requiring a separate user-managed VPN/proxy.
 
 IRP should:
 

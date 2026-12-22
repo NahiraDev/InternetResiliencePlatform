@@ -39,6 +39,7 @@ import {
 import { LinuxMptcpManager, createMptcpCommandRunner } from './linux-mptcp-management.js';
 import { createMptcpContract } from './linux-mptcp-contract.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
+import { LinuxDestinationReachabilityPolicyProvider } from './linux-destination-reachability-policy.js';
 import {
   createLinuxGatewaySelectionPlane,
   GATEWAY_TRANSACTION_FILE,
@@ -127,6 +128,17 @@ export interface LinuxNetworkControlPlaneOptions {
   readonly destinationProbe?: {
     readonly port: number;
     readonly timeoutMs?: number;
+  };
+  /**
+   * Add read-only, interface-bound HTTPS evidence to canonical route candidate scoring.
+   * Undefined keeps direct composition tests/embedders opt-in; LinuxProductionRuntime enables
+   * this by default. Set false only when the host explicitly disables adaptive path probing.
+   */
+  readonly destinationReachability?: false | {
+    readonly timeoutMs?: number;
+    readonly defaultPort?: number;
+    readonly cacheTtlMs?: number;
+    readonly maxCacheEntries?: number;
   };
   /**
    * Local uplink failover between existing uplinks: moves the host's IPv4 default route from an
@@ -298,6 +310,14 @@ export function createLinuxNetworkControlPlane(
     principal: NETWORK_ROUTE_PRINCIPAL,
     ...(metrics ? { metrics } : {}),
   });
+  if (options.destinationReachability !== undefined && options.destinationReachability !== false) {
+    routing.registerPolicy(
+      new LinuxDestinationReachabilityPolicyProvider({
+        ...options.destinationReachability,
+        ...(netns ? { netns } : {}),
+      }),
+    );
+  }
 
   if (options.uplinkFailover && (options.gatewaySelection || options.enableGatewaySelection)) {
     throw new Error(

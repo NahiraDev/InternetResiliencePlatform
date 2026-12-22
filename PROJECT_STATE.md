@@ -1,5 +1,16 @@
 # PROJECT_STATE — InternetResiliencePlatform
 
+## Superseding live reconciliation — 2026-12-22
+
+The exact current default-branch baseline at the start of this work is `8101df82d99d2e9716a00ef031caf987ac7a8941` (PR #698). This section supersedes older top-level SHA/PR/issue snapshots below; older records remain historical evidence and must not be read as the current live state.
+
+- Live PR search returned no open PRs before this implementation branch was created.
+- Exact-SHA Actions: Runtime Lab and System Assurance passed; IRP Release passed; CI and Linux Daemon Package failed. See [CI](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066628889), [Linux Daemon Package](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066630397), [System Assurance](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066628790), [Runtime Lab](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51066628754), and [IRP Release](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51072050683).
+- Current active branch: `feature/linux-autonomous-destination-reachability`, created from that exact main SHA. First source slice: candidate-interface HTTPS reachability scoring in the existing Linux RoutingEngine, bounded by TTL/LRU cache and in-flight coalescing. It is read-only and does not create a second control plane. The final canonical transaction verifier still owns commit/rollback.
+- Issue #463 was CLOSED/completed while its own text still recorded real authorized egress and G9 evidence as blocked. It has been reopened; no real provider-backed egress or physical-hardware proof is inferred from source presence.
+- Product status remains prerelease/developer-preview, not production-certified. Namespace/QEMU/container evidence is not physical-device acceptance.
+
+
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
 **Product status:** prerelease / developer-preview; not production-certified.  
