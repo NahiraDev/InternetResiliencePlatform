@@ -84,14 +84,16 @@ describe('LinuxDestinationReachabilityPolicyProvider', () => {
   });
 
   it('coalesces concurrent probes and caches by destination, port and interface', async () => {
-    let resolveProbe: ((value: HttpsProbeResult) => void) | undefined;
-    const probe = vi.fn<LinuxDestinationPathProbe>(
-      () => new Promise((resolve) => (resolveProbe = resolve)),
-    );
+    let resolveProbe!: (value: HttpsProbeResult) => void;
+    const pendingResult = new Promise<HttpsProbeResult>((resolve) => {
+      resolveProbe = resolve;
+    });
+    const probe = vi.fn<LinuxDestinationPathProbe>(() => pendingResult);
     const provider = new LinuxDestinationReachabilityPolicyProvider({ probe });
     const first = provider.evaluate(context());
     const second = provider.evaluate(context());
-    resolveProbe?.(probeResult());
+    expect(probe).toHaveBeenCalledTimes(1);
+    resolveProbe(probeResult());
 
     await expect(Promise.all([first, second])).resolves.toEqual([
       {
