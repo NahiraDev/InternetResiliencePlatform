@@ -22,6 +22,8 @@
  */
 
 import { createPublicKey } from 'node:crypto';
+import type { ConnectivityResource } from '@irp/connectivity';
+import type { DiscoveredRoute } from '@irp/routing';
 import {
   closeSync,
   existsSync,
@@ -56,6 +58,39 @@ import {
   INTERFACE_NAME_PATTERN,
   WIREGUARD_KEY_PATTERN,
 } from './linux-wireguard.js';
+
+/**
+ * Select the real host interface for newly enrolled gateway underlays.
+ *
+ * Only an active kernel default route on an interface discovered by the Linux host provider is
+ * eligible. Known IRP-managed VPN routes are excluded to avoid accidentally nesting a community
+ * gateway over another managed tunnel. The lowest kernel metric wins, with IPv4 preferred on ties.
+ */
+export function selectDefaultLinuxHostUnderlaySourceId(
+  routes: readonly DiscoveredRoute[],
+  resources: readonly ConnectivityResource[],
+): string | undefined {
+  const activeInterfaces = new Set(
+    resources
+      .filter((resource) => resource.state === 'active' || resource.state === 'degraded')
+      .map((resource) => resource.interfaceName ?? resource.id),
+  );
+  const defaultRoute = routes
+    .filter(
+      (route) =>
+        route.prefix === 0 &&
+        route.state === 'active' &&
+        route.interfaceName !== undefined &&
+        activeInterfaces.has(route.interfaceName) &&
+        route.metadata?.['pathType'] !== 'vpn',
+    )
+    .sort(
+      (left, right) =>
+        (left.metric ?? 0) - (right.metric ?? 0) ||
+        (left.family === 'ipv4' ? -1 : 1),
+    )[0];
+  return defaultRoute?.interfaceName ? `linux-host:${defaultRoute.interfaceName}` : undefined;
+}
 
 export interface GatewayFeedOfferCore {
   readonly gatewayId: string;
@@ -330,7 +365,10 @@ export class LinuxGatewayFeedIngester {
   constructor(
     readonly enrollmentPath: string,
     private readonly config: GatewayFeedConfig,
-    private readonly deps: { readonly now?: () => Date } = {},
+    private readonly deps: {
+      readonly now?: () => Date;
+      readonly resolveDefaultUnderlaySourceId?: () => Promise<string | undefined>;
+    } = {},
   ) {}
 
   lastError(): string | undefined {
@@ -422,6 +460,19 @@ export class LinuxGatewayFeedIngester {
         )
       : { gateways: [] };
     const byId = new Map(existing.gateways.map((gateway) => [gateway.gatewayId, gateway]));
+    let defaultUnderlaySourceId = this.config.defaultUnderlaySourceId;
+    if (
+      defaultUnderlaySourceId === undefined &&
+      verified.some((offer) => !byId.has(offer.gatewayId))
+    ) {
+      try {
+        defaultUnderlaySourceId = await this.deps.resolveDefaultUnderlaySourceId?.();
+      } catch {
+        // Underlay discovery is best-effort and read-only. Without a proven interface, do not
+        // enroll a new gateway with a guessed source; continue reconciling existing entries.
+        defaultUnderlaySourceId = undefined;
+      }
+    }
     let enrolled = 0;
     let updated = 0;
     let trustReset = 0;
@@ -466,11 +517,11 @@ export class LinuxGatewayFeedIngester {
           trusted,
         });
         updated += 1;
-      } else if (this.config.defaultUnderlaySourceId) {
+      } else if (defaultUnderlaySourceId) {
         byId.set(offer.gatewayId, {
           ...base,
           credentialRef: offer.credentialRef ?? 'irp-wireguard-key',
-          underlaySourceId: this.config.defaultUnderlaySourceId,
+          underlaySourceId: defaultUnderlaySourceId,
           trusted: false,
         });
         enrolled += 1;

@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { canonicalSecurityPayload, sha256Hex } from '@irp/gateway-registry';
 import {
   LinuxGatewayFeedIngester,
+  selectDefaultLinuxHostUnderlaySourceId,
   gatewayOfferCore,
   parseGatewayFeedTrustedKeys,
   type GatewayFeedOffer,
@@ -105,7 +106,11 @@ const ingesterFor = (
   path: string,
   publisher: Publisher,
   fetch: (url: string) => Promise<string>,
-  extra: { defaultUnderlaySourceId?: string; now?: () => Date } = {},
+  extra: {
+    defaultUnderlaySourceId?: string;
+    now?: () => Date;
+    resolveDefaultUnderlaySourceId?: () => Promise<string | undefined>;
+  } = {},
 ) =>
   new LinuxGatewayFeedIngester(
     path,
@@ -119,24 +124,93 @@ const ingesterFor = (
         ? { defaultUnderlaySourceId: extra.defaultUnderlaySourceId }
         : {}),
     },
-    extra.now ? { now: extra.now } : {},
+    {
+      ...(extra.now ? { now: extra.now } : {}),
+      ...(extra.resolveDefaultUnderlaySourceId
+        ? { resolveDefaultUnderlaySourceId: extra.resolveDefaultUnderlaySourceId }
+        : {}),
+    },
   );
+
+  it('selects the lowest-metric active host default route and excludes managed VPN routes', () => {
+    const result = selectDefaultLinuxHostUnderlaySourceId(
+      [
+        {
+          destination: 'default',
+          prefix: 0,
+          interfaceName: 'wg0',
+          metric: 1,
+          state: 'active',
+          family: 'ipv4',
+          metadata: { pathType: 'vpn' },
+        },
+        {
+          destination: 'default',
+          prefix: 0,
+          interfaceName: 'wlp0s20f3',
+          metric: 600,
+          state: 'active',
+          family: 'ipv4',
+          metadata: { pathType: 'direct' },
+        },
+        {
+          destination: 'default',
+          prefix: 0,
+          interfaceName: 'eth0',
+          metric: 100,
+          state: 'active',
+          family: 'ipv4',
+          metadata: { pathType: 'direct' },
+        },
+        {
+          destination: 'default',
+          prefix: 0,
+          interfaceName: 'down0',
+          metric: 10,
+          state: 'active',
+          family: 'ipv4',
+          metadata: { pathType: 'direct' },
+        },
+      ],
+      [
+        { providerId: 'linux-host', id: 'wlp0s20f3', interfaceName: 'wlp0s20f3', state: 'active' },
+        { providerId: 'linux-host', id: 'eth0', interfaceName: 'eth0', state: 'active' },
+      ] as import('@irp/connectivity').ConnectivityResource[],
+    );
+
+    expect(result).toBe('linux-host:eth0');
+  });
+
+  it('does not select a default route without an active host interface', () => {
+    const result = selectDefaultLinuxHostUnderlaySourceId(
+      [
+        {
+          destination: 'default',
+          prefix: 0,
+          interfaceName: 'eth0',
+          metric: 10,
+          state: 'active',
+          family: 'ipv4',
+          metadata: { pathType: 'direct' },
+        },
+      ],
+      [],
+    );
+
+    expect(result).toBeUndefined();
+  });
 
 describe('LinuxGatewayFeedIngester', () => {
   it('enrolls a verified offer untrusted, with the configured default underlay', async () => {
     const publisher = makePublisher();
     const path = tempEnrollmentPath();
-    const ingester = ingesterFor(path, publisher, async () =>
-      feedJson([signOffer(offerCore(), publisher)]),
-    );
-    // configure underlay via re-construction with default
+    // Configure underlay explicitly for the compatibility path.
     const withUnderlay = ingesterFor(
       path,
       publisher,
       async () => feedJson([signOffer(offerCore(), publisher)]),
       { defaultUnderlaySourceId: 'linux-host:eth0' },
     );
-    void ingester;
     const result = await withUnderlay.refresh();
     expect(result).toMatchObject({
       verified: 1,
@@ -154,6 +228,48 @@ describe('LinuxGatewayFeedIngester', () => {
       underlaySourceId: 'linux-host:eth0',
       endpointHost: '198.51.100.10',
     });
+  });
+
+  it('discovers the active Linux default-route interface when no underlay is configured', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    let resolverCalls = 0;
+    const ingester = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([signOffer(offerCore(), publisher)]),
+      {
+        resolveDefaultUnderlaySourceId: async () => {
+          resolverCalls += 1;
+          return 'linux-host:wlp0s20f3';
+        },
+      },
+    );
+
+    const result = await ingester.refresh();
+
+    expect(resolverCalls).toBe(1);
+    expect(result).toMatchObject({ verified: 1, enrolled: 1, skippedNoUnderlay: 0 });
+    expect(readLinuxGatewayEnrollmentFile(path).gateways[0]).toMatchObject({
+      underlaySourceId: 'linux-host:wlp0s20f3',
+      trusted: false,
+    });
+  });
+
+  it('skips a new offer when default-underlay discovery has no usable route', async () => {
+    const publisher = makePublisher();
+    const path = tempEnrollmentPath();
+    const ingester = ingesterFor(
+      path,
+      publisher,
+      async () => feedJson([signOffer(offerCore(), publisher)]),
+      { resolveDefaultUnderlaySourceId: async () => undefined },
+    );
+
+    const result = await ingester.refresh();
+
+    expect(result).toMatchObject({ verified: 1, enrolled: 0, skippedNoUnderlay: 1 });
+    expect(existsSync(path)).toBe(false);
   });
 
   it('preserves operator underlay on refresh but resets trust when the signed identity changes', async () => {

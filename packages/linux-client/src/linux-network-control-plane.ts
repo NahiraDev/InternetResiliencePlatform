@@ -19,7 +19,12 @@
 import { KernelRuntime, type Principal } from '@irp/kernel';
 import { ConnectivityManager, type ConnectivityProvider } from '@irp/connectivity';
 import { StarlinkProvider } from '@irp/connectivity/starlink';
-import { RoutingEngine, type RouteDiscoveryProvider, type RoutingDestination } from '@irp/routing';
+import {
+  RoutingEngine,
+  type RouteDiscoveryProvider,
+  type RoutingDecisionContext,
+  type RoutingDestination,
+} from '@irp/routing';
 import { MetricsRegistry } from '@irp/telemetry';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -59,7 +64,11 @@ import {
   readLinuxGatewayEnrollmentFile,
   type LinuxEnrolledGatewayIntegration,
 } from './linux-gateway-enrollment.js';
-import { LinuxGatewayFeedIngester, type GatewayFeedConfig } from './linux-gateway-feed.js';
+import {
+  LinuxGatewayFeedIngester,
+  selectDefaultLinuxHostUnderlaySourceId,
+  type GatewayFeedConfig,
+} from './linux-gateway-feed.js';
 import type {
   CanonicalNetworkControlPlane,
   CanonicalTunnelControlPlane,
@@ -337,6 +346,17 @@ export function createLinuxNetworkControlPlane(
     ? new LinuxUplinkFailoverIPv6({ ...options.uplinkFailoverIPv6, ...(netns ? { netns } : {}) })
     : undefined;
 
+  const hostProvider =
+    options.registerHostConnectivity !== false
+      ? new LinuxHostConnectivityProvider({
+          ...(netns ? { netns } : {}),
+          ...(uplinkFailover
+            ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
+            : {}),
+        })
+      : undefined;
+  let discoveryProvider: RouteDiscoveryProvider | undefined;
+
   if (options.gatewaySelection?.enrolled && options.gatewaySelection?.enrollmentFile)
     throw new Error('gateway enrollment must be supplied either prebuilt or as a file, not both');
   const feedIngester =
@@ -344,6 +364,23 @@ export function createLinuxNetworkControlPlane(
       ? new LinuxGatewayFeedIngester(
           options.gatewaySelection.enrollmentFile,
           options.gatewaySelection.gatewayFeed,
+          {
+            resolveDefaultUnderlaySourceId: async () => {
+              if (!hostProvider || !discoveryProvider) return undefined;
+              try {
+                const [resources, routes] = await Promise.all([
+                  hostProvider.discover(),
+                  discoveryProvider.discoverRoutes({
+                    destination: { kind: 'default', value: 'default', family: 'ipv4' },
+                  } as RoutingDecisionContext),
+                ]);
+                return selectDefaultLinuxHostUnderlaySourceId(routes, resources);
+              } catch {
+                // Discovery failure must not guess an underlay or block the rest of feed refresh.
+                return undefined;
+              }
+            },
+          },
         )
       : undefined;
   if (options.gatewaySelection?.gatewayFeed && !options.gatewaySelection?.enrollmentFile)
@@ -369,7 +406,7 @@ export function createLinuxNetworkControlPlane(
       ? enrolledGateways.routeDiscoveryProviders.map((p) => p.interfaceMonitor)
       : []),
   ];
-  const discoveryProvider =
+  discoveryProvider =
     options.routeDiscoveryProvider ??
     new LinuxRouteDiscoveryProvider({
       ...(netns ? { netns } : {}),
@@ -411,16 +448,8 @@ export function createLinuxNetworkControlPlane(
 
   const providers: ConnectivityProvider[] = [...connectivityProviders];
 
-  // Register Linux host connectivity provider (real network interfaces).
-  if (options.registerHostConnectivity !== false) {
-    const hostProvider = new LinuxHostConnectivityProvider({
-      ...(netns ? { netns } : {}),
-      ...(uplinkFailover
-        ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
-        : {}),
-    });
-    providers.push(hostProvider);
-  }
+  // Register the same read-only host provider used by gateway-feed underlay discovery.
+  if (hostProvider) providers.push(hostProvider);
 
   // Register Starlink dish provider (monitor/health-check only).
   if (options.registerStarlink !== false) {
