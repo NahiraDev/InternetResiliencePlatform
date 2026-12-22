@@ -229,6 +229,8 @@ export interface TunnelProvider {
   readonly endpoints: Endpoint[];
   readonly supportedScopes: TunnelScope[];
   readonly supportedRoutingModes: RoutingMode[];
+  /** Optional capability metadata for policy scoring (e.g. UDP support). */
+  capabilitiesInfo?(): Record<string, unknown>;
   healthCheck(tunnel?: Tunnel): Promise<TunnelHealth | ProviderHealth>;
   create(config: TunnelConfiguration): Promise<Tunnel>;
   connect(tunnel: Tunnel): Promise<TunnelConnection>;
@@ -687,16 +689,23 @@ export function simulateFailover(
   });
 }
 export const supportedProtocolStatus: Record<
-  'WireGuard' | 'OpenVPN' | 'SOCKS5' | 'HTTP CONNECT' | 'HTTPS proxy',
+  | 'WireGuard'
+  | 'OpenVPN'
+  | 'SOCKS5'
+  | 'Tor Snowflake'
+  | 'HTTP CONNECT'
+  | 'HTTPS proxy',
   'implemented' | 'not implemented'
 > = {
   WireGuard: 'not implemented',
   OpenVPN: 'not implemented',
   SOCKS5: 'not implemented',
+  'Tor Snowflake': 'not implemented',
   'HTTP CONNECT': 'not implemented',
   'HTTPS proxy': 'not implemented',
 };
 export * from './wireguard.js';
 export * from './lifecycle.js';
+export * from './tor.js';
 
 export * from './kill-switch.js';
