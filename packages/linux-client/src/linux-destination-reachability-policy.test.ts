@@ -23,7 +23,7 @@ function context(
     interfaceName: overrides.interfaceName ?? 'wlan0',
   };
   const path = { id: 'path-1', type: 'direct' as const, route };
-  return { destination, route, path } as RoutingPolicyContext;
+  return { destination, route, path } as unknown as RoutingPolicyContext;
 }
 
 function probeResult(
@@ -50,15 +50,18 @@ describe('LinuxDestinationReachabilityPolicyProvider', () => {
     expect(decision).toMatchObject({ allowed: true, scoreAdjustment: 12 });
   });
 
-  it('strongly penalizes a concrete connection failure without rejecting the candidate outright', async () => {
-    const probe = vi.fn<LinuxDestinationPathProbe>(async () =>
-      probeResult({ outcome: 'error', code: 'CONNECTION_FAILED' }),
-    );
-    const provider = new LinuxDestinationReachabilityPolicyProvider({ probe });
-    const decision = await provider.evaluate(context());
+  it(
+    'strongly penalizes a concrete connection failure without rejecting the candidate outright',
+    async () => {
+      const probe = vi.fn<LinuxDestinationPathProbe>(async () =>
+        probeResult({ outcome: 'error', code: 'CONNECTION_FAILED' }),
+      );
+      const provider = new LinuxDestinationReachabilityPolicyProvider({ probe });
+      const decision = await provider.evaluate(context());
 
-    expect(decision).toMatchObject({ allowed: true, scoreAdjustment: -60 });
-  });
+      expect(decision).toMatchObject({ allowed: true, scoreAdjustment: -60 });
+    },
+  );
 
   it('keeps DNS, TLS, HTTP and probe availability failures neutral', async () => {
     const probe = vi.fn<LinuxDestinationPathProbe>(async () =>
@@ -91,8 +94,16 @@ describe('LinuxDestinationReachabilityPolicyProvider', () => {
     resolveProbe?.(probeResult());
 
     await expect(Promise.all([first, second])).resolves.toEqual([
-      { allowed: true, scoreAdjustment: 12, reason: 'HTTPS destination reachability verified on wlan0' },
-      { allowed: true, scoreAdjustment: 12, reason: 'HTTPS destination reachability verified on wlan0' },
+      {
+        allowed: true,
+        scoreAdjustment: 12,
+        reason: 'HTTPS destination reachability verified on wlan0',
+      },
+      {
+        allowed: true,
+        scoreAdjustment: 12,
+        reason: 'HTTPS destination reachability verified on wlan0',
+      },
     ]);
     await provider.evaluate(context());
     await provider.evaluate(context({ interfaceName: 'eth0' }));
@@ -108,18 +119,24 @@ describe('LinuxDestinationReachabilityPolicyProvider', () => {
       probe,
       now: () => now,
       cacheTtlMs: 500,
-      maxCacheEntries: 1,
+      maxCacheEntries: 2,
     });
 
     await provider.evaluate(context());
     await provider.evaluate(context({ interfaceName: 'eth0' }));
-    expect(provider.getCacheSize()).toBe(1);
+    await provider.evaluate(context());
+    await provider.evaluate(context({ interfaceName: 'lo0' }));
+    expect(provider.getCacheSize()).toBe(2);
+    await provider.evaluate(context());
+    expect(probe).toHaveBeenCalledTimes(3);
+
+    // eth0 was least recently used and should have been evicted by lo0.
     await provider.evaluate(context({ interfaceName: 'eth0' }));
-    expect(probe).toHaveBeenCalledTimes(2);
+    expect(probe).toHaveBeenCalledTimes(4);
 
     now += 501;
     await provider.evaluate(context({ interfaceName: 'eth0' }));
-    expect(probe).toHaveBeenCalledTimes(3);
+    expect(probe).toHaveBeenCalledTimes(5);
   });
 
   it('keeps unexpected probe exceptions neutral', async () => {

@@ -132,6 +132,7 @@ export class LinuxDestinationReachabilityPolicyProvider implements RoutingPolicy
           port,
           timeoutMs: this.timeoutMs,
           interfaceName,
+          ignoreEnvironmentProxy: true,
           ...(options.netns ? { netns: options.netns } : {}),
         });
         return instance.probe(host, port);

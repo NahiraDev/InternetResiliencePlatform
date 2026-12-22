@@ -136,6 +136,20 @@ describe('LinuxHttpsDestinationProbe', () => {
     expect(args).toContain('https://example.com/');
   });
 
+  it('can ignore environment proxies for interface-specific route evidence', async () => {
+    const { probe, runner } = makeProbe({
+      interfaceName: 'wg0',
+      ignoreEnvironmentProxy: true,
+    });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    const result = await probe.probe('198.51.100.10', 443);
+
+    expect(result.outcome).toBe('ok');
+    expect(runner.lastArgs()).toContain('--noproxy');
+    expect(runner.lastArgs()).toContain('*');
+  });
+
   it('accepts an IPv4 literal directly', async () => {
     const { probe, runner } = makeProbe();
     runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
