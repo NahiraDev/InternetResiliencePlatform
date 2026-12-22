@@ -2,7 +2,7 @@
 
 ## Status
 
-Implementation in progress on `phase/73-unified-network-state`. This phase does not certify Phase 71 or Phase 72 completion.
+Implementation present in main (source + unit tests). Exact-SHA CI evidence and full integration into the runtime loop remain pending. This phase does not certify Phase 71 or Phase 72 completion.
 
 ## Objective
 
@@ -89,7 +89,7 @@ Before completion:
 4. `pnpm lint`
 5. `pnpm --filter @irp/resilience-runtime test`
 6. `pnpm build`
-7. GitHub CI must be green.
+7. GitHub CI must be green on the exact head SHA.
 
 The implementation must not change network behavior. Phase completion requires verification evidence in the PR; source presence alone is insufficient.
 
