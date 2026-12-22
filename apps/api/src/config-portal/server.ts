@@ -217,7 +217,9 @@ export const buildPortalServer = (options: PortalOptions): FastifyInstance => {
         for (const name of removals) delete next[name];
         const problems = findProblems(next);
         errors = Object.fromEntries(
-          Object.entries(problems).filter(([name]) => Object.hasOwn(updates, name)),
+          Object.entries(problems).filter(([name]) =>
+            Object.prototype.hasOwnProperty.call(updates, name),
+          ),
         );
         // All or nothing: one rejected field leaves the stored configuration untouched.
         if (Object.keys(errors).length) throw unchanged;
