@@ -355,7 +355,9 @@ export function createLinuxNetworkControlPlane(
             : {}),
         })
       : undefined;
-  let discoveryProvider: RouteDiscoveryProvider | undefined;
+  const discoveryProviderRef: { current: RouteDiscoveryProvider | undefined } = {
+    current: undefined,
+  };
 
   if (options.gatewaySelection?.enrolled && options.gatewaySelection?.enrollmentFile)
     throw new Error('gateway enrollment must be supplied either prebuilt or as a file, not both');
@@ -366,11 +368,12 @@ export function createLinuxNetworkControlPlane(
           options.gatewaySelection.gatewayFeed,
           {
             resolveDefaultUnderlaySourceId: async () => {
-              if (!hostProvider || !discoveryProvider) return undefined;
+              const discovery = discoveryProviderRef.current;
+              if (!hostProvider || !discovery) return undefined;
               try {
                 const [resources, routes] = await Promise.all([
                   hostProvider.discover(),
-                  discoveryProvider.discoverRoutes({
+                  discovery.discoverRoutes({
                     destination: { kind: 'default', value: 'default', family: 'ipv4' },
                   } as RoutingDecisionContext),
                 ]);
@@ -406,7 +409,7 @@ export function createLinuxNetworkControlPlane(
       ? enrolledGateways.routeDiscoveryProviders.map((p) => p.interfaceMonitor)
       : []),
   ];
-  discoveryProvider =
+  const discoveryProvider =
     options.routeDiscoveryProvider ??
     new LinuxRouteDiscoveryProvider({
       ...(netns ? { netns } : {}),
@@ -419,6 +422,7 @@ export function createLinuxNetworkControlPlane(
           }
         : {}),
     });
+  discoveryProviderRef.current = discoveryProvider;
   routing.registerProvider(discoveryProvider);
   if (uplinkFailover) {
     routing.registerProvider(uplinkFailover.routeProvider);
