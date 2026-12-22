@@ -133,9 +133,6 @@ function assertPort(name: string, value: number): void {
     throw new Error(`Tor ${name} must be between 1 and 65535`);
 }
 
-const BRIDGE_LINE_PATTERN =
-  /^(obfs4\s+\S+\s+\S+\s+cert=\S+(\s+iamtnt-ck=\S+)?(\s+mode=\S+)?|webtunnel\s+\S+\s+\S+|meek\s+\S+\s+\S+)(\s+.*)?$/;
-
 function sanitizeBridgeLine(line: string): string {
   return line.trim();
 }
