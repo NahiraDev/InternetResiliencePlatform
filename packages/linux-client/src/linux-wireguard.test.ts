@@ -131,10 +131,10 @@ describe('SystemdWireGuardCredentialStore', () => {
   it.skipIf(process.platform === 'win32')(
     'rejects a group-readable credential file that is not root-owned',
     async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'irp-wg-credentials-'));
-    credentialDirectories.push(directory);
-    const path = join(directory, 'irp_wireguard_private_key');
-    await writeFile(path, `${PRIVATE_KEY}\n`, { mode: 0o600 });
+      const directory = await mkdtemp(join(tmpdir(), 'irp-wg-credentials-'));
+      credentialDirectories.push(directory);
+      const path = join(directory, 'irp_wireguard_private_key');
+      await writeFile(path, `${PRIVATE_KEY}\n`, { mode: 0o600 });
       // Group-read without root ownership is exactly the shape systemd does NOT deliver.
       // CI runs this suite as root in its Debian container, so explicitly make the fixture
       // non-root-owned rather than accidentally testing root:root (which is valid).
