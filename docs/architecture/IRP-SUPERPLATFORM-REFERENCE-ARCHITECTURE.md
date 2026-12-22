@@ -4,7 +4,7 @@
 
 > **Status:** Canonical architectural contract
 > **Applies to:** `main` and every future implementation agent
-> **Current verified main baseline:** `7f8e80559df67fcf43f8fbfc3962b2064b98a185` (latest implementation merge: PR #324)
+> **Reviewed main baseline for this documentation pass:** `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (PR #576 merge; current implementation status is maintained in `PROJECT_STATE.md`).
 > **Product identity:** Autonomous Internet Superplatform / Network Operating System / Programmable Connectivity Fabric
 >
 > This document is the architectural north star. Future agents MUST extend this architecture rather than invent a competing architecture, control plane, roadmap, state model, or ownership model.
@@ -995,44 +995,22 @@ This table is an ownership contract, not a statement that every row is fully mat
 
 ## 29. Current main reality
 
-As of `7f8e80559df67fcf43f8fbfc3962b2064b98a185`:
+The reviewed baseline for this documentation pass is `01bab7cb7e196cc538ebc1d81c248d65da0dfca4` (PR #576 merge).
 
-### Established
+This architecture document defines durable ownership and invariants; it is not the live implementation tracker. The current capability-by-capability status, exact-SHA verification, blockers and next delivery priorities are maintained in the root `PROJECT_STATE.md` and `.github/ACTIVE_WORK.md`.
 
-- canonical `ResilienceRuntime`
-- canonical runtime composition factory
-- daemon host composition
-- Linux client canonical composition
-- closed-loop runtime
-- intent compilation/governance/arbitration
-- policy/safety/transaction/verification/recovery primitives
-- destination-aware networking foundations
-- gateway/tunnel/DNS/routing adapters
-- historical advisory evidence
-- federated advisory evidence
-- network intelligence
-- plugin/security boundaries
-- runtime package integration evidence
+### Evidence-backed current slices
 
-### Still architectural work, not to be faked
+- The canonical `ResilienceRuntime` and host composition boundary remain the sole production orchestration authority.
+- Linux gateway/tunnel lifecycle, transactional mutation, destination verification, recovery and operator revert have implementation and network-namespace test coverage; physical hardware and kernel-specific evidence remain separately classified.
+- PR #575 added read-only Linux MPTCP readiness/endpoint observation. This is not active MPTCP socket adoption, system-wide traffic conversion or packet bonding.
+- PR #576 added validated capacity-profile metadata and a shared-capacity adapter that admits only pre-enrolled, authorized, active/trusted gateways with fresh evidence and real endpoint/credential references. Egress verification is injected and fails closed without real evidence.
+- PR #576 does not supply a provider API, arbitrary relay discovery, real external capacity inventory, production byte metering, or a complete `ResilienceRuntime` provisioning lifecycle. Issue #463 remains open.
+- CI, package, namespace, systemd and platform verification must be checked against the exact commit and actual job results. CI does not replace physical Linux, provider or production evidence.
 
-The following must be treated as target capabilities until executable evidence proves otherwise:
+### Current implementation classification
 
-- fully unified production Connectivity Fabric
-- complete workload/application-aware orchestration
-- full resource scheduler across all fabric resources
-- complete multi-objective optimization across all resource/path dimensions
-- full predictive pre-positioning
-- production-grade digital twin/what-if engine
-- complete data-plane traffic engineering
-- complete distributed fleet orchestration
-- complete end-to-end learning optimization
-- complete cross-platform privileged runtime parity
-- complete release/distribution certification
-
-Agents MUST inspect current source before deciding which of these are already implemented.
-
----
+Use `PROJECT_STATE.md` as the current status table. In particular, do not claim that every post-70 roadmap capability is complete merely because phase documents, types or packages exist. Treat a capability as connected only when its producer, contract, production consumer, entrypoint and outcome are evidenced.
 
 ## 30. Implementation classification
 

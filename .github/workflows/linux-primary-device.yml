@@ -1,11 +1,6 @@
 name: Linux Primary Device
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*.*.*'
   pull_request:
   workflow_dispatch:
 
@@ -28,12 +23,14 @@ jobs:
     container:
       image: debian:13
     timeout-minutes: 30
+    env:
+      PNPM_IGNORE_TTY: "1"
 
     steps:
       - name: Install CI prerequisites
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl git xz-utils dpkg systemd systemd-sysv libatomic1
+          apt-get install -y --no-install-recommends ca-certificates curl git xz-utils dpkg systemd systemd-sysv libatomic1 iproute2 iputils-ping
 
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -77,23 +74,25 @@ jobs:
       - name: Build Debian package
         run: |
           pnpm linux:package
-          test -f dist/linux/irp-linux-client_0.1.1_amd64.deb
-          test -f dist/linux/irp-linux-client_0.1.1_amd64.deb.sha256
+          test -f dist/linux/irp-linux-client_0.4.0_amd64.deb
+          test -f dist/linux/irp-linux-client_0.4.0_amd64.deb.sha256
 
       - name: Verify Debian package metadata
         run: |
-          dpkg-deb --info dist/linux/irp-linux-client_0.1.1_amd64.deb
-          dpkg-deb --contents dist/linux/irp-linux-client_0.1.1_amd64.deb
-          dpkg-deb --field dist/linux/irp-linux-client_0.1.1_amd64.deb Package | grep -Fx 'irp-linux-client'
-          dpkg-deb --field dist/linux/irp-linux-client_0.1.1_amd64.deb Architecture | grep -Fx 'amd64'
-          dpkg-deb --field dist/linux/irp-linux-client_0.1.1_amd64.deb Depends | grep -F 'nodejs'
+          dpkg-deb --info dist/linux/irp-linux-client_0.4.0_amd64.deb
+          dpkg-deb --field dist/linux/irp-linux-client_0.4.0_amd64.deb Version | grep -Fx '0.4.0'
+          test "$(node -p "require('./package.json').version")" = "$(dpkg-deb --field dist/linux/irp-linux-client_0.4.0_amd64.deb Version)"
+          dpkg-deb --contents dist/linux/irp-linux-client_0.4.0_amd64.deb
+          dpkg-deb --field dist/linux/irp-linux-client_0.4.0_amd64.deb Package | grep -Fx 'irp-linux-client'
+          dpkg-deb --field dist/linux/irp-linux-client_0.4.0_amd64.deb Architecture | grep -Fx 'amd64'
+          dpkg-deb --field dist/linux/irp-linux-client_0.4.0_amd64.deb Depends | grep -F 'nodejs'
 
       - name: Verify checksum
-        run: sha256sum -c dist/linux/irp-linux-client_0.1.1_amd64.deb.sha256
+        run: sha256sum -c dist/linux/irp-linux-client_0.4.0_amd64.deb.sha256
 
       - name: Install Debian package
         run: |
-          dpkg -i dist/linux/irp-linux-client_0.1.1_amd64.deb
+          dpkg -i dist/linux/irp-linux-client_0.4.0_amd64.deb
           dpkg-query -W -f='${Status}\n' irp-linux-client | grep -Fx 'install ok installed'
           test -f /usr/lib/irp/linux-client/dist/index.js
           test -f /usr/lib/irp/linux-client/dist/main.js
@@ -194,12 +193,20 @@ jobs:
           }
           SMOKE
 
+      - name: Document netns E2E separation
+        run: |
+          echo 'NOTE: This job (Linux Primary Device) validates the Debian package and runtime smoke.'
+          echo 'Real kernel network-namespace E2E (IRP_REQUIRE_NETNS_E2E=1) is a SEPARATE job:'
+          echo '  .github/workflows/ci.yml -> linux-netns-e2e'
+          echo '  Gateway daemon E2E: ci.yml -> linux-gateway-e2e (required, fails on any skipped test)'
+          echo '  GitHub-hosted runners do not provide these capabilities.'
+
       - name: Upload Debian package evidence
         uses: actions/upload-artifact@v7.0.1
         with:
           name: irp-linux-debian-primary-device-${{ github.sha }}
           path: |
-            dist/linux/irp-linux-client_0.1.1_amd64.deb
-            dist/linux/irp-linux-client_0.1.1_amd64.deb.sha256
+            dist/linux/irp-linux-client_0.4.0_amd64.deb
+            dist/linux/irp-linux-client_0.4.0_amd64.deb.sha256
           if-no-files-found: error
           retention-days: 14

@@ -2,10 +2,11 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { findConflictMarkers, scanCommittedConflictMarkers } from './conflict-markers.mjs';
 
 const root = process.cwd();
 const errors = [];
-const skip = new Set(['.git', 'node_modules', 'dist', '.turbo', 'coverage']);
+const skip = new Set(['.git', 'node_modules', 'dist', 'dist.disabled', '.turbo', 'coverage']);
 const files = [];
 
 const walk = (dir) => {
@@ -75,11 +76,14 @@ const validateMarkdownLinks = () => {
 
 walk(root);
 
+const conflictMarkerFiles = new Set();
+
 for (const file of files) {
   const rel = relative(root, file);
   const text = readFileSync(file, 'utf8');
 
-  if (/(^|\r?\n)(?:<{7}|={7}|>{7})(?:\r?\n|$)/.test(text)) {
+  if (findConflictMarkers(text).length > 0) {
+    conflictMarkerFiles.add(rel);
     errors.push(`${rel} contains merge-conflict markers`);
   }
 
@@ -98,6 +102,22 @@ for (const file of files) {
 }
 
 validateMarkdownLinks();
+
+// Committed-tree scan: the working-tree walk above only sees what is on disk.
+// A conflict marker that was committed and then locally cleaned up must still
+// fail validation, so the committed content of HEAD is inspected as well.
+const committedConflictMarkers = scanCommittedConflictMarkers(root);
+
+if (!committedConflictMarkers.scanned) {
+  console.warn(
+    `warning: committed merge-conflict scan skipped (${committedConflictMarkers.reason ?? 'unknown reason'})`,
+  );
+} else {
+  for (const rel of committedConflictMarkers.files) {
+    if (conflictMarkerFiles.has(rel)) continue;
+    errors.push(`${rel} contains committed merge-conflict markers`);
+  }
+}
 
 const workspace = readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8');
 for (const expected of ['apps/*', 'packages/*']) {
@@ -118,9 +138,30 @@ for (const artifact of ['package-lock.json', 'yarn.lock', 'bun.lockb']) {
   }
 }
 
+// Check for package-manager stores tracked in git (e.g., .pnpm-store/, node_modules/.pnpm-store, etc.)
+const packageManagerStores = [
+  '.pnpm-store/',
+  'node_modules/.pnpm-store/',
+  '.yarn/',
+  '.bun/',
+];
+for (const store of packageManagerStores) {
+  // Check if any tracked file matches this pattern
+  const check = spawnSync('git', ['ls-files', store], { cwd: root, encoding: 'utf8' });
+  if (check.status === 0 && check.stdout.trim()) {
+    errors.push(`package-manager store tracked in git: ${store}`);
+  }
+}
+
 const rootPackage = readJson(join(root, 'package.json'));
 if (!rootPackage?.engines?.node?.includes('>=24.0.0')) {
   errors.push('package.json must require Node >=24.0.0');
+}
+if (
+  typeof rootPackage?.version !== 'string' ||
+  !/^\d+\.\d+\.\d+$/.test(rootPackage.version)
+) {
+  errors.push('package.json must declare an exact semantic version (for example 0.4.0)');
 }
 
 const names = new Map();
@@ -131,6 +172,12 @@ for (const file of packages) {
   const rel = relative(root, file);
 
   if (!pkg.name) errors.push(`${rel} missing package name`);
+
+  if (pkg.version !== rootPackage.version) {
+    errors.push(
+      `${rel} version ${JSON.stringify(pkg.version)} does not match root version ${JSON.stringify(rootPackage.version)}`,
+    );
+  }
 
   if (names.has(pkg.name)) {
     errors.push(`duplicate package name ${pkg.name}: ${names.get(pkg.name)} and ${rel}`);

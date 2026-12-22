@@ -2,7 +2,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { UnauthorizedAppError } from '@irp/core';
 import type { Principal } from '@irp/auth';
-import { InMemoryRateLimiter, rateLimitPreHandler } from './security/rate-limit.js';
+import { requireDurableOrDevelopment } from './durability.js';
+import { SharedRateLimitStore, InMemoryRateLimiter, rateLimitPreHandler, sharedRateLimitPreHandler } from './security/rate-limit.js';
 
 export const PRODUCT_API_VERSION = '1' as const;
 export const PRODUCT_API_PATH = `/api/v${PRODUCT_API_VERSION}` as const;
@@ -11,7 +12,7 @@ export const PRODUCT_API_ACCEPT_VERSION_HEADER = 'accept-version';
 
 export type ProductApiClient = 'web' | 'desktop' | 'ios' | 'android';
 export type ProductCapabilityStatus = 'implemented' | 'pending-verification' | 'planned';
-export type ProductCapabilityKind = 'read' | 'mutate' | 'stream';
+export type ProductCapabilityKind = 'read' | 'mutate' | 'stream' | 'read-write';
 export type ProductCapabilityAuthentication = 'none' | 'bearer' | 'device-credential';
 
 export interface ProductCapability {
@@ -205,25 +206,70 @@ export const PRODUCT_API_MANIFEST = Object.freeze({
       description: 'Credential exchange and rotating remote-client sessions.',
     },
     {
+      id: 'devices.snapshot',
+      status: 'implemented',
+      kind: 'read',
+      methods: ['GET'],
+      paths: [`${PRODUCT_API_PATH}/remote/devices/:deviceId/snapshot`],
+      authentication: 'bearer',
+      requiredPermissions: ['runtime.inspect'],
+      description: 'Per-device network snapshot (connection, interfaces, DNS, default route).',
+    },
+    {
+      id: 'devices.analytics',
+      status: 'implemented',
+      kind: 'read',
+      methods: ['GET'],
+      paths: [`${PRODUCT_API_PATH}/remote/devices/:deviceId/analytics`],
+      authentication: 'bearer',
+      requiredPermissions: ['runtime.inspect'],
+      description: 'Per-device network analytics (availability, latency, packet loss).',
+    },
+    {
+      id: 'devices.policy',
+      status: 'implemented',
+      kind: 'read-write',
+      methods: ['GET', 'POST'],
+      paths: [`${PRODUCT_API_PATH}/remote/devices/:deviceId/policy`],
+      authentication: 'bearer',
+      requiredPermissions: ['runtime.execute'],
+      description: 'Per-device autonomous mode policy. Reads use a device token; writes require an administrator session with runtime.execute.',
+    },
+    {
+      id: 'capacity.provision',
+      status: 'implemented',
+      kind: 'mutate',
+      methods: ['GET', 'POST'],
+      paths: [
+        `${PRODUCT_API_PATH}/capacity/provision`,
+        `${PRODUCT_API_PATH}/capacity`,
+        `${PRODUCT_API_PATH}/capacity/sessions`,
+        `${PRODUCT_API_PATH}/capacity/sessions/:id`,
+      ],
+      authentication: 'bearer',
+      requiredPermissions: ['runtime.execute'],
+      description:
+        'One-click tenant-facing capacity provisioning through the canonical intent path; delegates privileged provisioning to the daemon control socket. Tenant id is derived server-side from the authenticated principal.',
+    },
+    {
       id: 'gateway.inventory',
-      status: 'pending-verification',
+      status: 'planned',
       kind: 'read',
       methods: ['GET'],
       paths: [`${PRODUCT_API_PATH}/gateways`, `${PRODUCT_API_PATH}/gateways/:id`],
       authentication: 'bearer',
       requiredPermissions: ['runtime.inspect'],
-      description: 'Managed gateway inventory reserved for fleet API verification.',
+      description: 'Managed gateway inventory for fleet API (planned).',
     },
     {
       id: 'tunnel.lifecycle',
-      status: 'pending-verification',
+      status: 'planned',
       kind: 'mutate',
       methods: ['GET', 'POST', 'DELETE'],
       paths: [`${PRODUCT_API_PATH}/tunnels`, `${PRODUCT_API_PATH}/tunnels/:id`],
       authentication: 'bearer',
       requiredPermissions: ['runtime.inspect'],
-      description:
-        'Provider-neutral tunnel lifecycle contract reserved for tunnel API verification.',
+      description: 'Provider-neutral tunnel lifecycle contract (planned).',
     },
     {
       id: 'policies.control',
@@ -307,7 +353,13 @@ export interface UnifiedProductApiHandle {
   manifest: ProductApiManifest;
 }
 
-export const registerUnifiedProductRoutes = (app: FastifyInstance): UnifiedProductApiHandle => {
+export interface UnifiedProductRouteOptions {
+  /** Shared rate-limit store (PostgreSQL-backed in production). When omitted the endpoint
+   *  degrades to a process-local limiter, which is not shared across API instances. */
+  rateLimitStore?: SharedRateLimitStore;
+}
+
+export const registerUnifiedProductRoutes = (app: FastifyInstance, options: UnifiedProductRouteOptions = {}): UnifiedProductApiHandle => {
   app.addHook('onRequest', async (request, reply) => {
     if (!isSupportedVersion(request)) {
       return reply.code(406).send({
@@ -328,7 +380,10 @@ export const registerUnifiedProductRoutes = (app: FastifyInstance): UnifiedProdu
     data: PRODUCT_API_MANIFEST,
   }));
 
-  const contextRateLimit = rateLimitPreHandler(new InMemoryRateLimiter({ max: 60, windowMs: 60_000 }));
+  requireDurableOrDevelopment('product-context rate limiter', Boolean(options.rateLimitStore));
+  const contextRateLimit = options.rateLimitStore
+    ? sharedRateLimitPreHandler(options.rateLimitStore, { name: 'product-context', max: 60, windowMs: 60_000 })
+    : rateLimitPreHandler(new InMemoryRateLimiter({ max: 60, windowMs: 60_000 }));
   app.get(`${PRODUCT_API_PATH}/product/context`, { preHandler: contextRateLimit }, async (request) => {
     const principal = await authenticate(request);
     const visibleCapabilities: string[] = [];

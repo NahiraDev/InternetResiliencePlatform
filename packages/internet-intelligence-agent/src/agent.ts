@@ -55,6 +55,7 @@ function sanitizeEvidence(input: InternetEvidence): InternetEvidence {
     qualityScore: Number.isFinite(input.qualityScore)
       ? Math.min(100, Math.max(0, input.qualityScore))
       : 0,
+    ...(input.destinationEgressReachable === false ? { destinationEgressReachable: false } : {}),
     ...(input.destination ? { destination: input.destination.slice(0, 255) } : {}),
     ...(input.resolver ? { resolver: input.resolver.slice(0, 255) } : {}),
     ...(input.region ? { region: input.region.slice(0, 64) } : {}),

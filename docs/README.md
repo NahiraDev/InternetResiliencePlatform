@@ -4,6 +4,8 @@ This directory is the canonical documentation tree for InternetResiliencePlatfor
 
 ## Start here
 
+- [Product goals and acceptance contract](PRODUCT_GOALS.md) — canonical mission, scope, priorities, non-goals and agent rules.
+
 ### External developer
 
 1. [Quick start](getting-started/quick-start.md)

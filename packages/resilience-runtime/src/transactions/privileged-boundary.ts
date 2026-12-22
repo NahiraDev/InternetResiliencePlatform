@@ -20,12 +20,18 @@
  */
 
 import { deepFreeze, nextId, nowIso } from '../domain/ids.js';
-import type { ActionExecution, ActionPlan, MutationSnapshot, RuntimeContext } from '../domain/types.js';
+import type {
+  ActionExecution,
+  ActionPlan,
+  MutationSnapshot,
+  RuntimeContext,
+} from '../domain/types.js';
 import type { ActionExecutor, EventSink } from '../ports/ports.js';
 import { RuntimeActionVerifier } from '../verification/verification.js';
 import { SafetyRollbackRecoveryKernel } from '../safety/safety-kernel.js';
 import { RuntimeActionValidator } from '../validation/validation.js';
 import { RuntimePolicyArbitrator } from '../policy/policy.js';
+import { intentMutates } from '../intent/arbitration.js';
 import type { RuntimeAdapterRegistry } from '../adapter-registry.js';
 import {
   type ActorIdentity,
@@ -120,7 +126,11 @@ export interface PrivilegedBoundaryPorts {
     plan: ActionPlan,
     context: RuntimeContext,
     snapshot: MutationSnapshot,
+    /** What `apply` returned; verification of the outcome may depend on it. */
+    execution?: ActionExecution,
   ) => Promise<VerificationResult>;
+  /** Makes a verified mutation durable. A throw fails the commit and compensates. */
+  readonly commit?: (plan: ActionPlan, context: RuntimeContext) => Promise<void>;
   /** Compensates a partially applied mutation. */
   readonly compensate: (
     plan: ActionPlan,
@@ -435,12 +445,17 @@ export class PrivilegedMutationBoundary {
         transactionId,
         actionId: plan.selectedAction.id,
       });
-      await this.ports.events.emit('runtime.mutation.applying', {
-        correlationId: context.correlationId,
-        transactionId,
-        mutationId: request.mutationId,
-        aiAdvisoryOnly: request.ai !== undefined,
-      });
+      // A read/advise action (noop, health_reprobe) is not a mutation: the boundary's
+      // safety/verification gates still run for the live cycle, but it must not announce
+      // that a mutation is being applied when nothing is changed.
+      if (intentMutates(plan.selectedAction.intent)) {
+        await this.ports.events.emit('runtime.mutation.applying', {
+          correlationId: context.correlationId,
+          transactionId,
+          mutationId: request.mutationId,
+          aiAdvisoryOnly: request.ai !== undefined,
+        });
+      }
       let execution: ActionExecution;
       try {
         execution = await this.ports.executor.execute(plan, context);
@@ -486,10 +501,22 @@ export class PrivilegedMutationBoundary {
       }
 
       // --- verify ----------------------------------------------------------
-      if (cancelled())
-        return this.cancelledOutcome(phases, 'verify', startedAt, snapshot, execution);
-      if (timeout()) return this.timedOutOutcome(phases, 'verify', startedAt, snapshot, execution);
-      const verification = await this.ports.verify(plan, context, snapshot);
+      // The mutation is applied from here on: giving up must compensate it, never abandon it.
+      if (cancelled() || timeout()) {
+        const reason = cancelled() ? 'cancelled-after-apply' : 'timeout-after-apply';
+        this.record(phases, 'verify', 'skipped', [reason], startedAt);
+        return this.failurePath(
+          phases,
+          plan,
+          context,
+          snapshot,
+          [reason],
+          startedAt,
+          transactionId,
+          execution,
+        );
+      }
+      const verification = await this.ports.verify(plan, context, snapshot, execution);
       if (!verification.verified) {
         return this.failurePath(
           phases,
@@ -505,6 +532,22 @@ export class PrivilegedMutationBoundary {
       this.record(phases, 'verify', 'passed', [], startedAt);
 
       // --- commit ----------------------------------------------------------
+      try {
+        await this.ports.commit?.(plan, context);
+      } catch (error) {
+        const reason = `commit-failed:${error instanceof Error ? error.message : 'unknown'}`;
+        this.record(phases, 'commit', 'failed', [reason], startedAt);
+        return this.failurePath(
+          phases,
+          plan,
+          context,
+          snapshot,
+          [reason],
+          startedAt,
+          transactionId,
+          execution,
+        );
+      }
       await this.ports.events.emit('runtime.mutation.committed', {
         correlationId: context.correlationId,
         transactionId,
@@ -715,7 +758,6 @@ export class PrivilegedMutationBoundary {
   }
 }
 
-
 /**
  * Factory function for creating PrivilegedMutationBoundary with the canonical
  * ports wired to existing runtime components. This is the only authorized
@@ -759,23 +801,91 @@ export function createPrivilegedMutationBoundary(ports: {
           requiredCapabilities: plan.requiredCapabilities,
         };
       },
-      verify: async (plan: ActionPlan, context: RuntimeContext, _snapshot: MutationSnapshot) => {
+      verify: async (
+        plan: ActionPlan,
+        context: RuntimeContext,
+        _snapshot: MutationSnapshot,
+        applied?: ActionExecution,
+      ) => {
         const verifier = new RuntimeActionVerifier(ports.adapters);
-        const execution: ActionExecution = { status: 'success' } as ActionExecution;
+        // A live check judges what was really applied. A simulated apply has nothing to inspect.
+        const execution: ActionExecution =
+          context.mode === 'live' && applied
+            ? applied
+            : ({ status: 'success', metadata: {} } as unknown as ActionExecution);
         const result = await verifier.verify(plan, execution, context);
-        const isNoop = plan.selectedAction.intent === 'noop';
-        const isVerified = result.status === 'success' || (isNoop && result.status === 'skipped');
+        // Read/advise-class actions (noop, health_reprobe) mutate nothing: a skipped
+        // verification of an advisory execution confirms exactly that. A skipped
+        // verification of a mutation still fails closed.
+        const isAdvisory = !intentMutates(plan.selectedAction.intent);
+        const isVerified =
+          result.status === 'success' || (isAdvisory && result.status === 'skipped');
         return { verified: isVerified, reasons: isVerified ? [] : ['verification-failed'] };
       },
-      compensate: async (plan: ActionPlan, context: RuntimeContext, snapshot: MutationSnapshot) => {
-        const rollbackExecution = await ports.safetyKernel.rollbackCheckpoint(plan, context, snapshot.previousState.checkpoint);
-        return { compensated: rollbackExecution !== undefined, reasons: rollbackExecution ? [] : ['rollback-failed'], snapshot };
+      commit: async (plan: ActionPlan, context: RuntimeContext) => {
+        const adapter = ports.adapters.findForAction(
+          plan.selectedAction.intent,
+          plan.requiredCapabilities,
+        );
+        await adapter?.commit?.(plan, context);
       },
-      verifyRollback: async (plan: ActionPlan, context: RuntimeContext, _snapshot: MutationSnapshot) => {
+      compensate: async (plan: ActionPlan, context: RuntimeContext, snapshot: MutationSnapshot) => {
+        const rollbackExecution = await ports.safetyKernel.rollbackCheckpoint(
+          plan,
+          context,
+          snapshot.previousState.checkpoint,
+        );
+        if (rollbackExecution !== undefined) return { compensated: true, reasons: [], snapshot };
+        // No checkpoint rollback is configured. Compensation must still reach the mutation's own
+        // adapter, which owns the undo (for routes: the kernel executor's journaled rollback).
+        // Reporting `rollback-failed` here without trying left the mutation applied while the
+        // transaction went on to report itself recovered.
+        const adapter = ports.adapters.findForAction(
+          plan.selectedAction.intent,
+          plan.requiredCapabilities,
+        );
+        if (!adapter?.rollback || !adapter.descriptor.recoverySupport) {
+          return { compensated: false, reasons: ['rollback-failed'], snapshot };
+        }
+        try {
+          const undone = await adapter.rollback(plan, context);
+          const ok = undone.status === 'success';
+          return {
+            compensated: ok,
+            reasons: ok ? [] : [`adapter-rollback:${undone.status}`],
+            snapshot,
+          };
+        } catch (error) {
+          return {
+            compensated: false,
+            reasons: [
+              `adapter-rollback-threw:${error instanceof Error ? error.message : 'unknown'}`,
+            ],
+            snapshot,
+          };
+        }
+      },
+      verifyRollback: async (
+        plan: ActionPlan,
+        context: RuntimeContext,
+        _snapshot: MutationSnapshot,
+      ) => {
+        const adapter = ports.adapters.findForAction(
+          plan.selectedAction.intent,
+          plan.requiredCapabilities,
+        );
+        if (adapter?.verifyRollback) {
+          const proof = await adapter.verifyRollback(plan, context);
+          const proven = proof.status === 'success';
+          return { verified: proven, reasons: proven ? [] : ['rollback-verification-failed'] };
+        }
         const verifier = new RuntimeActionVerifier(ports.adapters);
         const execution: ActionExecution = { status: 'success' } as ActionExecution;
         const result = await verifier.verify(plan, execution, context);
-        return { verified: result.status === 'success', reasons: result.status === 'success' ? [] : ['rollback-verification-failed'] };
+        return {
+          verified: result.status === 'success',
+          reasons: result.status === 'success' ? [] : ['rollback-verification-failed'],
+        };
       },
       recover: async (
         plan: ActionPlan,
@@ -818,7 +928,7 @@ export function createPrivilegedMutationBoundary(ports: {
         });
         return { safe: assessment.allowed, reasons: assessment.reasons };
       },
-    }
+    },
   );
 }
 

@@ -28,6 +28,7 @@ export type ActionIntent =
   | 'connectivity_failover'
   | 'route_change'
   | 'tunnel_switch'
+  | 'gateway_revert'
   | 'provider_switch'
   | 'health_reprobe'
   | 'recovery'

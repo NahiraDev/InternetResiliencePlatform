@@ -361,6 +361,17 @@ export interface RouteDiscoveryProvider {
   discoverRoutes(context: RoutingDecisionContext): Promise<DiscoveredRoute[]>;
   discoverPaths?(routes: Route[], context: RoutingDecisionContext): Promise<NetworkPath[]>;
   verify?(plan: RoutePlan): Promise<boolean>;
+  /**
+   * Confirms from observed system state that the plan's selected route is no longer installed
+   * (rollback took effect). Distinct from `verify`, which confirms the route IS installed.
+   */
+  verifyRolledBack?(plan: RoutePlan): Promise<boolean>;
+  /**
+   * Names the route the host is using for `destination` right now, as read from the system rather
+   * than remembered by this process. Consulted only when the caller names no current path, and it
+   * wins over the engine's in-memory record, which does not survive a restart.
+   */
+  currentRouteId?(destination: RoutingDestination): Promise<string | undefined>;
 }
 export interface RoutingPluginExtension {
   routeProviders?: RouteDiscoveryProvider[];
@@ -559,7 +570,12 @@ export function normalizeRoute(input: DiscoveredRoute): Route {
   };
 }
 export function routeMatchesDestination(route: Route, dest: RoutingDestination): boolean {
-  if (dest.kind === 'default') return route.prefix === 0;
+  if (dest.kind === 'default') {
+    // A bare `default` is dual-stack; an explicit 0.0.0.0/0 or ::/0 is scoped to its own family.
+    if ((dest.family === 'ipv4' || dest.family === 'ipv6') && route.family !== dest.family)
+      return false;
+    return route.prefix === 0;
+  }
   if ((dest.family === 'ipv4' || dest.family === 'ipv6') && route.family !== dest.family)
     return false;
   if (dest.kind !== 'ip' && dest.kind !== 'cidr')
@@ -655,10 +671,18 @@ export class RoutingEngine {
       (a, b) =>
         b.totalScore - a.totalScore || a.metric - b.metric || a.route.id.localeCompare(b.route.id),
     );
-    const current = context.currentPathId
-      ? (paths.find((p) => p.id === context.currentPathId) ??
-        this.active.get(this.key(context.destination)))
-      : this.active.get(this.key(context.destination));
+    const observedRouteId = context.currentPathId
+      ? undefined
+      : await this.observedCurrentRouteId(context.destination);
+    const observedCurrent = observedRouteId
+      ? paths.find((p) => p.route.id === observedRouteId)
+      : undefined;
+    const current =
+      observedCurrent ??
+      (context.currentPathId
+        ? (paths.find((p) => p.id === context.currentPathId) ??
+          this.active.get(this.key(context.destination)))
+        : this.active.get(this.key(context.destination)));
     let selected = eligible[0];
     if (current && selected && current.id !== selected.path.id) {
       const currentCandidate = eligible.find((c) => c.path.id === current.id);
@@ -811,6 +835,49 @@ export class RoutingEngine {
       return false;
     }
   }
+  /**
+   * Tells the kernel's routing capability that an applied plan has been verified end to end, so
+   * its journal can stop treating it as interrupted. Returns false (never throws) when the kernel
+   * cannot confirm; the plan then stays journaled as unconfirmed and a restart reverts it, which
+   * is the safe direction.
+   */
+  async confirmPlan(plan: RoutePlan): Promise<boolean> {
+    if (!this.options.kernel) return false;
+    try {
+      // The kernel bus resolves `undefined` (it does not throw) when no handler is registered for
+      // an operation, so only an explicit acknowledgement counts as confirmation.
+      const acknowledgement = await this.options.kernel.execute<RoutePlan, { ok?: boolean } | undefined>(
+        'routing',
+        'confirmRoutePlan',
+        plan,
+        {
+          ...(this.options.principal ? { principal: this.options.principal } : {}),
+          priority: 'high',
+          persist: true,
+        },
+      );
+      return acknowledgement?.ok === true;
+    } catch {
+      return false;
+    }
+  }
+  /**
+   * Proves a rollback from observed state. Fails closed: with no provider able to observe the
+   * outcome, or if any provider errors or disagrees, the rollback is reported as unproven.
+   */
+  async verifyRollback(plan: RoutePlan): Promise<boolean> {
+    const observers = this.providers.filter((p) => typeof p.verifyRolledBack === 'function');
+    if (!observers.length) return false;
+    let proven = true;
+    for (const provider of observers) {
+      try {
+        proven = (await provider.verifyRolledBack!(plan)) && proven;
+      } catch {
+        proven = false;
+      }
+    }
+    return proven;
+  }
   async failover(context: RoutingDecisionContext): Promise<RoutePlan> {
     await this.emit('routing.failover.started', { destination: context.destination });
     const decision = await this.decide(context);
@@ -844,6 +911,18 @@ export class RoutingEngine {
       override,
     });
     return { ...context, manualOverride: override.mode === 'clear' ? undefined : override };
+  }
+  private async observedCurrentRouteId(destination: RoutingDestination): Promise<string | undefined> {
+    for (const provider of this.providers) {
+      if (!provider.currentRouteId) continue;
+      try {
+        const id = await provider.currentRouteId(destination);
+        if (id) return id;
+      } catch {
+        // A provider that cannot tell leaves the engine's own record in charge.
+      }
+    }
+    return undefined;
   }
   private async discover(context: RoutingDecisionContext): Promise<DiscoveredRoute[]> {
     const all = (await Promise.all(this.providers.map((p) => p.discoverRoutes(context)))).flat();
@@ -907,7 +986,9 @@ export class RoutingEngine {
       c.explanation.push(e);
     };
     const intent = context.destination.metadata?.routeIntent as DestinationRouteIntent | undefined;
-    if (intent === 'vpn-required' && path.type !== 'vpn')
+    if (intent === 'direct' && path.type !== 'direct')
+      reject('policy-prohibited', `destination requires a direct path but path type is ${path.type}`);
+    else if (intent === 'vpn-required' && path.type !== 'vpn')
       reject('destination-requires-vpn', `destination requires VPN but path type is ${path.type}`);
     else if (intent === 'vpn-preferred' && path.type !== 'vpn') c.policyScore -= 20;
     if (!this.config.allowedPathTypes.includes(path.type))
@@ -1017,6 +1098,9 @@ export class RoutingEngine {
   }
   private async commit(plan: RoutePlan, key: string): Promise<RoutePlan> {
     await this.emit('routing.transition.started', { planId: plan.id });
+    // True once the kernel has accepted the mutation. From then on any failure must compensate,
+    // because the system is no longer in its pre-mutation state.
+    let kernelApplied = false;
     try {
       if (!this.options.kernel) throw new Error('Live route application requires a KernelRuntime');
       await this.options.kernel.execute('routing', 'applyRoutePlan', plan, {
@@ -1024,9 +1108,12 @@ export class RoutingEngine {
         priority: 'high',
         persist: true,
       });
-      const verifiers = this.providers.map((p) => p.verify).filter(Boolean) as ((
-        plan: RoutePlan,
-      ) => Promise<boolean>)[];
+      kernelApplied = true;
+      // Bind each verifier to its provider: class-based providers read `this`, and a detached
+      // method call throws a TypeError that would otherwise surface as a failed transition.
+      const verifiers = this.providers
+        .filter((p) => typeof p.verify === 'function')
+        .map((p) => (routePlan: RoutePlan) => p.verify!(routePlan));
       if (!verifiers.length)
         throw new Error('Live route application requires at least one verification provider');
       let verified = true;
@@ -1060,6 +1147,22 @@ export class RoutingEngine {
       return plan;
     } catch (error) {
       plan.verification.status = 'failed';
+      if (kernelApplied && this.options.kernel) {
+        // The route was already written. Undo it rather than leave an unverified mutation behind.
+        try {
+          await this.options.kernel.execute('routing', 'rollbackRoutePlan', plan, {
+            ...(this.options.principal ? { principal: this.options.principal } : {}),
+            priority: 'critical',
+            persist: true,
+          });
+        } catch (rollbackError) {
+          await this.emit('routing.transition.rollback_failed', {
+            planId: plan.id,
+            error: rollbackError instanceof Error ? rollbackError.message : 'unknown',
+          });
+          this.metric('routing_path_switch_rollback_failure_total', 1);
+        }
+      }
       await this.emit('routing.transition.failed', {
         planId: plan.id,
         error: error instanceof Error ? error.message : 'unknown',

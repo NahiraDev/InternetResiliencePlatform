@@ -1,6 +1,6 @@
 # Integration Baseline Matrix
 
-Generated: 2026-10-07T17:56:53.531Z
+Generated: 2026-11-06T18:48:53.466Z
 Commit: unknown
 
 ## Component status
@@ -50,6 +50,7 @@ Commit: unknown
 | @irp/api | yes | CONNECTED_BUT_UNVERIFIED | BLOCKED |
 | @irp/cli | yes | CONNECTED_BUT_UNVERIFIED | BLOCKED |
 | @irp/daemon | yes | CONNECTED_BUT_UNVERIFIED | BLOCKED |
+| @irp/web | yes | CONNECTED_BUT_UNVERIFIED | BLOCKED |
 
 ## Integration edges
 
@@ -72,6 +73,7 @@ Commit: unknown
 | @irp/linux-client | @irp/resilience-runtime | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/linux-client | @irp/routing | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/linux-client | @irp/telemetry | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
+| @irp/linux-client | @irp/tunnel | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/plugin-api | @irp/plugin-sdk | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/plugin-api | @irp/security | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/plugin-config | @irp/plugin-sdk | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
@@ -124,6 +126,7 @@ Commit: unknown
 | @irp/api | @irp/auth | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/api | @irp/config | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/api | @irp/core | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
+| @irp/api | @irp/connectivity | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/api | @irp/database | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/api | @irp/dns | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/api | @irp/events | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
@@ -145,10 +148,11 @@ Commit: unknown
 | @irp/daemon | @irp/config | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/connectivity | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/core | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
+| @irp/daemon | @irp/linux-client | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/logger | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
+| @irp/daemon | @irp/network | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/plugin-manager | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/plugin-sdk | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
-| @irp/daemon | @irp/network | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/resilience-runtime | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/routing | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |
 | @irp/daemon | @irp/security | workspace dependency | node module import/link | CONNECTED_BUT_UNVERIFIED |

@@ -236,6 +236,31 @@ export interface TunnelProvider {
   connect(tunnel: Tunnel): Promise<TunnelConnection>;
   disconnect(connection: TunnelConnection, timeoutMs: number): Promise<void>;
   destroy(tunnel: Tunnel): Promise<void>;
+  /**
+   * Takes ownership of a tunnel that an earlier process established and that is still present on
+   * the host. Read-only: it must fail unless the existing tunnel matches this configuration.
+   */
+  adopt?(tunnel: Tunnel): Promise<TunnelConnection>;
+  /**
+   * Removes a tunnel left behind by an interrupted establishment. Resolves false when there is
+   * nothing to remove and throws when the leftover cannot be proven to belong to this provider.
+   */
+  discardOrphan?(): Promise<boolean>;
+  /** Whether the managed interface name is free, carries this configuration, or something else. */
+  inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
+  /**
+   * Identifies the actual interface bound to one tunnel by the provider itself. Unlike
+   * `inspectInterface`, which only reports an ownership status, this names the exact
+   * interface the provider established for `tunnelId`. Providers that cannot establish
+   * per-tunnel interface identity must omit this so callers fail closed.
+   */
+  inspectInterfaceIdentity?(tunnelId: string): Promise<TunnelInterfaceIdentity | undefined>;
+}
+/** The provider-established interface identity for one tunnel. */
+export interface TunnelInterfaceIdentity {
+  readonly tunnelId: string;
+  readonly interfaceName: string;
+  readonly status: 'absent' | 'owned' | 'foreign';
 }
 export interface PlatformTunnelAdapter {
   readonly platform: 'linux' | 'windows' | 'macos' | 'unknown';
@@ -547,12 +572,24 @@ export class TunnelManager implements RecoveryTunnelActions {
     this.locks.add(tunnelId);
     const started = performance.now();
     this.metrics?.record('tunnel_connect_attempts_total', 1);
+    let tunnel: Tunnel | undefined;
     try {
-      let tunnel = this.mustTunnel(tunnelId);
+      tunnel = this.mustTunnel(tunnelId);
       const provider = this.mustProvider(tunnel.providerId);
-      tunnel = transitionTunnel(tunnel, 'preparing');
+      if (tunnel.state === 'failed') {
+        tunnel = transitionTunnel(tunnel, 'recovering');
+      } else if (tunnel.state === 'configured' || tunnel.state === 'disconnected') {
+        tunnel = transitionTunnel(tunnel, 'preparing');
+      } else if (tunnel.state !== 'recovering') {
+        throw tunnelErrors.state('Tunnel cannot connect from its current state', {
+          tunnelId,
+          state: tunnel.state,
+        });
+      }
       this.tunnels.set(tunnelId, tunnel);
-      await this.publish('tunnel.connect.started', tunnelId, {});
+      await this.publish('tunnel.connect.started', tunnelId, {
+        recovery: tunnel.state === 'recovering',
+      });
       tunnel = transitionTunnel(tunnel, 'connecting');
       this.tunnels.set(tunnelId, tunnel);
       const conn = await provider.connect(tunnel);
@@ -568,11 +605,43 @@ export class TunnelManager implements RecoveryTunnelActions {
       await this.publish('tunnel.connected', tunnelId, { connectionId: conn.id });
       return conn;
     } catch (error) {
+      const current = this.tunnels.get(tunnelId) ?? tunnel;
+      if (current && current.state !== 'failed' && current.state !== 'destroyed') {
+        try {
+          this.tunnels.set(tunnelId, transitionTunnel(current, 'failed'));
+        } catch {
+          // Preserve the original connection error; never manufacture a successful state.
+        }
+      }
       this.metrics?.record('tunnel_connect_failure_total', 1);
       await this.publish('tunnel.connect.failed', tunnelId, {
         error: error instanceof TunnelError ? error.code : 'unknown',
       });
       throw error;
+    } finally {
+      this.locks.delete(tunnelId);
+    }
+  }
+  /** Resumes management of a tunnel that is already established on the host. */
+  async adopt(tunnelId: string): Promise<TunnelConnection> {
+    if (this.shuttingDown) throw tunnelErrors.state('Tunnel manager is shutting down');
+    if (this.locks.has(tunnelId)) throw tunnelErrors.state('Concurrent tunnel operation rejected');
+    this.locks.add(tunnelId);
+    try {
+      const tunnel = this.mustTunnel(tunnelId);
+      const provider = this.mustProvider(tunnel.providerId);
+      if (!provider.adopt)
+        throw tunnelErrors.unsupported('Tunnel provider cannot adopt an existing tunnel');
+      if (tunnel.state !== 'configured')
+        throw tunnelErrors.state('Only a newly configured tunnel can adopt an existing one', {
+          tunnelId,
+          state: tunnel.state,
+        });
+      const connection = await provider.adopt(tunnel);
+      this.tunnels.set(tunnelId, { ...tunnel, state: 'connected' });
+      this.connections.set(connection.id, connection);
+      await this.publish('tunnel.connected', tunnelId, { connectionId: connection.id });
+      return connection;
     } finally {
       this.locks.delete(tunnelId);
     }
@@ -592,6 +661,38 @@ export class TunnelManager implements RecoveryTunnelActions {
       this.tunnels.set(tunnelId, { ...this.mustTunnel(tunnelId), state: 'disconnected' });
       this.metrics?.record('tunnel_disconnect_total', 1);
       await this.publish('tunnel.disconnected', tunnelId, {});
+    } catch (error) {
+      const current = this.tunnels.get(tunnelId);
+      if (current?.state === 'disconnecting') {
+        try {
+          this.tunnels.set(tunnelId, transitionTunnel(current, 'failed'));
+        } catch {
+          // Preserve the original teardown failure; never pretend the tunnel is disconnected.
+        }
+      }
+      await this.publish('tunnel.disconnect.failed', tunnelId, {
+        error: error instanceof TunnelError ? error.code : 'unknown',
+      });
+      throw error;
+    } finally {
+      this.locks.delete(tunnelId);
+    }
+  }
+  /**
+   * Releases a tunnel that is no longer connected, freeing its slot. The caller disconnects first.
+   */
+  async destroyTunnel(tunnelId: string): Promise<void> {
+    if (this.locks.has(tunnelId)) throw tunnelErrors.state('Concurrent tunnel operation rejected');
+    this.locks.add(tunnelId);
+    try {
+      const tunnel = this.mustTunnel(tunnelId);
+      if (!['configured', 'disconnected'].includes(tunnel.state))
+        throw tunnelErrors.state('Only a tunnel that is not connected can be destroyed', {
+          tunnelId,
+          state: tunnel.state,
+        });
+      await this.mustProvider(tunnel.providerId).destroy(tunnel);
+      this.tunnels.delete(tunnelId);
     } finally {
       this.locks.delete(tunnelId);
     }
@@ -600,7 +701,11 @@ export class TunnelManager implements RecoveryTunnelActions {
     this.metrics?.record('tunnel_reconnect_total', 1);
     await this.publish('tunnel.reconnect.requested', tunnelId, {});
     const t = this.mustTunnel(tunnelId);
-    if (t.state === 'connected' || t.state === 'degraded') await this.disconnectTunnel(tunnelId);
+    const hasConnection = [...this.connections.values()].some(
+      (connection) => connection.tunnelId === tunnelId,
+    );
+    if (t.state === 'connected' || t.state === 'degraded' || hasConnection)
+      await this.disconnectTunnel(tunnelId);
     return this.connect(tunnelId);
   }
   async switchEndpoint(tunnelId: string, endpoint: Endpoint): Promise<TunnelConnection> {
@@ -697,7 +802,7 @@ export const supportedProtocolStatus: Record<
   | 'HTTPS proxy',
   'implemented' | 'not implemented'
 > = {
-  WireGuard: 'not implemented',
+  WireGuard: 'implemented',
   OpenVPN: 'not implemented',
   SOCKS5: 'not implemented',
   'Tor Snowflake': 'not implemented',

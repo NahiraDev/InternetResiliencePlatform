@@ -59,15 +59,9 @@ export const arbitrateIntents = (
       const a = ordered[i]!;
       const b = ordered[j]!;
       if (scopesOverlap(a, b) && a.desiredOutcome !== b.desiredOutcome) {
-        // Higher priority supersedes; if same priority, newer version supersedes
-        const resolution =
-          a.priority === b.priority
-            ? a.version > b.version
-              ? 'supersede-b'
-              : 'supersede-a'
-            : (priorityOrder[a.priority] ?? 0) > (priorityOrder[b.priority] ?? 0)
-              ? 'supersede-b'
-              : 'supersede-a';
+        // A is always the preferred intent (higher priority / version / recency).
+        // 'supersede-b' means the lower-ranked B is superseded by A.
+        const resolution = 'supersede-b';
         conflicts.push({
           intentA: a,
           intentB: b,
@@ -82,11 +76,9 @@ export const arbitrateIntents = (
 };
 
 const scopesOverlap = (a: CompiledIntent, b: CompiledIntent): boolean => {
-  const aKeys = new Set(Object.keys(a.scope));
-  for (const key of Object.keys(b.scope)) {
-    if (aKeys.has(key)) return true;
-  }
-  return false;
+  const aEntries = Object.entries(a.scope).filter(([key]) => key !== 'intentId');
+  const bScope = new Map(Object.entries(b.scope));
+  return aEntries.some(([key, value]) => bScope.get(key) === value);
 };
 
 /**
@@ -128,6 +120,17 @@ export const ACTION_CLASS: Readonly<
   rollback: 'high_risk',
   degraded_mode: 'autonomous',
 });
+
+/**
+ * True when an action intent performs a mutation. Read/advise-class actions (noop,
+ * health_reprobe) mutate nothing; unknown intents stay conservative and count as mutations.
+ * This is the single classification the validator, executor, safety kernel and decision
+ * boundary all consult, so "is this a mutation" has exactly one answer.
+ */
+export const intentMutates = (intent: string): boolean => {
+  const actionClass = ACTION_CLASS[intent] ?? 'safe_mutate';
+  return actionClass !== 'read' && actionClass !== 'advise';
+};
 
 /**
  * Canonical intent store interface — for durable persistence of intents.

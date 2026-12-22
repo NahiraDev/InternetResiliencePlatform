@@ -1,8 +1,40 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import os from 'node:os';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
+import { registerRemoteClientRoutes, resolveRemoteClientKeys } from './remote-client-api.js';
+import {
+  createMemoryRemoteClientStore,
+  type RemoteClientStore,
+} from './remote-client-store.js';
+import { registerDeviceCommandRoutes } from './device-command-api.js';
+import type { DeviceCommandStore } from './device-command-store.js';
+import {
+  createMemoryDeviceTelemetryStore,
+  type DeviceTelemetryStore,
+} from './device-telemetry-store.js';
+import {
+  createMemoryDevicePolicyStore,
+  type DevicePolicyStore,
+} from './device-policy-store.js';
+import { registerDevicePolicyRoutes } from './device-policy-api.js';
+import {
+  createMemorySettingsStore,
+  requireDurableOrDevelopment,
+  resolveDurableStores,
+  type SettingsStore,
+} from './durability.js';
+import { registerProbeFederationRoutes } from './probe-federation-api.js';
+import { registerUnifiedProductRoutes } from './unified-product-api.js';
+import { resolveRetention, startRetentionJob } from './identity/retention.js';
+import { resolveTrustProxy, toFastifyTrustProxy } from './security/trust-proxy.js';
+import { registerNotificationIncidentRoutes } from './notifications-api.js';
+import { registerHistoryRoutes } from './history-api.js';
+import { dashboardCss, dashboardHtml, dashboardScript } from './dashboard.js';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import swagger from '@fastify/swagger';
-import swaggerUi from '@fastify/swagger-ui';
 import { z } from 'zod';
 import { loadConfig } from '@irp/config';
 import {
@@ -31,6 +63,8 @@ import {
   prometheusContentType,
   renderPrometheusMetrics,
   runWithSpan,
+  setDependencyPoolStats,
+  setDependencyReady,
   statusClass,
   traceContextFromHeaders,
 } from '@irp/telemetry';
@@ -39,15 +73,17 @@ import {
   JwtAuthenticationProvider,
   JwtService,
   RbacAuthorization,
-  hashPassword,
-  verifyPassword,
   type Principal,
 } from '@irp/auth';
 import { InMemoryEventBus } from '@irp/events';
-import { MemoryQueue } from '@irp/queue';
-import { checkDatabaseHealth, createPrismaClient } from '@irp/database';
+import { checkDatabaseHealth, createPrismaClient, createSqlClient, createSqlDatabaseClient } from '@irp/database';
+import { PostgresHistoricalMeasurementStore } from '@irp/historical-analysis';
+import { AuthService } from './identity/auth-service.js';
+import { resolveEmailSender, resolvePublicBaseUrl, type EmailSender } from './identity/mailer.js';
+import { type IdentityRepositories, type UserRecord } from './identity/types.js';
 import {
   createCanonicalRuntime,
+  controlRequest,
   explainDecision,
   negotiatePlatformCapabilities,
   runtimeEnvelope,
@@ -55,63 +91,31 @@ import {
   type ObservationProvider,
 } from '@irp/resilience-runtime';
 import { registerIntentRoutes } from './intent-api.js';
-import { InMemoryRateLimiter, rateLimitPreHandler } from './security/rate-limit.js';
+import { registerCapacityRoutes } from './capacity-api.js';
+import { registerSubscriptionRoutes } from './subscription-api.js';
+import { registerTenancyRoutes } from './tenancy/routes.js';
+import { sharedRateLimitPreHandler } from './security/rate-limit.js';
 import {
   generateSpeedInsightsScript,
   injectSpeedInsightsIntoHtml,
+  initializeSpeedInsights,
   defaultSpeedInsightsConfig,
   type SpeedInsightsConfig,
 } from './speed-insights.js';
 import { injectAnalyticsIntoHtml, defaultAnalyticsConfig, trackServerEvent } from './analytics.js';
 
 type Entity = { id: string; createdAt: string; updatedAt: string; deletedAt?: string | null };
-type User = Entity & {
-  email: string;
-  name: string;
-  passwordHash: string;
-  status: 'pending' | 'active' | 'suspended';
-  emailVerifiedAt?: string;
-  roles: string[];
-  permissions: string[];
-};
-type Organization = Entity & { name: string; slug: string };
-type Project = Entity & {
-  organizationId: string;
-  name: string;
-  slug: string;
-  description?: string;
-};
-type Workspace = Entity & {
-  organizationId: string;
-  projectId?: string;
-  name: string;
-  slug: string;
-  environment: string;
-};
 type NetworkSnapshot = Awaited<ReturnType<NetworkMonitoringService['runOnce']>>;
 type NetworkMeasurement = NetworkSnapshot['measurements'][number];
-type Session = {
-  id: string;
-  userId: string;
-  refreshToken: string;
-  expiresAt: string;
-  revokedAt?: string;
-};
-const now = () => new Date().toISOString();
-const slugify = (v: string) =>
-  v
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '');
+
 const ok = <T>(data: T, meta?: unknown) => ({ success: true, data, ...(meta ? { meta } : {}) });
 const created = <T extends Entity>(data: T) => ok(data);
-const publicUser = (user: User) => ({
+const publicUser = (user: UserRecord) => ({
   id: user.id,
   email: user.email,
   name: user.name,
   status: user.status,
-  emailVerifiedAt: user.emailVerifiedAt ?? null,
+  emailVerifiedAt: user.emailVerifiedAt,
   roles: user.roles,
   permissions: user.permissions,
   createdAt: user.createdAt,
@@ -134,65 +138,10 @@ const loginSchema = z.object({
   email: z.string().email().toLowerCase(),
   password: z.string().min(1),
 });
-const nameSchema = z.object({
-  name: z.string().min(1).max(120),
-  slug: z.string().min(1).max(80).optional(),
-  description: z.string().max(1000).optional(),
-});
-const workspaceSchema = nameSchema.extend({
-  projectId: z.string().uuid().optional(),
-  environment: z.enum(['development', 'staging', 'production']).default('production'),
-});
 const runtimeCycleSchema = z.object({
   mode: z.enum(['simulation', 'safe', 'live']).default('simulation'),
 });
 const idParams = z.object({ id: z.string().uuid() });
-class Store<T extends Entity> {
-  private readonly rows = new Map<string, T>();
-  list(query: z.infer<typeof paginationSchema>, filter: (item: T) => boolean = () => true) {
-    const items = [...this.rows.values()]
-      .filter((i) => !i.deletedAt)
-      .filter(filter)
-      .sort((a, b) =>
-        query.order === 'asc'
-          ? String(a[query.sort as keyof T] ?? '').localeCompare(
-              String(b[query.sort as keyof T] ?? ''),
-            )
-          : String(b[query.sort as keyof T] ?? '').localeCompare(
-              String(a[query.sort as keyof T] ?? ''),
-            ),
-      );
-    const start = (query.page - 1) * query.pageSize;
-    return {
-      items: items.slice(start, start + query.pageSize),
-      total: items.length,
-      page: query.page,
-      pageSize: query.pageSize,
-    };
-  }
-  get(id: string) {
-    const item = this.rows.get(id);
-    return item && !item.deletedAt ? item : null;
-  }
-  put(row: T) {
-    this.rows.set(row.id, row);
-    return row;
-  }
-  find(fn: (item: T) => boolean) {
-    return [...this.rows.values()].find((i) => !i.deletedAt && fn(i)) ?? null;
-  }
-  softDelete(id: string) {
-    const row = this.get(id);
-    if (!row) throw new NotFoundAppError('resource');
-    row.deletedAt = now();
-    row.updatedAt = now();
-  }
-}
-const users = new Store<User>();
-const orgs = new Store<Organization>();
-const projects = new Store<Project>();
-const workspaces = new Store<Workspace>();
-const sessions = new Map<string, Session>();
 const isProductionRuntime = () =>
   ['production', 'staging'].includes((process.env.NODE_ENV ?? '').toLowerCase());
 const resolveJwtSecret = () => {
@@ -207,8 +156,6 @@ const bootstrapAdminEmails = (): string[] =>
     .split(',')
     .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
-const isBootstrapAdminEmail = (email: string): boolean =>
-  bootstrapAdminEmails().includes(email.toLowerCase());
 const permissions = [
   'users:read',
   'users:write',
@@ -228,6 +175,10 @@ const permissions = [
   'autopilot.execute',
   'autopilot.approve',
   'autopilot.admin',
+  'platform.read',
+  'platform.topology',
+  'platform.events',
+  'platform.admin',
 ];
 const requireAuth = async (request: FastifyRequest): Promise<Principal> => {
   const principal = await request.jwtAuth.authenticate({ headers: request.headers });
@@ -254,7 +205,23 @@ declare module 'fastify' {
     observabilityContext: { requestId: string; traceId?: string; spanId?: string };
   }
 }
-export const buildServer = async (): Promise<FastifyInstance> => {
+export interface BuildServerOptions {
+  /** Inject repositories (tests). Production resolves PostgreSQL and fails closed without it. */
+  identity?: IdentityRepositories;
+  /** Inject an email sender (tests). Production requires IRP_EMAIL_WEBHOOK_URL. */
+  mailer?: EmailSender;
+  /** Inject the remote-client store (tests). Production resolves PostgreSQL and fails closed without it. */
+  remoteClientStore?: RemoteClientStore;
+  /** Inject the device command queue (tests). Production resolves PostgreSQL and fails closed without it. */
+  deviceCommandStore?: DeviceCommandStore;
+  /** Inject the latest-device-telemetry store (tests). Production resolves PostgreSQL and fails closed without it. */
+  deviceTelemetryStore?: DeviceTelemetryStore;
+  /** Inject the durable per-device policy store (tests). Production resolves PostgreSQL and fails closed without it. */
+  devicePolicyStore?: DevicePolicyStore;
+  /** Inject the platform settings store (tests). Production resolves PostgreSQL and fails closed without it. */
+  settings?: SettingsStore;
+}
+export const buildServer = async (options: BuildServerOptions = {}): Promise<FastifyInstance> => {
   const config = loadConfig();
   const serviceName = config.telemetry.serviceName;
   const telemetryState = bootstrapOpenTelemetry({
@@ -294,14 +261,78 @@ export const buildServer = async (): Promise<FastifyInstance> => {
       : new NetworkMonitoringService();
   const app = Fastify({
     logger: false,
+    // Client IP for rate limits/lockouts: socket address unless IRP_TRUST_PROXY names the real proxies.
+    trustProxy: toFastifyTrustProxy(resolveTrustProxy()),
     genReqId: (request) => request.headers['x-request-id']?.toString() ?? crypto.randomUUID(),
   });
   const jwt = new JwtService(resolveJwtSecret(), 'irp');
-  const jwtAuth = new JwtAuthenticationProvider(jwt);
+  const authorizationToken = (request: FastifyRequest): string | null => {
+    const raw = request.headers.authorization;
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    return value?.startsWith('Bearer ') ? value.slice(7) : null;
+  };
+  // One shared connection pool backs every route/store (identity, remote-client, device, settings,
+  // intents, history, notifications, capacity and subscriptions). When a test injects only the
+  // identity repositories the other stores must be injected too, or fall back to development memory
+  // (never in production/staging: requireDurableOrDevelopment throws there).
+  const databaseUrl = process.env.DATABASE_URL;
+  const sharedSql = databaseUrl
+    ? createSqlClient(databaseUrl, { max: Number(process.env.IRP_DB_POOL_MAX ?? 5) })
+    : undefined;
+  const remoteKeys = resolveRemoteClientKeys();
+  const durable = options.identity
+    ? undefined
+    : resolveDurableStores(remoteKeys, process.env, undefined, sharedSql);
+  const repos = options.identity ?? durable!.identity;
+  const developmentRemoteClientStore = (): RemoteClientStore => {
+    requireDurableOrDevelopment('remote-client store', false);
+    return createMemoryRemoteClientStore(remoteKeys);
+  };
+  const developmentSettingsStore = (): SettingsStore => {
+    requireDurableOrDevelopment('platform settings store', false);
+    return createMemorySettingsStore();
+  };
+  const remoteClientStore =
+    options.remoteClientStore ?? durable?.remoteClient ?? developmentRemoteClientStore();
+  const deviceCommandStore = options.deviceCommandStore ?? durable?.deviceCommands;
+  const deviceTelemetryStore =
+    options.deviceTelemetryStore ??
+    durable?.deviceTelemetry ??
+    (() => {
+      requireDurableOrDevelopment('device telemetry store', false);
+      return createMemoryDeviceTelemetryStore();
+    })();
+  const devicePolicyStore =
+    options.devicePolicyStore ??
+    durable?.devicePolicies ??
+    (() => {
+      requireDurableOrDevelopment('device policy store', false);
+      return createMemoryDevicePolicyStore();
+    })();
+  const settings = options.settings ?? durable?.settings ?? developmentSettingsStore();
+  const mailer = options.mailer ?? resolveEmailSender();
+  const publicBaseUrl = resolvePublicBaseUrl();
+  const baseJwtAuth = new JwtAuthenticationProvider(jwt);
+  // Access tokens are only honoured while their session is live, so logout/reset/reuse-detection
+  // revoke access immediately instead of after the 15-minute token lifetime.
+  const jwtAuth: JwtAuthenticationProvider = Object.assign(Object.create(baseJwtAuth) as JwtAuthenticationProvider, {
+    async authenticate(request: Parameters<JwtAuthenticationProvider['authenticate']>[0]) {
+      const principal = await baseJwtAuth.authenticate(request);
+      if (!principal) return null;
+      const sid = principal.metadata?.sessionId;
+      if (typeof sid !== 'string' || !(await repos.sessions.isActive(sid, new Date().toISOString()))) return null;
+      return principal;
+    },
+  });
+  const auth = new AuthService({
+    repos, mailer, jwt, bootstrapAdminEmails, adminPermissions: permissions, publicBaseUrl,
+  });
   const rbac = new RbacAuthorization();
+  // Intentionally in-process (docs/architecture/api-state-durability.md): the bus has no subscribers and
+  // only fans out `user.registered`, which is also written durably to AuditLog by the auth service.
+  // There is deliberately no queue: nothing enqueues work, so none is created or reported as healthy.
   const events = new InMemoryEventBus();
-  const queue = new MemoryQueue();
-  const db = createPrismaClient(process.env.DATABASE_URL);
+  const db = sharedSql ? createSqlDatabaseClient(sharedSql) : createPrismaClient(undefined);
   app.decorateRequest('jwtAuth', undefined as unknown as JwtAuthenticationProvider);
   app.decorateRequest('rbac', undefined as unknown as RbacAuthorization);
   app.decorateRequest(
@@ -328,7 +359,7 @@ export const buildServer = async (): Promise<FastifyInstance> => {
     });
     reply.status(mapped.statusCode).send(mapped.body);
   });
-  const generalRateLimit = rateLimitPreHandler(new InMemoryRateLimiter({ max: 100, windowMs: 60_000 }));
+  const generalRateLimit = sharedRateLimitPreHandler(repos.rateLimits, { name: 'general', max: 100, windowMs: 60_000 });
   app.addHook('onRequest', async (request, reply) => {
     request.jwtAuth = jwtAuth;
     request.rbac = rbac;
@@ -370,22 +401,87 @@ export const buildServer = async (): Promise<FastifyInstance> => {
   await app.register(helmet);
   await app.register(swagger, {
     openapi: {
+      openapi: '3.1.0',
       info: { title: 'InternetResiliencePlatform API', version: config.app.version },
-      servers: [{ url: '/api/v1' }],
+      servers: [{ url: '/' }],
+      components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } } },
     },
   });
-  await app.register(swaggerUi, { routePrefix: '/docs' });
+  // @fastify/swagger-ui pulls @fastify/static, which has a CJS/ESM conflict
+  // in Vercel's bundled Node runtime. Keep the docs UI available locally,
+  // but do not load the optional plugin in serverless functions.
+  if (process.env.VERCEL !== '1') {
+    const swaggerUi = (await import('@fastify/swagger-ui')).default;
+    await app.register(swaggerUi, { routePrefix: '/docs' });
+  }
+  const serveDashboard = async (_request: FastifyRequest, reply: import('fastify').FastifyReply) => {
+    // Inject Speed Insights into the dashboard HTML
+    const htmlWithInsights = injectSpeedInsightsIntoHtml(dashboardHtml, {
+      ...defaultSpeedInsightsConfig,
+      route: _request.url,
+    });
+    return reply.header('cache-control', 'no-store').type('text/html; charset=utf-8').send(htmlWithInsights);
+  };
+  app.get('/', serveDashboard);
+  app.get('/dashboard', serveDashboard);
+  app.get('/assets/dashboard.css', async (_request, reply) =>
+    reply.header('cache-control', 'public, max-age=300').type('text/css; charset=utf-8').send(dashboardCss),
+  );
+  app.get('/assets/dashboard.js', async (_request, reply) =>
+    reply.header('cache-control', 'public, max-age=300').type('application/javascript; charset=utf-8').send(dashboardScript),
+  );
+
+  // ── Web Control Center static assets ──────────────────────────────────
+  // Served from apps/web/ so the UI ships with the API binary.
+  // WEB_DIR resolves to the actual on-disk location of apps/web relative to
+  // this compiled entrypoint so assets load correctly from any runtime
+  // location (local host, Docker, or installed package).
+  const apiDistDir = new URL('.', import.meta.url); // directory of this compiled file
+  const WEB_DIR = new URL('../../web', apiDistDir).pathname;
+  const readWebAsset = async (relativePath: string): Promise<string> => {
+    const fsPath = new URL(relativePath, `file://${WEB_DIR.endsWith('/') ? WEB_DIR : WEB_DIR + '/'}`).pathname;
+    return readFile(fsPath, 'utf8');
+  };
+  app.register(async (web) => {
+    web.addHook('preHandler', sharedRateLimitPreHandler(repos.rateLimits, { name: 'web', max: 100, windowMs: 60_000 }));
+
+    web.get('/', async (_request, reply) =>
+      reply.type('text/html; charset=utf-8').send(await readWebAsset('index.html')),
+    );
+    web.get('/style.css', async (_request, reply) =>
+      reply.header('cache-control', 'public, max-age=300').type('text/css; charset=utf-8').send(await readWebAsset('style.css')),
+    );
+    web.get('/src/app.js', async (_request, reply) =>
+      reply.header('cache-control', 'public, max-age=300').type('application/javascript; charset=utf-8').send(await readWebAsset('src/app.js')),
+    );
+    web.get('/auth-pages.css', async (_request, reply) =>
+      reply.header('cache-control', 'public, max-age=300').type('text/css; charset=utf-8').send(await readWebAsset('auth-pages.css')),
+    );
+    web.get('/src/auth-pages.js', async (_request, reply) =>
+      reply.header('cache-control', 'public, max-age=300').type('application/javascript; charset=utf-8').send(await readWebAsset('src/auth-pages.js')),
+    );
+  }, { prefix: '/web' });
+
+  // Email links point at these top-level paths (see auth-service sendToken), so serve
+  // self-contained pages here and keep all script/style assets same-origin for helmet CSP.
+  const serveWebPage = (file: string) => async (_request: FastifyRequest, reply: import('fastify').FastifyReply) =>
+    reply.header('cache-control', 'no-store').type('text/html; charset=utf-8').send(await readWebAsset(file));
+  app.get('/verify-email', serveWebPage('verify-email.html'));
+  app.get('/reset-password', serveWebPage('reset-password.html'));
+
   app.get('/api/v1/health', async () => ok(createHealthStatus({ api: 'healthy' })));
   app.get('/api/v1/ready', async (_request, reply) => {
     let database: 'healthy' | 'degraded' = 'healthy';
     let dbLatencyMs: number | undefined;
     try {
       const health = await observeDependency('postgresql', 'readiness', () =>
-        checkDatabaseHealth(db),
+        (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
       );
       dbLatencyMs = health.latencyMs;
+      setDependencyReady('postgresql', true);
     } catch (error) {
       database = 'degraded';
+      setDependencyReady('postgresql', false);
       logger.warn('database readiness check failed', {
         component: 'database',
         operation: 'readiness',
@@ -400,7 +496,6 @@ export const buildServer = async (): Promise<FastifyInstance> => {
       {
         api: 'healthy',
         database,
-        queue: queue.size() >= 0 ? 'healthy' : 'unhealthy',
       },
       {
         service: serviceName,
@@ -418,9 +513,11 @@ export const buildServer = async (): Promise<FastifyInstance> => {
   app.get('/api/v1/version', async () =>
     ok({ name: config.app.name, version: config.app.version, environment: config.app.environment }),
   );
-  app.get('/api/v1/metrics', async (_r, reply) =>
-    reply.type(prometheusContentType()).send(await renderPrometheusMetrics()),
-  );
+  app.get('/api/v1/metrics', async (_r, reply) => {
+    // The API owns one pool; expose its bounded state for saturation alerts at scrape time.
+    setDependencyPoolStats('postgresql', sharedSql?.poolStats?.());
+    return reply.type(prometheusContentType()).send(await renderPrometheusMetrics());
+  });
 
   // Vercel Analytics & Speed Insights Example Endpoint
   // This demonstrates how Web Analytics and Speed Insights can be integrated if this API serves HTML
@@ -672,11 +769,13 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     let dbLatencyMs: number | undefined;
     try {
       const health = await observeDependency('postgresql', 'readiness', () =>
-        checkDatabaseHealth(db),
+        (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
       );
       dbLatencyMs = health.latencyMs;
+      setDependencyReady('postgresql', true);
     } catch (error) {
       database = 'degraded';
+      setDependencyReady('postgresql', false);
       logger.warn('database readiness check failed', {
         component: 'database',
         operation: 'readiness',
@@ -691,7 +790,6 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
       ...status,
       dependencies: {
         database,
-        queue: queue.size() >= 0 ? 'healthy' : 'unhealthy',
       },
       diagnostics: {
         ...(dbLatencyMs !== undefined ? { databaseLatencyMs: dbLatencyMs } : {}),
@@ -699,30 +797,205 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     });
   });
 
-  app.get('/api/v1/platform/metrics/stream', async (_request, reply) => {
-    const snapshot = await getNetworkSnapshot();
-    const metrics = snapshot.measurements.map((measurement: NetworkMeasurement) => ({
-      timestamp: measurement.timestamp,
-      probeType: measurement.probeType,
-      latencyMs: measurement.latency,
-      success: measurement.success,
-      packetLossPct:
-        measurement.probeType === 'packet_loss' &&
-        typeof measurement.metadata['lossRatio'] === 'number'
-          ? Number(measurement.metadata['lossRatio']) * 100
-          : undefined,
-      dnsPerformanceMs: measurement.probeType === 'dns' ? measurement.latency : undefined,
-    }));
-    reply.header('cache-control', 'no-cache, no-transform');
-    reply.header('connection', 'keep-alive');
-    reply.header('x-accel-buffering', 'no');
-    return reply.type('text/event-stream').send(
-      `retry: 10000
-event: platform.metrics
-data: ${JSON.stringify({ source: 'LIVE', updatedAt: snapshot.score.timestamp, metrics })}
+  // ── Zero-cost personal mode ───────────────────────────────────────────
+  // Personal mode operates without mandatory paid providers. Providers with
+  // cost tier 'free' and no subscription requirement are eligible; providers
+  // with tier 'paid' or 'unknown' are rejected. Unknown pricing is never
+  // treated as free. The mode is persisted in the PlatformSetting table
+  // (SettingsStore), so it survives restarts and is
+  // identical on every instance. Production/staging refuse a memory-backed store.
 
-`,
-    );
+  const ZERO_COST_SETTING = 'zeroCostMode';
+
+  async function getZeroCostMode(): Promise<boolean> {
+    return (await settings.get<boolean>(ZERO_COST_SETTING)) === true;
+  }
+
+  async function setZeroCostMode(enabled: boolean): Promise<void> {
+    await settings.set(ZERO_COST_SETTING, enabled);
+  }
+
+  app.get('/api/v1/platform/zero-cost', async () => {
+    const enabled = await getZeroCostMode();
+    const snapshot = await getNetworkSnapshot();
+    const interfaces = snapshot.measurements.filter((m) => m.probeType === 'ip');
+
+    // Use actual provider cost metadata from the connectivity layer.
+    // Resources without cost metadata are treated as unknown (not free).
+    const providers = interfaces.map((m) => {
+      const cost = m.metadata?.cost as
+        | { readonly tier: 'free' | 'paid' | 'unknown'; readonly monthlyUsd?: number; readonly requiresSubscription?: boolean }
+        | undefined;
+      // Same rule as @irp/connectivity isZeroCostResource: free tier and no subscription requirement.
+      const eligible = cost ? cost.tier === 'free' && cost.requiresSubscription !== true : false;
+      return {
+        id: String(m.metadata?.providerName ?? m.id),
+        type: String(m.metadata?.providerType ?? 'unknown'),
+        costTier: cost?.tier ?? 'unknown',
+        monthlyUsd: cost?.monthlyUsd,
+        requiresSubscription: cost?.requiresSubscription ?? false,
+        eligible,
+        healthy: m.success,
+        latencyMs: m.latency,
+      };
+    });
+
+    const eligibleProviders = providers.filter((p) => p.eligible).length;
+    const rejectedPaidProviders = providers.filter(
+      (p) => !p.eligible && (p.costTier === 'paid' || p.costTier === 'unknown'),
+    ).length;
+
+    // Current path cost: only report a real cost when we have actual metadata.
+    // Never fabricate a zero cost for unknown-pricing providers.
+    let currentPathCost: number | undefined;
+    if (enabled && providers.length > 0) {
+      const freeProviders = providers.filter((p) => p.eligible);
+      if (freeProviders.length > 0) {
+        currentPathCost = 0;
+      }
+    } else if (!enabled && providers.length > 0) {
+      // Report the cost of the first non-free provider, or unknown
+      const nonFree = providers.find((p) => p.costTier !== 'free');
+      if (nonFree && nonFree.monthlyUsd !== undefined) {
+        currentPathCost = nonFree.monthlyUsd;
+      }
+    }
+
+    return ok({
+      enabled,
+      policy: 'zero-cost-personal',
+      eligibleProviders,
+      rejectedPaidProviders,
+      providers,
+      currentPathCost,
+      notes:
+        'Zero-cost personal mode only routes through providers with explicit ' +
+        'zero-cost metadata. Providers with unknown or paid pricing are rejected. ' +
+        'No provider is assumed free without explicit cost metadata.',
+    });
+  });
+
+  app.post('/api/v1/platform/zero-cost/toggle', async (request) => {
+    await requirePermission(request, 'runtime.execute');
+    const body = z.object({ enabled: z.boolean() }).parse(request.body ?? {});
+    await setZeroCostMode(body.enabled);
+    return ok({
+      enabled: body.enabled,
+      policy: 'zero-cost-personal',
+      message: body.enabled
+        ? 'Zero-cost personal mode enabled. Only explicitly zero-cost providers are used.'
+        : 'Zero-cost personal mode disabled.',
+    });
+  });
+
+  // ── Live event stream (SSE) ──────────────────────────────────────────
+  // Replaces the old single-snapshot /api/v1/platform/metrics/stream with a
+  // continuous, heartbeat-buffered, authorization-checked event stream that
+  // forwards daemon control-plane events to the browser.
+  app.get('/api/v1/platform/events/stream', { preHandler: generalRateLimit }, async (request, reply) => {
+    await requirePermission(request, 'platform.events');
+    const rawQuery = (request.query ?? {}) as Readonly<Record<string, unknown>>;
+    const lastEventId = String(rawQuery['lastEventId'] ?? '');
+    const heartbeatMs = 15000;
+
+    reply.raw.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+
+    const sendEvent = (event: string, data: unknown, id?: string): void => {
+      const lines: string[] = [];
+      if (id) lines.push(`id: ${id}`);
+      lines.push(`event: ${event}`);
+      lines.push(`data: ${JSON.stringify(data)}`);
+      lines.push('');
+      reply.raw.write(lines.join('\n'));
+    };
+
+    sendEvent('heartbeat', { source: 'LIVE', timestamp: new Date().toISOString() }, '0');
+
+    let clientClosed = false;
+
+    const heartbeatTimer: NodeJS.Timeout = setInterval(() => {
+      if (!clientClosed) sendEvent('heartbeat', { source: 'LIVE', timestamp: new Date().toISOString() });
+    }, heartbeatMs);
+
+    reply.raw.on('close', () => {
+      clientClosed = true;
+      clearInterval(heartbeatTimer);
+    });
+
+    // Poll the daemon control socket for new events. This is the local-host
+    // source of truth; the API does not maintain a separate event buffer.
+    const sockPath = process.env.IRP_CONTROL_SOCKET || join(os.homedir(), '.local', 'state', 'irp', 'irp.sock');
+    let lastSeenId = lastEventId;
+
+    const poll = async (): Promise<void> => {
+      if (clientClosed) return;
+      try {
+        const data = await controlRequest(sockPath, 'GET', '/v1/events', undefined, 5000);
+        const eventsList = (data as { events?: { event: string; payload: unknown }[] }).events ?? [];
+        for (const e of eventsList) {
+          if (clientClosed) break;
+          if (lastSeenId && e.event <= lastSeenId) continue;
+          sendEvent(e.event, e.payload, e.event);
+          lastSeenId = e.event;
+        }
+      } catch (err) {
+        // Daemon temporarily unreachable; next poll will retry.
+        void err;
+      }
+      if (!clientClosed) setTimeout(poll, 2000);
+    };
+    void poll();
+
+    // Hold the connection open; the client drives reconnection via Last-Event-Id.
+    reply.raw.on('error', () => {
+      clientClosed = true;
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+    });
+  });
+
+  // ── Platform topology ────────────────────────────────────────────────
+  // Real host topology observed by the daemon, exposed read-only to Super Admin.
+  app.get('/api/v1/platform/topology', { preHandler: generalRateLimit }, async (request) => {
+    await requirePermission(request, 'platform.topology');
+    const sockPath = process.env.IRP_CONTROL_SOCKET || join(os.homedir(), '.local', 'state', 'irp', 'irp.sock');
+    try {
+      const data = await controlRequest(sockPath, 'GET', '/v1/topology', undefined, 10000);
+      return ok({ source: 'daemon', updatedAt: new Date().toISOString(), ...(data as Record<string, unknown>) });
+    } catch (err) {
+      void err;
+      return ok({
+        source: 'daemon',
+        updatedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : 'daemon unreachable',
+        interfaces: [],
+        routes: [],
+        dns: { resolvers: [], activeProviderId: undefined },
+        tunnels: [],
+        providers: [],
+        gateway: null,
+      });
+    }
+  });
+
+  // ── Metrics snapshot (replaced continuous stream with /events/stream) ──
+  app.get('/api/v1/platform/metrics', async () => {
+    const snapshot = await getNetworkSnapshot();
+    return ok({
+      source: 'LIVE',
+      updatedAt: snapshot.score.timestamp,
+      score: snapshot.score.score,
+      measurements: snapshot.measurements.map((measurement: NetworkMeasurement) => ({
+        timestamp: measurement.timestamp,
+        probeType: measurement.probeType,
+        latencyMs: measurement.latency,
+        success: measurement.success,
+      })),
+    });
   });
   const runtimeObservationProvider: ObservationProvider = {
     id: 'api-network-monitor',
@@ -763,14 +1036,35 @@ data: ${JSON.stringify({ source: 'LIVE', updatedAt: snapshot.score.timestamp, me
   const runtimeResponse = <T>(request: FastifyRequest, data: T) =>
     runtimeEnvelope(data, request.headers['x-correlation-id']?.toString() ?? request.id);
 
-  registerIntentRoutes(app, {
-    ...(process.env.DATABASE_URL ? { database: db } : {}),
-    onActivated: (intent) =>
-      resilienceRuntime.runIntent(intent, {
+  const intentStore = registerIntentRoutes(app, {
+    ...(databaseUrl ? { database: db } : {}),
+    onActivated: async (intent) => {
+      const result = await resilienceRuntime.runIntent(intent, {
         mode: 'simulation',
         correlationId: `intent-${intent.id}-v${intent.version}`,
         idempotencyKey: `intent-${intent.id}-v${intent.version}`,
-      }),
+      });
+      // Log the intent execution result for audit trail
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          msg: 'Intent executed via onActivated callback',
+          intentId: intent.id,
+          intentVersion: intent.version,
+          decisionId: result.decisionId,
+          status: result.outcome,
+          correlationId: result.correlationId,
+        }),
+      );
+    },
+  });
+
+  // Tenant-facing capacity provisioning (issue #463, gate G8): one-click
+  // create + activate through the canonical intent path, delegating the
+  // privileged provisioning mutation to the daemon over the control socket.
+  registerCapacityRoutes(app, {
+    store: intentStore.store as import('./intent-api.js').IntentApiStore,
+    sql: sharedSql,
   });
 
   // The legacy /autopilot API remains a compatibility surface, but it must not
@@ -1005,7 +1299,8 @@ data: ${JSON.stringify({ source: 'LIVE', updatedAt: snapshot.score.timestamp, me
       pageSize: q.pageSize,
     });
   });
-  app.post('/api/v1/probes/run', async () => {
+  app.post('/api/v1/probes/run', { preHandler: generalRateLimit }, async (request) => {
+    await requirePermission(request, 'runtime.inspect');
     const snapshot = await runWithSpan(
       'network.probes.run',
       { component: 'network', operation: 'probes.run' },
@@ -1023,250 +1318,299 @@ data: ${JSON.stringify({ source: 'LIVE', updatedAt: snapshot.score.timestamp, me
     return ok(snapshot);
   });
 
-  const authRateLimit = rateLimitPreHandler(new InMemoryRateLimiter({ max: 10, windowMs: 60_000 }));
+  const ctxOf = (request: FastifyRequest) => ({ ip: request.ip, userAgent: request.headers['user-agent'] });
+  const authRateLimit = sharedRateLimitPreHandler(repos.rateLimits, { name: 'auth', max: 10, windowMs: 60_000 });
   app.post('/api/v1/auth/register', { preHandler: authRateLimit }, async (request, reply) => {
     const input = registerSchema.parse(request.body);
-    if (users.find((u) => u.email === input.email))
-      throw new ConflictAppError('Email is already registered.');
-    const user = users.put({
-      id: crypto.randomUUID(),
-      email: input.email,
-      name: input.name,
-      passwordHash: hashPassword(input.password),
-      status: 'active',
-      roles: isBootstrapAdminEmail(input.email) ? ['platform_admin'] : ['member'],
-      permissions: isBootstrapAdminEmail(input.email) ? permissions : [],
-      createdAt: now(),
-      updatedAt: now(),
-    });
+    const { user, emailDelivery } = await auth.register(input, ctxOf(request));
     await events.publish(createDomainEvent('user.registered', user.id, { email: user.email }));
-
-    // Track user registration in Vercel Analytics
-    await trackServerEvent('user_registered', {
-      status: user.status,
-    });
-
-    return reply.code(201).send(created(publicUser(user) as never));
+    await trackServerEvent('user_registered', { status: user.status });
+    return reply.code(201).send(created({ ...publicUser(user), emailDelivery } as never));
+  });
+  app.post('/api/v1/auth/email-verification/confirm', { preHandler: authRateLimit }, async (request) => {
+    const { token } = z.object({ token: z.string().min(16).max(512) }).parse(request.body);
+    return ok(publicUser(await auth.verifyEmail(token, ctxOf(request))));
+  });
+  app.post('/api/v1/auth/email-verification/request', { preHandler: authRateLimit }, async (request) => {
+    const { email } = z.object({ email: z.string().email().toLowerCase() }).parse(request.body);
+    await auth.requestEmailVerification(email, ctxOf(request));
+    return ok({ accepted: true });
   });
   app.post('/api/v1/auth/login', { preHandler: authRateLimit }, async (request) => {
     const input = loginSchema.parse(request.body);
-    const user = users.find((u) => u.email === input.email);
-    if (!user || user.status !== 'active' || !verifyPassword(input.password, user.passwordHash))
-      throw new UnauthorizedAppError('Invalid credentials');
-    const session: Session = {
-      id: crypto.randomUUID(),
-      userId: user.id,
-      refreshToken: crypto.randomUUID(),
-      expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString(),
-    };
-    sessions.set(session.id, session);
-    const accessToken = jwt.sign({
-      sub: user.id,
-      roles: user.roles,
-      scopes: user.permissions,
-      sessionId: session.id,
-      type: 'access',
-      ttlSeconds: 900,
-    });
-
-    // Track successful login in Vercel Analytics
-    await trackServerEvent('user_login', {
-      method: 'password',
-    });
-
-    const refreshToken = jwt.sign({
-      sub: user.id,
-      roles: user.roles,
-      scopes: user.permissions,
-      sessionId: session.id,
-      type: 'refresh',
-      ttlSeconds: 30 * 86400,
-    });
-    return ok({ accessToken, refreshToken, expiresIn: 900, user: publicUser(user) });
+    const result = await auth.login(input.email, input.password, ctxOf(request));
+    await trackServerEvent('user_login', { method: 'password' });
+    return ok({ accessToken: result.accessToken, refreshToken: result.refreshToken, expiresIn: result.expiresIn, user: publicUser(result.user) });
   });
   app.post('/api/v1/auth/refresh', { preHandler: authRateLimit }, async (request) => {
-    const token = z.object({ refreshToken: z.string() }).parse(request.body).refreshToken;
-    const claims = jwt.verify(token, 'refresh');
-    const user = users.get(claims.sub);
-    const session = claims.sessionId ? sessions.get(claims.sessionId) : undefined;
-    const sessionExpired = session ? Date.now() >= Date.parse(session.expiresAt) : true;
-    if (!user || user.status !== 'active' || !session || session.revokedAt || sessionExpired)
-      throw new UnauthorizedAppError();
-    sessions.delete(session.id);
-    const rotated: Session = {
-      id: crypto.randomUUID(),
-      userId: user.id,
-      refreshToken: crypto.randomUUID(),
-      expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString(),
-    };
-    sessions.set(rotated.id, rotated);
-    return ok({
-      accessToken: jwt.sign({
-        sub: user.id,
-        roles: user.roles,
-        scopes: user.permissions,
-        sessionId: rotated.id,
-        type: 'access',
-        ttlSeconds: 900,
-      }),
-      refreshToken: jwt.sign({
-        sub: user.id,
-        roles: user.roles,
-        scopes: user.permissions,
-        sessionId: rotated.id,
-        type: 'refresh',
-        ttlSeconds: 30 * 86400,
-      }),
-      expiresIn: 900,
-    });
+    const { refreshToken } = z.object({ refreshToken: z.string().min(16).max(512) }).parse(request.body);
+    return ok(await auth.refresh(refreshToken, ctxOf(request)));
   });
   app.post('/api/v1/auth/logout', { preHandler: generalRateLimit }, async (request) => {
     const p = await requireAuth(request);
-    const sid = String(p.metadata?.sessionId ?? '');
-    sessions.delete(sid);
+    await auth.logout(String(p.metadata?.sessionId ?? ''), p.id, ctxOf(request));
     return ok({ loggedOut: true });
   });
-  app.post('/api/v1/auth/password-reset/request', { preHandler: generalRateLimit }, async (request) => {
-    z.object({ email: z.string().email() }).parse(request.body);
+  app.post('/api/v1/auth/password-reset/request', { preHandler: authRateLimit }, async (request) => {
+    const { email } = z.object({ email: z.string().email().toLowerCase() }).parse(request.body);
+    await auth.requestPasswordReset(email, ctxOf(request));
     return ok({ accepted: true });
   });
-  app.post('/api/v1/auth/email-verification/request', { preHandler: generalRateLimit }, async (request) => {
-    await requireAuth(request);
-    return ok({ accepted: true });
+  app.post('/api/v1/auth/password-reset/confirm', { preHandler: authRateLimit }, async (request) => {
+    const input = z.object({ token: z.string().min(16).max(512), password }).parse(request.body);
+    await auth.confirmPasswordReset(input.token, input.password, ctxOf(request));
+    return ok({ reset: true });
   });
   const listUsers = async (request: FastifyRequest) => {
     await requirePermission(request, 'users:read');
     const q = paginationSchema.parse(request.query);
-    const result = users.list(
-      q,
-      (u) => !q.search || u.email.includes(q.search) || u.name.includes(q.search),
-    );
-    return ok(result.items.map(publicUser), {
-      total: result.total,
-      page: result.page,
-      pageSize: result.pageSize,
-    });
+    const result = await repos.users.list(q);
+    return ok(result.items.map(publicUser), { total: result.total, page: result.page, pageSize: result.pageSize });
   };
   app.get('/api/v1/users', listUsers);
   app.get('/api/v1/users/:id', { preHandler: generalRateLimit }, async (request) => {
     await requirePermission(request, 'users:read');
-    const user = users.get(idParams.parse(request.params).id);
+    const user = await repos.users.findById(idParams.parse(request.params).id);
     if (!user) throw new NotFoundAppError('user');
     return ok(publicUser(user));
   });
   app.get('/api/v1/me', { preHandler: generalRateLimit }, async (request) => {
     const p = await requireAuth(request);
-    const user = users.get(p.id);
+    const user = await repos.users.findById(p.id);
     if (!user) throw new NotFoundAppError('user');
     return ok(publicUser(user));
   });
-  app.get('/api/v1/organizations', { preHandler: generalRateLimit }, async (request) => {
-    await requirePermission(request, 'organizations:read');
-    const q = paginationSchema.parse(request.query);
-    const r = orgs.list(q, (o) => !q.search || o.name.includes(q.search));
-    return ok(r.items, { total: r.total, page: r.page, pageSize: r.pageSize });
+  registerTenancyRoutes(app, {
+    repos,
+    preHandler: generalRateLimit,
+    readPreHandler: sharedRateLimitPreHandler(repos.rateLimits, { name: 'workspace-read', max: 120, windowMs: 60_000 }),
+    requireAuth,
+    requirePermission,
   });
-  app.post('/api/v1/organizations', { preHandler: generalRateLimit }, async (request, reply) => {
-    await requirePermission(request, 'organizations:write');
-    const i = nameSchema.parse(request.body);
-    const slug = i.slug ?? slugify(i.name);
-    if (orgs.find((o) => o.slug === slug))
-      throw new ConflictAppError('Organization slug already exists.');
-    return reply.code(201).send(
-      created(
-        orgs.put({
-          id: crypto.randomUUID(),
-          name: i.name,
-          slug,
-          createdAt: now(),
-          updatedAt: now(),
-        }),
-      ),
+
+  // ── Device data plane routes (mobile/desktop clients) ──────────────────────
+  // Authenticated with the remote client access token issued by
+  // POST /api/v1/auth/remote/token. Scopes are device-scoped: a client can only
+  // read/write its own device's snapshot, analytics and policy.
+
+  const requireRemoteClient = async (request: FastifyRequest): Promise<void> => {
+    const token = authorizationToken(request);
+    if (!token) throw new UnauthorizedAppError();
+    let claims;
+    try {
+      claims = jwt.verify(token, 'access');
+    } catch {
+      throw new UnauthorizedAppError();
+    }
+    if (!claims.roles.includes('remote_client')) throw new ForbiddenAppError();
+    // A revoked or expired credential must stop working immediately, not after its access token ends.
+    const device =
+      typeof claims.sessionId === 'string' && claims.sessionId
+        ? await remoteClientStore.getDevice(claims.sessionId)
+        : null;
+    if (
+      !device ||
+      device.revokedAt ||
+      device.deviceId !== claims.sub ||
+      Date.parse(device.expiresAt) <= Date.now()
+    )
+      throw new UnauthorizedAppError('remote device credential is no longer valid');
+    const allowed = await rbac.authorize({
+      principal: {
+        id: claims.sub,
+        roles: claims.roles,
+        scopes: claims.scopes,
+        ...(claims.organizationId ? { organizationId: claims.organizationId } : {}),
+        metadata: { sessionId: claims.sessionId, jti: claims.jti },
+      },
+      resource: request.url,
+      action: request.method,
+      // Read scopes only: no remote-client route may mutate global state without an admin session.
+      requiredPermissions: [],
+    });
+    if (!allowed) throw new ForbiddenAppError();
+    // Device ownership: a remote client may only touch its own device.
+    const params = (request as { params?: { deviceId?: string } }).params ?? {};
+    if (params.deviceId !== undefined && params.deviceId !== claims.sub)
+      throw new ForbiddenAppError('device mismatch: token is not authorized for this device');
+    (request as RemoteClientRequest).remoteClient = {
+      deviceId: claims.sub,
+      credentialId: claims.sessionId ?? '',
+    };
+  };
+
+  type RemoteClientRequest = FastifyRequest & { remoteClient?: { deviceId: string; credentialId: string } };
+
+  const deviceSnapshotRateLimit = sharedRateLimitPreHandler(repos.rateLimits, {
+    name: 'device-snapshot',
+    max: 30,
+    windowMs: 60_000,
+  });
+  const deviceTelemetryRateLimit = sharedRateLimitPreHandler(repos.rateLimits, {
+    name: 'device-telemetry',
+    max: 60,
+    windowMs: 60_000,
+  });
+  const deviceTelemetryReportSchema = z
+    .object({
+      connection: z.enum(['online', 'degraded', 'offline']),
+      interfaceCount: z.number().int().min(0).max(1024),
+      defaultRouteAvailable: z.boolean(),
+      dnsReachable: z.boolean(),
+      sampleCount: z.number().int().min(0).max(1_000_000),
+      availabilityPercent: z.number().min(0).max(100),
+      medianLatencyMs: z.number().min(0).max(600_000).nullable(),
+      packetLossPercent: z.number().min(0).max(100),
+      capturedAt: z.string().refine((value) => Number.isFinite(Date.parse(value)), {
+        message: 'capturedAt must be an ISO-8601 timestamp',
+      }),
+    })
+    .strict()
+    .refine(
+      (value) =>
+        value.sampleCount === 0
+          ? value.availabilityPercent === 0 && value.packetLossPercent === 0
+          : Math.abs(value.availabilityPercent + value.packetLossPercent - 100) <= 0.5,
+      {
+        message:
+          'availabilityPercent and packetLossPercent must describe the same reported samples (sum to 100 when sampleCount > 0)',
+      },
     );
+
+  // A device reports real measurements captured by its own probes. Ownership is enforced by
+  // requireRemoteClient (token subject must equal :deviceId) and revoked credentials are refused.
+  app.put<{ Params: { deviceId: string } }>(
+    '/api/v1/remote/devices/:deviceId/telemetry',
+    { preHandler: [deviceTelemetryRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
+    async (request) => {
+      const body = deviceTelemetryReportSchema.parse(request.body ?? {});
+      const remoteClient = (request as RemoteClientRequest).remoteClient!;
+      const saved = await deviceTelemetryStore.save({
+        deviceId: remoteClient.deviceId,
+        ...body,
+        // Explicit for newer zod inference (the schema field is required-nullable;
+        // some zod 4.x versions infer it as optional, which exactOptionalPropertyTypes rejects).
+        medianLatencyMs: body.medianLatencyMs ?? null,
+        capturedAt: new Date(body.capturedAt).toISOString(),
+      });
+      return ok(saved);
+    },
+  );
+
+  app.get<{ Params: { deviceId: string } }>(
+    '/api/v1/remote/devices/:deviceId/snapshot',
+    { preHandler: [deviceSnapshotRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
+    async (request) => {
+      const telemetry = await deviceTelemetryStore.get(request.params.deviceId);
+      if (!telemetry) throw new NotFoundAppError('No telemetry reported for this device yet');
+      return ok({
+        connection: telemetry.connection,
+        interfaceCount: telemetry.interfaceCount,
+        defaultRouteAvailable: telemetry.defaultRouteAvailable,
+        dnsReachable: telemetry.dnsReachable,
+        capturedAt: telemetry.capturedAt,
+        reportedAt: telemetry.reportedAt,
+      });
+    },
+  );
+
+  const deviceAnalyticsRateLimit = sharedRateLimitPreHandler(repos.rateLimits, {
+    name: 'device-analytics',
+    max: 30,
+    windowMs: 60_000,
   });
-  app.get('/api/v1/organizations/:id', { preHandler: generalRateLimit }, async (request) => {
-    await requirePermission(request, 'organizations:read');
-    const o = orgs.get(idParams.parse(request.params).id);
-    if (!o) throw new NotFoundAppError('organization');
-    return ok(o);
+  app.get<{ Params: { deviceId: string } }>(
+    '/api/v1/remote/devices/:deviceId/analytics',
+    { preHandler: [deviceAnalyticsRateLimit, (req) => requireRemoteClient(req as RemoteClientRequest)] },
+    async (request) => {
+      const telemetry = await deviceTelemetryStore.get(request.params.deviceId);
+      if (!telemetry) throw new NotFoundAppError('No telemetry reported for this device yet');
+      return ok({
+        sampleCount: telemetry.sampleCount,
+        availabilityPercent: telemetry.availabilityPercent,
+        medianLatencyMs: telemetry.medianLatencyMs,
+        packetLossPercent: telemetry.packetLossPercent,
+        capturedAt: telemetry.capturedAt,
+        reportedAt: telemetry.reportedAt,
+      });
+    },
+  );
+
+  const devicePolicyRateLimit = sharedRateLimitPreHandler(repos.rateLimits, {
+    name: 'device-policy',
+    max: 10,
+    windowMs: 60_000,
   });
-  app.delete('/api/v1/organizations/:id', { preHandler: generalRateLimit }, async (request) => {
-    await requirePermission(request, 'organizations:write');
-    orgs.softDelete(idParams.parse(request.params).id);
-    return ok({ deleted: true });
+  registerDevicePolicyRoutes(app, {
+    policyStore: devicePolicyStore,
+    clients: remoteClientStore,
+    preHandler: devicePolicyRateLimit,
   });
-  app.get('/api/v1/projects', { preHandler: generalRateLimit }, async (request) => {
-    await requirePermission(request, 'projects:read');
-    const q = paginationSchema.parse(request.query);
-    const r = projects.list(q);
-    return ok(r.items, { total: r.total, page: r.page, pageSize: r.pageSize });
+
+  // ── Development-only: inspect captured verification emails ─────────────
+  // Only available when NODE_ENV is not production/staging and only from
+  // loopback. Never exposed in production or staging.
+  if (!isProductionRuntime()) {
+    app.get('/api/v1/dev/emails', async (request, reply) => {
+      // Loopback-only restriction
+      const ip = request.ip ?? request.socket.remoteAddress ?? '';
+      if (!/^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|::1|localhost)$/.test(ip)) {
+        reply.status(403);
+        return { success: false, error: { code: 'FORBIDDEN', message: 'Loopback only' } };
+      }
+      if (!mailer || (mailer as { mode?: string }).mode !== 'development-capture') {
+        return { success: true, emails: [], note: 'Email capture not active.' };
+      }
+      const outbox = (mailer as unknown as { outbox: Array<{ to: string; kind: string; token: string; subject: string; text: string }> }).outbox;
+      return {
+        success: true,
+        count: outbox.length,
+        emails: outbox.map((m) => ({
+          to: m.to,
+          kind: m.kind,
+          subject: m.subject,
+          token: m.token,
+          text: m.text,
+        })),
+      };
+    });
+  }
+
+  // Subscription & entitlement lifecycle (customer product).
+  registerSubscriptionRoutes(app, {
+    sql: sharedSql,
+    repos,
   });
-  app.post('/api/v1/organizations/:id/projects', { preHandler: generalRateLimit }, async (request, reply) => {
-    await requirePermission(request, 'projects:write');
-    const organizationId = idParams.parse(request.params).id;
-    if (!orgs.get(organizationId)) throw new NotFoundAppError('organization');
-    const i = nameSchema.parse(request.body);
-    const slug = i.slug ?? slugify(i.name);
-    return reply.code(201).send(
-      created(
-        projects.put({
-          id: crypto.randomUUID(),
-          organizationId,
-          name: i.name,
-          slug,
-          ...(i.description ? { description: i.description } : {}),
-          createdAt: now(),
-          updatedAt: now(),
-        }),
-      ),
-    );
+
+  // Extended product API routes. Registered inside buildServer so the main server
+  // (not just the Vercel handler) serves the full surface. The shared rate-limit
+  // store (PostgreSQL-backed in production) keeps limits consistent across instances.
+  registerUnifiedProductRoutes(app, { rateLimitStore: repos.rateLimits });
+  if (databaseUrl) {
+    registerHistoryRoutes(app, new PostgresHistoricalMeasurementStore(db));
+  } else {
+    registerHistoryRoutes(app);
+  }
+  registerRemoteClientRoutes(app, { store: remoteClientStore });
+  registerDeviceCommandRoutes(app, {
+    clients: remoteClientStore,
+    ...(deviceCommandStore ? { commandStore: deviceCommandStore } : {}),
   });
-  app.get('/api/v1/projects/:id', { preHandler: generalRateLimit }, async (request) => {
-    await requirePermission(request, 'projects:read');
-    const p = projects.get(idParams.parse(request.params).id);
-    if (!p) throw new NotFoundAppError('project');
-    return ok(p);
-  });
-  app.get('/api/v1/workspaces', { preHandler: generalRateLimit }, async (request) => {
-    await requirePermission(request, 'workspaces:read');
-    const q = paginationSchema.parse(request.query);
-    const r = workspaces.list(q);
-    return ok(r.items, { total: r.total, page: r.page, pageSize: r.pageSize });
-  });
-  app.post('/api/v1/organizations/:id/workspaces', { preHandler: generalRateLimit }, async (request, reply) => {
-    await requirePermission(request, 'workspaces:write');
-    const organizationId = idParams.parse(request.params).id;
-    if (!orgs.get(organizationId)) throw new NotFoundAppError('organization');
-    const i = workspaceSchema.parse(request.body);
-    if (i.projectId && !projects.get(i.projectId)) throw new NotFoundAppError('project');
-    const slug = i.slug ?? slugify(i.name);
-    return reply.code(201).send(
-      created(
-        workspaces.put({
-          id: crypto.randomUUID(),
-          organizationId,
-          ...(i.projectId ? { projectId: i.projectId } : {}),
-          name: i.name,
-          slug,
-          environment: i.environment,
-          createdAt: now(),
-          updatedAt: now(),
-        }),
-      ),
-    );
-  });
-  const workspaceReadRateLimit = rateLimitPreHandler(new InMemoryRateLimiter({ max: 120, windowMs: 60_000 }), {
-    key: (request) => `${request.ip}:workspace-read`,
-  });
-  app.get('/api/v1/workspaces/:id', { preHandler: workspaceReadRateLimit }, async (request) => {
-    await requirePermission(request, 'workspaces:read');
-    const w = workspaces.get(idParams.parse(request.params).id);
-    if (!w) throw new NotFoundAppError('workspace');
-    return ok(w);
-  });
+  registerProbeFederationRoutes(app);
+  registerNotificationIncidentRoutes(app, databaseUrl ? { database: db } : {});
+
+  const retentionJob = startRetentionJob(repos, resolveRetention());
+
+  // resolveDurableStores' identity repository closes the shared pool in production/staging.
+  // When a test injects identity repositories, buildServer owns the pool it created itself.
+  const ownsSharedSql = Boolean(sharedSql && options.identity);
   app.addHook('onClose', async () => {
+    retentionJob.stop();
     await db.$disconnect();
+    await repos.close();
+    if (ownsSharedSql) await sharedSql!.end();
   });
+
   return app;
 };
 
@@ -1274,11 +1618,59 @@ data: ${JSON.stringify({ source: 'LIVE', updatedAt: snapshot.score.timestamp, me
 export {
   generateSpeedInsightsScript,
   injectSpeedInsightsIntoHtml,
+  initializeSpeedInsights,
   defaultSpeedInsightsConfig,
   type SpeedInsightsConfig,
 };
 
-if (process.argv[1]?.endsWith('index.js')) {
+
+const requiredProductionEnvironment = [
+  'JWT_SECRET',
+  'REMOTE_CLIENT_CREDENTIAL_KEY',
+  'REMOTE_CLIENT_REFRESH_KEY',
+  'DATABASE_URL',
+  'IRP_EMAIL_WEBHOOK_URL',
+  'IRP_PUBLIC_BASE_URL',
+] as const;
+
+let vercelAppPromise: Promise<FastifyInstance> | undefined;
+
+const getVercelApp = (): Promise<FastifyInstance> => {
+  if (!vercelAppPromise) {
+    if (['production', 'staging'].includes((process.env.NODE_ENV ?? '').toLowerCase())) {
+      const missing = requiredProductionEnvironment.filter((name) => !process.env[name]?.trim());
+      if (missing.length > 0) {
+        throw new Error(
+          `Missing required production API environment variables: ${missing.join(', ')}`,
+        );
+      }
+    }
+
+    vercelAppPromise = buildServer().then((app) => {
+      return app;
+    }).catch((error: unknown) => {
+      vercelAppPromise = undefined;
+      throw error;
+    });
+  }
+  return vercelAppPromise;
+};
+
+/**
+ * Vercel's Node.js function loader resolves apps/api/package.json's main field
+ * to dist/index.js. Export a default Node handler from this source so the
+ * compiled entrypoint is valid and Fastify remains lazily initialized.
+ */
+export default async function handler(
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
+  const app = await getVercelApp();
+  await app.ready();
+  app.server.emit('request', request, response);
+}
+
+if (process.env.VERCEL !== '1' && process.argv[1]?.endsWith('index.js')) {
   const config = loadConfig();
   const server = await buildServer();
   const signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT'];

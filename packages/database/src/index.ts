@@ -1,9 +1,18 @@
 import { Pool } from 'pg';
+import { normalizeAndValidateCaCertificate } from './ca-certificate.mjs';
 
 export type DatabaseClient = {
   $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>;
   $disconnect(): Promise<void>;
 };
+
+const taggedQuery = (strings: TemplateStringsArray, values: readonly unknown[]) => ({
+  text: strings.reduce(
+    (sql, part, index) => `${sql}${part}${index < values.length ? `$${index + 1}` : ''}`,
+    '',
+  ),
+  values,
+});
 
 const createMemoryDatabaseClient = (): DatabaseClient => ({
   async $queryRaw(): Promise<unknown> {
@@ -13,6 +22,9 @@ const createMemoryDatabaseClient = (): DatabaseClient => ({
     return undefined;
   },
 });
+
+const isProductionRuntime = (): boolean =>
+  ['production', 'staging'].includes((process.env.NODE_ENV ?? '').toLowerCase());
 
 export type IdleClientErrorHandler = (error: Error) => void;
 
@@ -34,22 +46,82 @@ export const reportIdleClientError: IdleClientErrorHandler = (error) => {
 export interface DatabaseClientOptions {
   onIdleClientError?: IdleClientErrorHandler;
   max?: number;
+  /** How long a caller waits for a free pooled connection before failing (default 5s; never waits forever). */
+  connectionTimeoutMs?: number;
+  statementTimeoutMs?: number;
 }
+
+/**
+ * Statement timeout for pooled connections. IRP_DB_STATEMENT_TIMEOUT_MS=0 omits the startup parameter, for
+ * transaction-mode poolers that reject it; set the timeout on the role instead (ALTER ROLE ... SET statement_timeout).
+ */
+const resolveStatementTimeout = (explicit?: number): number | undefined => {
+  const raw = explicit ?? Number(process.env.IRP_DB_STATEMENT_TIMEOUT_MS ?? 15_000);
+  return Number.isFinite(raw) && raw > 0 ? raw : undefined;
+};
+
+/** URL parameters that node-postgres turns into TLS settings; superseded when DATABASE_CA_CERT is set. */
+const URL_TLS_PARAMS = ['ssl', 'sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'uselibpqcompat'] as const;
+
+export interface PostgresConnectionConfig {
+  connectionString: string;
+  ssl?: { ca: string; rejectUnauthorized: true };
+}
+
+/**
+ * Resolves how node-postgres verifies the database's TLS certificate.
+ *
+ * `sslrootcert=<path>` in DATABASE_URL makes node-postgres read a CA file from disk, which does not exist in a
+ * serverless bundle (Vercel) unless it is explicitly shipped. DATABASE_CA_CERT carries the managed database's
+ * root CA as PEM text instead (a public certificate, not a secret). When it is set, the URL's own TLS
+ * parameters are removed and the connection verifies the server certificate against exactly that CA, with
+ * hostname checking (equivalent to sslmode=verify-full). Without it, DATABASE_URL is used unchanged.
+ */
+export const resolvePostgresConnection = (
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env,
+): PostgresConnectionConfig => {
+  const rawCa = env.DATABASE_CA_CERT?.trim();
+  if (!rawCa) return { connectionString: databaseUrl };
+  const ca = normalizeAndValidateCaCertificate(rawCa);
+  let url: URL;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    throw new Error('DATABASE_URL must be a valid PostgreSQL connection URL.');
+  }
+  const sslmode = url.searchParams.get('sslmode');
+  if (sslmode && sslmode !== 'verify-full') {
+    throw new Error('DATABASE_CA_CERT requires DATABASE_URL sslmode=verify-full (or no sslmode).');
+  }
+  for (const param of URL_TLS_PARAMS) url.searchParams.delete(param);
+  return { connectionString: url.toString(), ssl: { ca, rejectUnauthorized: true } };
+};
 
 export const createPrismaClient = (
   databaseUrl = process.env.DATABASE_URL,
   options: DatabaseClientOptions = {},
 ): DatabaseClient => {
-  if (!databaseUrl) return createMemoryDatabaseClient();
-  const pool = new Pool({ connectionString: databaseUrl, max: options.max ?? 5 });
+  if (!databaseUrl) {
+    if (isProductionRuntime()) {
+      throw new Error(
+        'DATABASE_URL is required for production or staging database runtime; refusing the in-memory database fallback.',
+      );
+    }
+    return createMemoryDatabaseClient();
+  }
+  const pool = new Pool({
+    ...resolvePostgresConnection(databaseUrl),
+    max: options.max ?? 5,
+    // pg's default is to wait forever for a free connection, which turns pool exhaustion into a hung request.
+    connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
+    statement_timeout: resolveStatementTimeout(options.statementTimeoutMs),
+  });
   pool.on('error', options.onIdleClientError ?? reportIdleClientError);
   return {
     async $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown> {
-      const text = strings.reduce(
-        (sql, part, index) => `${sql}${part}${index < values.length ? `$${index + 1}` : ''}`,
-        '',
-      );
-      const result = await pool.query(text, values);
+      const query = taggedQuery(strings, values);
+      const result = await pool.query(query.text, [...query.values]);
       return result.rows;
     },
     async $disconnect(): Promise<void> {
@@ -57,10 +129,96 @@ export const createPrismaClient = (
     },
   };
 };
+
+/**
+ * Adapts the single shared SqlClient to the Prisma-style tagged `$queryRaw` interface used by the
+ * intent repository, historical measurements and notification/incident center. It opens no pool of
+ * its own and `$disconnect()` is a no-op: the owner closes the shared pool exactly once.
+ */
+export const createSqlDatabaseClient = (sql: Pick<SqlClient, 'query'>): DatabaseClient => ({
+  async $queryRaw(strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown> {
+    const query = taggedQuery(strings, values);
+    return sql.query(query.text, query.values);
+  },
+  async $disconnect(): Promise<void> {},
+});
 export const createGeneratedPrismaClient = async (
   databaseUrl = process.env.DATABASE_URL,
   options: DatabaseClientOptions = {},
 ): Promise<DatabaseClient> => createPrismaClient(databaseUrl, options);
+/**
+ * Parameterised SQL access with real transactions. Unlike the tagged `$queryRaw` helper this exposes
+ * `query(text, values)` (needed for dynamic ORDER BY / multi-statement atomicity) and `transaction()`.
+ * There is intentionally NO in-memory fallback: callers that have no DATABASE_URL must choose an
+ * explicitly-labelled in-memory repository instead of a SQL client that silently pretends to succeed.
+ */
+export interface SqlExecutor {
+  query<T = Record<string, unknown>>(text: string, values?: readonly unknown[]): Promise<T[]>;
+}
+export interface PoolStats {
+  total: number;
+  idle: number;
+  waiting: number;
+  max: number;
+}
+export interface SqlClient extends SqlExecutor {
+  transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T>;
+  end(): Promise<void>;
+  /** Snapshot of the underlying pg pool; optional for test doubles. */
+  poolStats?(): PoolStats;
+}
+export interface SqlClientOptions extends DatabaseClientOptions {
+  idleTimeoutMs?: number;
+}
+export const createSqlClient = (databaseUrl: string, options: SqlClientOptions = {}): SqlClient => {
+  if (!databaseUrl) throw new Error('createSqlClient requires a DATABASE_URL.');
+  const max = options.max ?? 5;
+  const pool = new Pool({
+    ...resolvePostgresConnection(databaseUrl),
+    max,
+    connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
+    idleTimeoutMillis: options.idleTimeoutMs ?? 10_000,
+    statement_timeout: resolveStatementTimeout(options.statementTimeoutMs),
+  });
+  pool.on('error', options.onIdleClientError ?? reportIdleClientError);
+  return {
+    async query<T>(text: string, values: readonly unknown[] = []): Promise<T[]> {
+      const result = await pool.query(text, [...values]);
+      return result.rows as T[];
+    },
+    async transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const tx: SqlExecutor = {
+          async query<R>(text: string, values: readonly unknown[] = []): Promise<R[]> {
+            return (await client.query(text, [...values])).rows as R[];
+          },
+        };
+        const out = await fn(tx);
+        await client.query('COMMIT');
+        return out;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+    async end() {
+      await pool.end();
+    },
+    poolStats() {
+      return {
+        total: pool.totalCount,
+        idle: pool.idleCount,
+        waiting: pool.waitingCount,
+        max,
+      };
+    },
+  };
+};
+
 export interface DatabaseHealth {
   ok: boolean;
   latencyMs: number;

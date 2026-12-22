@@ -60,6 +60,16 @@ export class FailoverRecoveryProvider {
       return this.failed(context, `${reason}; security recovery is fail-closed`, false);
     }
 
+    // Reached only when the gateway's own rollback or verification failed. A re-probe proves
+    // nothing about the tunnel and route, and a generic rollback could revert a committed one.
+    if (
+      this.controlPlane?.gatewaySelection?.configured &&
+      (plan.selectedAction.intent === 'connectivity_failover' ||
+        plan.selectedAction.intent === 'provider_switch')
+    ) {
+      return this.failed(context, `${reason}; the gateway change is not proven undone`, false);
+    }
+
     if (
       this.controlPlane &&
       (plan.selectedAction.intent === 'connectivity_failover' ||

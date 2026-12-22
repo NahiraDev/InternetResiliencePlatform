@@ -1,4 +1,9 @@
-import { createRuntimeContext } from './context/context.js';
+import {
+  createCapabilitySnapshot,
+  createPolicySnapshot,
+  createRuntimeContext,
+  defaultPolicy,
+} from './context/context.js';
 import type {
   RuntimeContext,
   RuntimeSnapshot,
@@ -12,6 +17,7 @@ import type {
   ActionPlan,
   ActionValidation,
   ActionExecution,
+  ActionIntent,
 } from './domain/types.js';
 import { nextId, nowIso } from './domain/ids.js';
 import { RuntimeStateMachine } from './state/state-machine.js';
@@ -21,15 +27,16 @@ import { DeterministicPlanner } from './planning/planner.js';
 import { RuntimeActionValidator } from './validation/validation.js';
 import { CoordinatedActionExecutor } from './execution/execution.js';
 import { ActionTransactionEngine } from './transactions/action-transaction.js';
-import { PrivilegedMutationBoundary, createPrivilegedMutationBoundary } from './transactions/privileged-boundary.js';
+import {
+  PrivilegedMutationBoundary,
+  createPrivilegedMutationBoundary,
+} from './transactions/privileged-boundary.js';
 import { RuntimeActionVerifier } from './verification/verification.js';
 import { FailoverRecoveryProvider } from './recovery/recovery.js';
 import { createDecisionRecord } from './decisions/records.js';
 import { InMemoryDecisionStore, InMemoryIncidentStore } from './stores/memory.js';
-import {
-  EvidencePreservingEventSink,
-  type EvidenceExporter,
-} from './events/evidence-sink.js';
+import type { DecisionStore, IncidentStore } from './ports/ports.js';
+import { EvidencePreservingEventSink, type EvidenceExporter } from './events/evidence-sink.js';
 import { KnowledgeStore } from './knowledge/knowledge-store.js';
 import { knowledgeEvidenceFunction } from './knowledge/knowledge-influence.js';
 import { defaultEvidenceFor } from './planning/objectives.js';
@@ -55,6 +62,20 @@ import { verifyOutcome, type OutcomeProbe } from './verification/outcome-verific
 import { ACTION_CLASS } from './intent/arbitration.js';
 import type { IntentStore } from './intent/arbitration.js';
 import type { NetworkIntent } from '@irp/core';
+import {
+  createGatewayRevertPlan,
+  type GatewayRevertResult,
+} from './gateway/gateway-revert-plan.js';
+import {
+  createCapacityProvisioningPlan,
+  type CapacityProvisionResult,
+} from './capacity/capacity-provisioning-plan.js';
+import type { ProvisioningRequest } from './capacity/capacity-provisioning.js';
+import type {
+  GatewayResumeReport,
+  GatewayRevertRefusal,
+  GatewayRevertReport,
+} from './canonical-network-adapter.js';
 
 const MAX_IDEMPOTENCY_ENTRIES = 1_000;
 // capabilitySnapshot is carried by RuntimeContext and evaluated by policy/validation before actions.
@@ -74,6 +95,13 @@ export interface ResilienceRuntimeOptions {
   eventExporter?: EvidenceExporter;
   safetyKernel?: SafetyKernelOptions;
   intentStore?: IntentStore;
+  /**
+   * Where decision records are kept. Defaults to memory, which is lost on restart; production
+   * hosts pass a durable store so history survives crashes.
+   */
+  decisionStore?: DecisionStore;
+  /** Where incidents are kept. Same durability note as `decisionStore`. */
+  incidentStore?: IncidentStore;
   /** Canonical knowledge boundary for outcome-driven ranking. */
   knowledgeStore?: KnowledgeStore;
   /**
@@ -95,6 +123,21 @@ export interface ResilienceRuntimeOptions {
    * closed rather than granting whatever the plan happens to require.
    */
   actorCapabilities?: readonly string[];
+  /**
+   * Host-owned trust. The composition root (daemon) — never a cycle caller —
+   * declares which capabilities and action intents this runtime may exercise.
+   * When set, every cycle's security context, capability snapshot and policy
+   * allow-list are derived from it and any caller-supplied values for those
+   * fields are discarded, so trust cannot be forged per request. When omitted
+   * the runtime stays fail-closed (untrusted context).
+   */
+  hostTrust?: HostTrust;
+}
+
+export interface HostTrust {
+  readonly principal: string;
+  readonly capabilities: readonly string[];
+  readonly allowedActions: readonly ActionIntent[];
 }
 
 export class ResilienceRuntime {
@@ -119,8 +162,8 @@ export class ResilienceRuntime {
   readonly events: EvidencePreservingEventSink;
   readonly telemetry: TelemetrySink;
   readonly telemetryRegistry: MetricsRegistry;
-  readonly decisions = new InMemoryDecisionStore();
-  readonly incidents = new InMemoryIncidentStore();
+  readonly decisions: DecisionStore;
+  readonly incidents: IncidentStore;
   /**
    * Assigned in the constructor: it depends on `events`, which itself depends
    * on constructor options, so a field initializer would run too early.
@@ -133,21 +176,26 @@ export class ResilienceRuntime {
   private readonly decisionProvider: DecisionProvider;
   private readonly decisionOrchestrator: DecisionOrchestrator;
   private readonly transactionEngine: ActionTransactionEngine;
-  private readonly mutationBoundary: PrivilegedMutationBoundary;
+  readonly mutationBoundary: PrivilegedMutationBoundary;
   readonly knowledgeStore: KnowledgeStore | undefined;
   readonly learningLoop: OutcomeLearningLoop;
   readonly outcomeProbes: readonly OutcomeProbe[];
   readonly actorCapabilities: readonly string[];
+  private readonly hostTrust: HostTrust | undefined;
   private readonly safetyKernel: SafetyRollbackRecoveryKernel;
   private readonly networkControlPlane: CanonicalNetworkControlPlane | undefined;
   private readonly policyArbitrator: RuntimePolicyArbitrator;
   private inFlight: Promise<Awaited<ReturnType<typeof createDecisionRecord>>> | undefined;
+  /** An operator mutation in progress. Excludes cycles, and cycles exclude it. */
+  private operatorMutation: Promise<unknown> | undefined;
   private idempotency = new Map<string, Awaited<ReturnType<typeof createDecisionRecord>>>();
   private last?: Awaited<ReturnType<typeof createDecisionRecord>>;
   constructor(
     private readonly providers: readonly ObservationProvider[] = [],
     options: ResilienceRuntimeOptions = {},
   ) {
+    this.decisions = options.decisionStore ?? new InMemoryDecisionStore();
+    this.incidents = options.incidentStore ?? new InMemoryIncidentStore();
     this.runtimeId = options.runtimeId ?? 'runtime-default';
     this.telemetry = new ClassifiedTelemetrySink(options.telemetrySink);
     this.events = new EvidencePreservingEventSink({
@@ -195,7 +243,8 @@ export class ResilienceRuntime {
         this.knowledgeStore !== undefined ? { knowledgeStore: this.knowledgeStore } : {},
       );
     this.outcomeProbes = options.outcomeProbes ?? [];
-    this.actorCapabilities = options.actorCapabilities ?? [];
+    this.actorCapabilities = options.actorCapabilities ?? options.hostTrust?.capabilities ?? [];
+    this.hostTrust = options.hostTrust;
   }
   capabilities() {
     return this.adapters.list();
@@ -222,10 +271,250 @@ export class ResilienceRuntime {
       compiledIntents,
     });
   }
+  /**
+   * Resolves true once no cycle is running, false if one is still running after `timeoutMs`.
+   * Used by hosts at shutdown so a mutation in flight is allowed to reach verification (or its
+   * rollback) instead of being cut off by process exit.
+   */
+  async whenIdle(timeoutMs: number): Promise<boolean> {
+    const pending = this.inFlight ?? this.operatorMutation;
+    if (!pending) return true;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeoutMs);
+    });
+    try {
+      const result = await Promise.race([
+        pending.then(
+          () => 'done' as const,
+          () => 'done' as const,
+        ),
+        timeout,
+      ]);
+      return result === 'done';
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  private applyHostTrust(input: Partial<RuntimeContext>): Partial<RuntimeContext> {
+    const trust = this.hostTrust;
+    if (trust === undefined) return input;
+    const mode = input.mode ?? input.configuration?.mode ?? 'safe';
+    // Mutation authority is granted for live cycles only. A `safe` or `simulation` cycle (which is
+    // all an operator can request over the control channel) is observe-and-decide: it gets the
+    // non-mutating intents and no privileged capability, even on a host that is live-authorized.
+    const mutating = mode === 'live';
+    const observeOnly = new Set<ActionIntent>(defaultPolicy('safe').allowedActions);
+    const allowedActions = mutating
+      ? [...trust.allowedActions]
+      : trust.allowedActions.filter((action) => observeOnly.has(action));
+    const capabilities = mutating
+      ? trust.capabilities
+      : trust.capabilities.filter(
+          (capability) => capability === 'network.observe' || capability.endsWith('.read'),
+        );
+    return {
+      ...input,
+      securityContext: { trusted: true, principal: trust.principal },
+      capabilitySnapshot: createCapabilitySnapshot(capabilities, true),
+      policySnapshot: createPolicySnapshot({ ...defaultPolicy(mode), allowedActions }),
+    };
+  }
+  private async exclusively<T>(run: () => Promise<T>, busy: () => T, waitMs: number): Promise<T> {
+    if (!(await this.whenIdle(waitMs)) || this.inFlight || this.operatorMutation) return busy();
+    const pending = run();
+    this.operatorMutation = pending;
+    try {
+      return await pending;
+    } finally {
+      this.operatorMutation = undefined;
+    }
+  }
+  /**
+   * Reverts a committed gateway on an operator's request. It is a privileged mutation like any
+   * other: the same boundary, the same trust (a request grants none), and success only after the
+   * host was observed clean.
+   */
+  async revertGateway(
+    request: { readonly gatewayId: string; readonly revision?: string | undefined },
+    options: { readonly waitMs?: number } = {},
+  ): Promise<GatewayRevertResult> {
+    const { gatewayId, revision } = request;
+    const refused = (code: GatewayRevertRefusal, reason: string): GatewayRevertResult => ({
+      gatewayId,
+      outcome: 'refused',
+      code,
+      reason,
+      remaining: [],
+      warnings: [],
+    });
+    return this.exclusively<GatewayRevertResult>(
+      async () => {
+        const plane = this.networkControlPlane?.gatewaySelection;
+        if (!plane?.configured || !plane.checkRevert)
+          return refused('not-configured', 'gateway selection is not configured');
+        const check = await plane.checkRevert(gatewayId, revision);
+        if (check.state === 'refused') return refused(check.code!, check.reason ?? check.code!);
+        if (check.state === 'already-reverted')
+          return { gatewayId, outcome: 'already-reverted', remaining: [], warnings: [] };
+
+        const context = createRuntimeContext(
+          this.applyHostTrust({
+            mode: 'live',
+            deadline: new Date(Date.now() + 30_000).toISOString(),
+          }),
+        );
+        const plan = createGatewayRevertPlan({ gatewayId, revision }, context);
+        const result = await this.mutationBoundary.mutate({
+          plan,
+          context,
+          actor: {
+            actorId: this.runtimeId,
+            boundary: 'canonical-runtime',
+            grantedCapabilities: this.actorCapabilities,
+            verified: true,
+          },
+          mutationId: plan.selectedAction.id,
+          idempotencyKey: plan.selectedAction.id,
+          resourceId: 'gateway',
+          transactionId: nextId('transaction'),
+        });
+        const transaction = {
+          id: result.transactionId,
+          status: result.status,
+          phases: result.phases.map((phase) => `${phase.phase}:${phase.status}`),
+        };
+        if (result.status === 'blocked')
+          return { ...refused('not-authorized', result.reasons.join('; ')), transaction };
+        const report = result.execution?.metadata?.revert as GatewayRevertReport | undefined;
+        if (result.status === 'committed' && report) return { gatewayId, ...report, transaction };
+        return {
+          gatewayId,
+          outcome: report?.outcome === 'refused' ? 'refused' : 'incomplete',
+          ...(report?.code ? { code: report.code } : {}),
+          reason: report?.reason ?? (result.reasons.join('; ') || 'the revert was not verified'),
+          remaining: report?.remaining.length ? report.remaining : ['the revert was not verified'],
+          warnings: report?.warnings ?? [],
+          transaction,
+        };
+      },
+      () => refused('busy', 'a runtime cycle is active; retry when it finishes'),
+      options.waitMs ?? 15_000,
+    );
+  }
+  /**
+   * Provisions authorized capacity on an operator's request. Same discipline as
+   * `revertGateway`: the request grants no authority (host trust comes from this runtime's
+   * own authorization), the mutation runs exclusively through the privileged boundary, and
+   * `provisioned` is reported only when the boundary committed an execution the capacity
+   * adapter verified against its exact ACTIVE session. The capability triple in the plan
+   * uniquely selects the capacity-provisioning adapter — the tunnel and network adapters
+   * each lack at least one required capability — so activation cannot be shadowed by
+   * first-match adapter selection. Provisioning still fails closed inside the service
+   * without a plan-issued entitlement, an authorized gateway with fresh evidence, a real
+   * tunnel/route and verified egress; this method fabricates none of them.
+   */
+  async provisionCapacity(
+    request: ProvisioningRequest,
+    options: { readonly waitMs?: number } = {},
+  ): Promise<CapacityProvisionResult> {
+    const refused = (code: string, reason: string): CapacityProvisionResult => ({
+      outcome: 'refused',
+      code,
+      reason,
+    });
+    return this.exclusively<CapacityProvisionResult>(
+      async () => {
+        // Provisioning (acquire → tunnel → route → egress verify) routinely outlives a
+        // 30 s cycle deadline; the bound is the service's own provisioning timeout plus
+        // verification/rollback room, never unbounded.
+        const context = createRuntimeContext(
+          this.applyHostTrust({
+            mode: 'live',
+            deadline: new Date(Date.now() + 240_000).toISOString(),
+          }),
+        );
+        const plan = createCapacityProvisioningPlan(request, context);
+        const result = await this.mutationBoundary.mutate({
+          plan,
+          context,
+          actor: {
+            actorId: this.runtimeId,
+            boundary: 'canonical-runtime',
+            grantedCapabilities: this.actorCapabilities,
+            verified: true,
+          },
+          mutationId: plan.selectedAction.id,
+          idempotencyKey: plan.selectedAction.id,
+          resourceId: 'capacity',
+          transactionId: nextId('transaction'),
+        });
+        const transaction = {
+          id: result.transactionId,
+          status: result.status,
+          phases: result.phases.map((phase) => `${phase.phase}:${phase.status}`),
+        };
+        if (result.status === 'blocked')
+          return {
+            ...refused(
+              'not-authorized',
+              result.reasons.join('; ') || 'capacity provisioning was blocked by policy',
+            ),
+            transaction,
+          };
+        const recordId = (record: unknown, key: string): string | undefined => {
+          if (typeof record !== 'object' || record === null) return undefined;
+          const value = (record as Record<string, unknown>)[key];
+          return typeof value === 'string' && value.length > 0 ? value : undefined;
+        };
+        const sessionId =
+          recordId(result.execution?.metadata, 'sessionId') ??
+          recordId(result.execution?.afterState, 'sessionId');
+        const allocationId =
+          recordId(result.execution?.metadata, 'allocationId') ??
+          recordId(result.execution?.afterState, 'allocationId');
+        if (result.status === 'committed' && result.execution?.status === 'success') {
+          return {
+            outcome: 'provisioned',
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            ...(allocationId !== undefined ? { allocationId } : {}),
+            transaction,
+          };
+        }
+        return {
+          outcome: 'failed',
+          reason:
+            result.execution?.error ??
+            (result.reasons.join('; ') || 'provisioning was not verified active'),
+          ...(sessionId !== undefined ? { sessionId } : {}),
+          ...(allocationId !== undefined ? { allocationId } : {}),
+          transaction,
+        };
+      },
+      () => refused('busy', 'a runtime cycle is active; retry when it finishes'),
+      options.waitMs ?? 15_000,
+    );
+  }
+  /** Releases the hold of an operator revert. Only the durable record changes. */
+  async resumeGateway(gatewayId: string): Promise<GatewayResumeReport> {
+    return this.exclusively<GatewayResumeReport>(
+      async () =>
+        (await this.networkControlPlane?.gatewaySelection?.resume?.(gatewayId)) ?? {
+          resumed: false,
+          code: 'not-configured',
+        },
+      () => ({
+        resumed: false,
+        code: 'busy',
+        reason: 'a runtime cycle is active; retry when it finishes',
+      }),
+      15_000,
+    );
+  }
   async cycle(input: Partial<RuntimeContext> & { idempotencyKey?: string } = {}) {
     if (input.idempotencyKey && this.idempotency.has(input.idempotencyKey))
       return this.idempotency.get(input.idempotencyKey)!;
-    if (this.inFlight) throw new Error('runtime cycle already active');
+    if (this.inFlight || this.operatorMutation) throw new Error('runtime cycle already active');
     this.inFlight = this.executeCycle(input);
     try {
       const record = await this.inFlight;
@@ -261,11 +550,13 @@ export class ResilienceRuntime {
     // mutation time. This ensures a stale decision made against an older epoch
     // is rejected when the epoch has advanced between decision and apply.
     const decisionEpoch = this.mutationBoundary.currentEpoch();
-    let context = createRuntimeContext(input);
+    let context = createRuntimeContext(this.applyHostTrust(input));
     const before = this.state.current();
     this.counters = { ...this.counters, cyclesTotal: this.counters.cyclesTotal + 1 };
     await this.events.emit('runtime.cycle.started', { correlationId: context.correlationId });
-    await this.state.transition('observing', context.correlationId);
+    // A recovered cycle already left the runtime observing again.
+    if (this.state.current() !== 'observing')
+      await this.state.transition('observing', context.correlationId);
     const observations = await new ObservationAggregator(this.providers).collect(context);
     context = createRuntimeContext({ ...context, observationSnapshot: observations });
     await this.events.emit('runtime.observation.updated', {
@@ -329,10 +620,10 @@ export class ResilienceRuntime {
       const candidatePath = knowledgeString(candidate.metadata.pathId);
       const candidateRegion = knowledgeString(candidate.metadata.region);
       return {
-        ...(candidateDestination ?? destination !== undefined
+        ...((candidateDestination ?? destination !== undefined)
           ? { destination: (candidateDestination ?? destination) as string }
           : {}),
-        ...(candidateProvider ?? providerId !== undefined
+        ...((candidateProvider ?? providerId !== undefined)
           ? { providerId: (candidateProvider ?? providerId) as string }
           : {}),
         ...(candidatePath !== undefined ? { pathId: candidatePath } : {}),
@@ -473,17 +764,24 @@ export class ResilienceRuntime {
           const mutationRequest = {
             plan,
             context,
-            actor: { actorId: this.runtimeId, boundary: 'canonical-runtime' as const, grantedCapabilities: this.actorCapabilities, verified: true },
+            actor: {
+              actorId: this.runtimeId,
+              boundary: 'canonical-runtime' as const,
+              grantedCapabilities: this.actorCapabilities,
+              verified: true,
+            },
             mutationId: `mut-${Date.now()}`,
             idempotencyKey: input.idempotencyKey ?? plan.selectedAction.id,
             resourceId: plan.dependencies.join('|') || plan.selectedAction.intent,
             transactionId: runtimeTransactionId,
             epoch: decisionEpoch,
-            ...(plan.metadata?.aiAdvisoryOnly ? { ai: { rationale: String(plan.metadata.rationale) } } : {}),
+            ...(plan.metadata?.aiAdvisoryOnly
+              ? { ai: { rationale: String(plan.metadata.rationale) } }
+              : {}),
           };
           const boundaryResult = await this.mutationBoundary.mutate(mutationRequest);
           runtimeTransactionId = boundaryResult.transactionId;
-          execution = boundaryResult.execution ?? { status: 'failed' } as ActionExecution;
+          execution = boundaryResult.execution ?? ({ status: 'failed' } as ActionExecution);
           if (boundaryResult.status === 'blocked') {
             return this.recordBlocked(
               context,
@@ -496,7 +794,11 @@ export class ResilienceRuntime {
               { ...validation, valid: false, reasons: boundaryResult.reasons },
             );
           }
-          if (boundaryResult.status === 'failed' || boundaryResult.status === 'timed-out' || boundaryResult.status === 'cancelled') {
+          if (
+            boundaryResult.status === 'failed' ||
+            boundaryResult.status === 'timed-out' ||
+            boundaryResult.status === 'cancelled'
+          ) {
             throw new Error(`Mutation failed: ${boundaryResult.reasons.join(', ')}`);
           }
           if (boundaryResult.status === 'recovered') {

@@ -34,6 +34,15 @@ describe('InternetIntelligenceAgent', () => {
     expect(result.rationale).not.toMatch(/proof|confirmed.*filter/i);
   });
 
+  it('keeps a measured destination failure as egress evidence through the agent', async () => {
+    const result = await new InternetIntelligenceAgent().observe({
+      ...healthy,
+      destinationEgressReachable: false,
+    });
+    expect(result.diagnosis).toBe('upstream_or_egress_issue');
+    expect(result.evidence).toContain('destination-egress-unreachable');
+  });
+
   it('bounds and defensively copies history', async () => {
     const agent = new InternetIntelligenceAgent({ maxHistory: 2 });
     await agent.observe(healthy);

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-10-07T17:56:53.531Z",
+  "generatedAt": "2026-11-06T18:48:53.466Z",
   "commit": "unknown",
   "nodes": [
     {
@@ -616,6 +616,21 @@
       ],
       "status": "CONNECTED_BUT_UNVERIFIED",
       "realEnvironment": "BLOCKED"
+    },
+    {
+      "id": "@irp/web",
+      "path": "apps/web",
+      "executable": true,
+      "entrypoint": null,
+      "scripts": [
+        "build",
+        "lint",
+        "start",
+        "test",
+        "typecheck"
+      ],
+      "status": "CONNECTED_BUT_UNVERIFIED",
+      "realEnvironment": "BLOCKED"
     }
   ],
   "edges": [
@@ -766,6 +781,15 @@
     {
       "source": "@irp/linux-client",
       "target": "@irp/telemetry",
+      "contract": "workspace dependency",
+      "transport": "node module import/link",
+      "status": "CONNECTED_BUT_UNVERIFIED",
+      "failureBehavior": "dependency/build/runtime failure must fail the invoking surface",
+      "verification": "deterministic build plus runtime integration; real runtime evidence required for VERIFIED"
+    },
+    {
+      "source": "@irp/linux-client",
+      "target": "@irp/tunnel",
       "contract": "workspace dependency",
       "transport": "node module import/link",
       "status": "CONNECTED_BUT_UNVERIFIED",
@@ -1242,6 +1266,15 @@
     },
     {
       "source": "@irp/api",
+      "target": "@irp/connectivity",
+      "contract": "workspace dependency",
+      "transport": "node module import/link",
+      "status": "CONNECTED_BUT_UNVERIFIED",
+      "failureBehavior": "dependency/build/runtime failure must fail the invoking surface",
+      "verification": "deterministic build plus runtime integration; real runtime evidence required for VERIFIED"
+    },
+    {
+      "source": "@irp/api",
       "target": "@irp/database",
       "contract": "workspace dependency",
       "transport": "node module import/link",
@@ -1431,7 +1464,25 @@
     },
     {
       "source": "@irp/daemon",
+      "target": "@irp/linux-client",
+      "contract": "workspace dependency",
+      "transport": "node module import/link",
+      "status": "CONNECTED_BUT_UNVERIFIED",
+      "failureBehavior": "dependency/build/runtime failure must fail the invoking surface",
+      "verification": "deterministic build plus runtime integration; real runtime evidence required for VERIFIED"
+    },
+    {
+      "source": "@irp/daemon",
       "target": "@irp/logger",
+      "contract": "workspace dependency",
+      "transport": "node module import/link",
+      "status": "CONNECTED_BUT_UNVERIFIED",
+      "failureBehavior": "dependency/build/runtime failure must fail the invoking surface",
+      "verification": "deterministic build plus runtime integration; real runtime evidence required for VERIFIED"
+    },
+    {
+      "source": "@irp/daemon",
+      "target": "@irp/network",
       "contract": "workspace dependency",
       "transport": "node module import/link",
       "status": "CONNECTED_BUT_UNVERIFIED",
@@ -1450,15 +1501,6 @@
     {
       "source": "@irp/daemon",
       "target": "@irp/plugin-sdk",
-      "contract": "workspace dependency",
-      "transport": "node module import/link",
-      "status": "CONNECTED_BUT_UNVERIFIED",
-      "failureBehavior": "dependency/build/runtime failure must fail the invoking surface",
-      "verification": "deterministic build plus runtime integration; real runtime evidence required for VERIFIED"
-    },
-    {
-      "source": "@irp/daemon",
-      "target": "@irp/network",
       "contract": "workspace dependency",
       "transport": "node module import/link",
       "status": "CONNECTED_BUT_UNVERIFIED",
@@ -1818,6 +1860,13 @@
       "build": "DECLARED",
       "test": "DECLARED",
       "entrypoint": "dist/index.js",
+      "runtimeExecution": "UNVERIFIED"
+    },
+    {
+      "componentId": "@irp/web",
+      "build": "DECLARED",
+      "test": "DECLARED",
+      "entrypoint": null,
       "runtimeExecution": "UNVERIFIED"
     }
   ],

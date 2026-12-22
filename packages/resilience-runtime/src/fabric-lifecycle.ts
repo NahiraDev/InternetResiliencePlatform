@@ -88,18 +88,23 @@ export interface FreshnessReport {
   readonly expiredForMs?: number;
 }
 
+/** Default freshness ceiling for observations without an explicit expiry. */
+export const DEFAULT_FABRIC_MAX_AGE_MS = 60 * 60 * 1000;
+
 /** Freshness is evaluated per resource against an explicit clock. */
 export const evaluateFabricFreshness = (
   resource: FabricResource,
   nowIso: string,
+  maxAgeMs: number = DEFAULT_FABRIC_MAX_AGE_MS,
 ): FreshnessReport => {
   const now = Date.parse(nowIso);
   const observed = Date.parse(resource.observedAt);
   const ageMs = Number.isFinite(observed) ? Math.max(0, now - observed) : Number.POSITIVE_INFINITY;
+  const ageFresh = Number.isFinite(ageMs) && ageMs <= Math.max(0, maxAgeMs);
   if (!resource.expiresAt) {
     return Object.freeze({
       resourceId: resource.id,
-      fresh: Number.isFinite(ageMs),
+      fresh: ageFresh,
       ageMs,
     });
   }
@@ -107,7 +112,7 @@ export const evaluateFabricFreshness = (
   const expiredForMs = Number.isFinite(expires)
     ? Math.max(0, now - expires)
     : Number.POSITIVE_INFINITY;
-  const fresh = Number.isFinite(expires) && now < expires;
+  const fresh = Number.isFinite(expires) && now < expires && ageFresh;
   return Object.freeze({
     resourceId: resource.id,
     fresh,

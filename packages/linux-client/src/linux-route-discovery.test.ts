@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { parseDestination, RoutingEngine } from '@irp/routing';
 import { LinuxRouteDiscoveryProvider, ipRouteToDiscovered } from './linux-route-discovery.js';
 
 describe('LinuxRouteDiscoveryProvider real network state', () => {
@@ -156,5 +157,188 @@ describe('LinuxRouteDiscoveryProvider real network state', () => {
       // If a default route exists, verification should succeed
       expect(typeof verified).toBe('boolean');
     }
+  });
+});
+
+/**
+ * Regression: iproute2 rejects `-f ipv4` / `-f ipv6` ("invalid protocol family") and only accepts
+ * `inet` / `inet6`. The provider used to pass the symbolic names, so against a real kernel
+ * `verify()` always returned false and every live route change rolled itself back. The assertion
+ * above (`typeof verified === 'boolean'`) could not catch that, so this checks the exact arguments.
+ */
+describe('LinuxRouteDiscoveryProvider managed tunnel interface health', () => {
+  it('keeps rediscovered WireGuard routes as VPN paths and rejects them when the handshake is stale', async () => {
+    let healthy = true;
+    const provider = new LinuxRouteDiscoveryProvider({
+      interfaceMonitors: [{
+        interfaceName: 'irpwg0',
+        providerId: 'wireguard',
+        health: async () => ({
+          score: healthy ? 95 : 0,
+          status: healthy ? 'healthy' : 'unhealthy',
+          checkedAt: new Date().toISOString(),
+        }),
+      }],
+      commandRunner: {
+        async run() {
+          return {
+            stdout: '[{"dst":"10.20.0.0/16","dev":"irpwg0","protocol":"static","metric":5}]',
+            stderr: '',
+            exitCode: 0,
+          };
+        },
+      },
+    });
+    const routing = new RoutingEngine();
+    routing.registerProvider(provider);
+    const destination = parseDestination('10.20.0.42');
+
+    const healthyDecision = await routing.decide({ destination });
+    expect(healthyDecision.selected?.path.type).toBe('vpn');
+    expect(healthyDecision.selected?.route.interfaceName).toBe('irpwg0');
+
+    // The kernel route remains visible, but its managed-interface health must
+    // prevent the routing engine from selecting it after the peer handshake expires.
+    healthy = false;
+    const staleDecision = await routing.decide({ destination });
+    expect(staleDecision.selected).toBeUndefined();
+    expect(staleDecision.candidates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          eligibility: 'rejected',
+          rejectionReason: 'route-unhealthy',
+          interfaceName: 'irpwg0',
+        }),
+      ]),
+    );
+  });
+});
+
+describe('LinuxRouteDiscoveryProvider.verify command line', () => {
+  const planFor = (
+    destination: Record<string, unknown>,
+    family: 'ipv4' | 'ipv6',
+    selectedRoute: { interfaceName?: string; gateway?: string } = {},
+  ) =>
+    ({
+      id: 'verify-args',
+      destination,
+      selectedPath: {
+        id: 'path:verify-args',
+        type: 'direct',
+        hops: [],
+        route: {
+          id: 'route:verify-args',
+          destination: 'x',
+          prefix: 0,
+          ...(selectedRoute.interfaceName ? { interfaceName: selectedRoute.interfaceName } : {}),
+          ...(selectedRoute.gateway ? { gateway: selectedRoute.gateway } : {}),
+          protocol: 'static',
+          metric: 0,
+          table: { id: 'main', kind: 'main', name: 'main' },
+          family,
+          scope: 'global',
+          state: 'active',
+          priority: 0,
+          capabilities: [family],
+          metadata: {},
+        },
+        capabilities: [family],
+        state: 'active',
+        metadata: {},
+      },
+    }) as never;
+
+  const recorder = (stdout: string) => {
+    const calls: (readonly string[])[] = [];
+    return {
+      calls,
+      runner: {
+        async run(_binary: string, args: readonly string[]) {
+          calls.push(args);
+          return { stdout, stderr: '', exitCode: 0 };
+        },
+      },
+    };
+  };
+
+  it('asks iproute2 for the inet family and sees a present route', async () => {
+    const { calls, runner } = recorder('[{"dst":"10.98.0.10","gateway":"10.99.1.2","dev":"vp-a"}]');
+    const provider = new LinuxRouteDiscoveryProvider({ netns: 'lab', commandRunner: runner });
+    const verified = await provider.verify(
+      planFor({ kind: 'ip', value: '10.98.0.10', family: 'ipv4' }, 'ipv4'),
+    );
+    expect(verified).toBe(true);
+    expect(calls).toEqual([
+      ['-n', 'lab', '-j', '-f', 'inet', 'route', 'show', 'table', 'main', '10.98.0.10/32'],
+    ]);
+  });
+
+  it('asks iproute2 for the inet6 family for IPv6 destinations', async () => {
+    const { calls, runner } = recorder('[{"dst":"2001:db8::10"}]');
+    const provider = new LinuxRouteDiscoveryProvider({ commandRunner: runner });
+    await provider.verify(planFor({ kind: 'ip', value: '2001:db8::10', family: 'ipv6' }, 'ipv6'));
+    expect(calls[0]).toEqual(['-j', '-f', 'inet6', 'route', 'show', 'table', 'main', '2001:db8::10/128']);
+  });
+
+  it('never passes the symbolic ipv4/ipv6 family names that iproute2 rejects', async () => {
+    const { calls, runner } = recorder('[]');
+    const provider = new LinuxRouteDiscoveryProvider({ commandRunner: runner });
+    await provider.verify(planFor({ kind: 'default', value: 'default', family: 'ipv4' }, 'ipv4'));
+    await provider.verify(planFor({ kind: 'ip', value: '2001:db8::1', family: 'ipv6' }, 'ipv6'));
+    for (const args of calls) {
+      const family = args[args.indexOf('-f') + 1];
+      expect(['inet', 'inet6']).toContain(family);
+    }
+  });
+
+  it('does not accept an unrelated interface route as verification of a tunnel route', async () => {
+    const { runner } = recorder('[{"dst":"10.98.0.10","dev":"eth0"}]');
+    const provider = new LinuxRouteDiscoveryProvider({ commandRunner: runner });
+    expect(
+      await provider.verify(
+        planFor(
+          { kind: 'ip', value: '10.98.0.10', family: 'ipv4' },
+          'ipv4',
+          { interfaceName: 'irpwg0' },
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it('verifies that a route is installed through the selected WireGuard interface', async () => {
+    const { runner } = recorder('[{"dst":"10.98.0.10","dev":"irpwg0"}]');
+    const provider = new LinuxRouteDiscoveryProvider({ commandRunner: runner });
+    expect(
+      await provider.verify(
+        planFor(
+          { kind: 'ip', value: '10.98.0.10', family: 'ipv4' },
+          'ipv4',
+          { interfaceName: 'irpwg0' },
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it('does not verify a selected gateway when a different gateway is installed', async () => {
+    const { runner } = recorder('[{"dst":"10.98.0.10","gateway":"192.0.2.1","dev":"eth0"}]');
+    const provider = new LinuxRouteDiscoveryProvider({ commandRunner: runner });
+    expect(
+      await provider.verify(
+        planFor(
+          { kind: 'ip', value: '10.98.0.10', family: 'ipv4' },
+          'ipv4',
+          { interfaceName: 'eth0', gateway: '192.0.2.254' },
+        ),
+      ),
+    ).toBe(false);
+  });
+
+  it('reports an absent route as unverified', async () => {
+    const { runner } = recorder('[]');
+    const provider = new LinuxRouteDiscoveryProvider({ commandRunner: runner });
+    expect(
+      await provider.verify(planFor({ kind: 'ip', value: '10.98.0.10', family: 'ipv4' }, 'ipv4')),
+    ).toBe(false);
   });
 });

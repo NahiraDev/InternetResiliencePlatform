@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "b1bbc30f1927c927b9bc03c5d41844768a6ec6e2d5fc3b359a3d52b70ba5eeeb",
+  "generatedAt": "f2f0da0a02c3621b37e7c93785d6fe98cda7e2d4785d0004f3da2307cd12e131",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
       "composesCanonicalRuntime": true,
       "constructsRuntimeDirectly": false,
-      "reachesSafetyKernel": false,
+      "reachesSafetyKernel": true,
       "reachesVerification": true
     },
     {
@@ -24,7 +24,19 @@
     },
     {
       "marker": "direct-route-mutation",
+      "path": "apps/daemon/src/dns-restore.ts"
+    },
+    {
+      "marker": "direct-route-mutation",
+      "path": "apps/daemon/src/gateway-e2e.test.ts"
+    },
+    {
+      "marker": "direct-route-mutation",
       "path": "apps/daemon/src/index.ts"
+    },
+    {
+      "marker": "direct-route-mutation",
+      "path": "apps/daemon/src/linux-acceptance.test.ts"
     },
     {
       "marker": "transaction-engine",
@@ -34,6 +46,14 @@
   "verificationSites": [
     {
       "marker": "destination-verification",
+      "path": "apps/daemon/src/capacity-daemon-integration.test.ts"
+    },
+    {
+      "marker": "destination-verification",
+      "path": "apps/daemon/src/capacity-daemon-integration.ts"
+    },
+    {
+      "marker": "destination-verification",
       "path": "apps/daemon/src/index.ts"
     },
     {
@@ -41,12 +61,40 @@
       "path": "packages/resilience-runtime/src/canonical-network-adapter.ts"
     },
     {
+      "marker": "destination-verification",
+      "path": "packages/resilience-runtime/src/capacity/capacity-runtime-integration.ts"
+    },
+    {
+      "marker": "destination-verification",
+      "path": "packages/resilience-runtime/src/gateway-registry-augmentation.d.ts"
+    },
+    {
+      "marker": "destination-verification",
+      "path": "packages/resilience-runtime/src/gateway/gateway-registry-plane.ts"
+    },
+    {
       "marker": "postcondition-check",
       "path": "apps/daemon/src/auto-optimization-host.test.ts"
     },
     {
       "marker": "postcondition-check",
+      "path": "apps/daemon/src/capacity-daemon-integration.test.ts"
+    },
+    {
+      "marker": "postcondition-check",
       "path": "packages/resilience-runtime/src/adapter-registry.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/canonical-tunnel-adapter.test.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-plan.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/capacity/capacity-provisioning-runtime-adapter.test.ts"
     },
     {
       "marker": "postcondition-check",
@@ -55,6 +103,10 @@
     {
       "marker": "postcondition-check",
       "path": "packages/resilience-runtime/src/e2e-validation.ts"
+    },
+    {
+      "marker": "postcondition-check",
+      "path": "packages/resilience-runtime/src/gateway/gateway-revert-plan.ts"
     },
     {
       "marker": "postcondition-check",
@@ -86,6 +138,10 @@
     },
     {
       "marker": "verify-call",
+      "path": "packages/resilience-runtime/src/dataplane/reconciliation.ts"
+    },
+    {
+      "marker": "verify-call",
       "path": "packages/resilience-runtime/src/runtime.ts"
     },
     {
@@ -95,8 +151,8 @@
   ],
   "summary": {
     "entrypoints": 2,
-    "mutationSites": 3,
-    "verificationSites": 15,
+    "mutationSites": 6,
+    "verificationSites": 26,
     "everyEntrypointComposesCanonically": true,
     "noDirectRuntimeConstruction": true
   }

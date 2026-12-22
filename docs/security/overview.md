@@ -40,6 +40,10 @@ Capabilities exposed by packages are not automatically enabled for every transpo
 
 Network actions are high-impact operations. They require explicit action definitions, policy checks, bounded execution, verification, and rollback/circuit-breaker behavior where applicable.
 
+## Reviews
+
+- [Capacity and egress security review (issue #463 G10)](capacity-egress-security-review.md) — in-repository capacity admission, entitlement, credential isolation, tenant isolation, audit and provider-terms controls, with residual external items.
+
 ## Reporting
 
 See the repository `SECURITY.md` for vulnerability reporting and disclosure policy.

@@ -1,0 +1,63 @@
+# Operational alerts for the hosted API's PostgreSQL dependency (issue #411).
+# Load this file with Prometheus `rule_files`; the scrape job for the API must be named `irp-api`
+# and scrape GET /api/v1/metrics. No credentials or connection strings appear in metrics or labels.
+groups:
+  - name: irp-database
+    rules:
+      - alert: IRPProductionApiDown
+        expr: up{job="irp-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: irp-api
+        annotations:
+          summary: 'IRP production API metrics endpoint is down'
+          description: 'Prometheus has failed to scrape the hosted API for 2 minutes. Check the Vercel Production deployment and GET /api/v1/ready.'
+
+      - alert: IRPProductionDatabaseUnavailable
+        expr: irp_dependency_ready{dependency="postgresql"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: irp-api
+        annotations:
+          summary: 'IRP production database readiness probe is failing'
+          description: 'GET /api/v1/ready reports database: degraded (HTTP 503). Check Supabase status, the irp_runtime transaction-pooler connection and Vercel runtime logs. Credentials are never emitted in metrics or logs.'
+
+      - alert: IRPProductionDatabaseReadinessSlow
+        expr: >-
+          histogram_quantile(
+            0.95,
+            sum(rate(irp_dependency_latency_ms_bucket{dependency="postgresql",operation="readiness",status="success"}[5m])) by (le)
+          ) > 2000
+        for: 5m
+        labels:
+          severity: warning
+          service: irp-api
+        annotations:
+          summary: 'IRP production database readiness is slow'
+          description: 'The 95th percentile PostgreSQL readiness latency exceeded 2 seconds for 5 minutes. Check connection pool pressure, statement timeouts and Supabase status.'
+
+      - alert: IRPProductionDatabasePoolSaturated
+        expr: >-
+          irp_dependency_pool_connections{dependency="postgresql",state="total"}
+          /
+          clamp_min(irp_dependency_pool_max{dependency="postgresql"}, 1)
+          >= 0.8
+        for: 5m
+        labels:
+          severity: warning
+          service: irp-api
+        annotations:
+          summary: 'IRP production database connection pool is near its bound'
+          description: 'At least 80% of IRP_DB_POOL_MAX is in use on the scraped API instance for 5 minutes. Check concurrent invocations, instance count and IRP_DB_POOL_MAX against the irp_runtime connection limit.'
+
+      - alert: IRPProductionDatabasePoolWaiting
+        expr: irp_dependency_pool_connections{dependency="postgresql",state="waiting"} > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: irp-api
+        annotations:
+          summary: 'IRP production database connection pool has waiting callers'
+          description: 'Requests have been waiting for a free PostgreSQL connection for 2 minutes. They fail with HTTP 503 after the 5-second connection timeout; inspect pool saturation and slow queries.'

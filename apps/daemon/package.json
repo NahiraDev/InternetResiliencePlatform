@@ -1,6 +1,6 @@
 {
   "name": "@irp/daemon",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -16,18 +16,21 @@
     "@irp/config": "workspace:*",
     "@irp/connectivity": "workspace:*",
     "@irp/core": "workspace:*",
+    "@irp/gateway-registry": "workspace:*",
+    "@irp/linux-client": "workspace:*",
     "@irp/logger": "workspace:*",
+    "@irp/network": "workspace:*",
     "@irp/plugin-manager": "workspace:*",
     "@irp/plugin-sdk": "workspace:*",
-    "@irp/network": "workspace:*",
     "@irp/resilience-runtime": "workspace:*",
     "@irp/routing": "workspace:*",
     "@irp/security": "workspace:*",
     "@irp/tunnel": "workspace:*"
   },
   "devDependencies": {
+    "@irp/cli": "workspace:*",
     "@irp/plugin-samples": "workspace:*",
-    "@types/node": "^26.6.4",
+    "@types/node": "^26.6.12",
     "typescript": "^6.0.3",
     "vitest": "^4.1.11"
   }

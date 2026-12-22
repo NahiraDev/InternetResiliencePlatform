@@ -56,3 +56,14 @@ macOS, Windows, iOS, and Android remain supported development targets according 
 ## Release definition
 
 The first IRP device release is complete only when a real Debian-compatible artifact can be installed, the systemd unit is valid, the daemon starts under the dedicated service account, the local health surface responds, and the package can be removed without leaving an active IRP service behind.
+
+## Host trust and DNS under User=irp
+
+The reference systemd units run the daemon and Linux full client as `User=irp` with ambient `CAP_NET_ADMIN` (route mutation). The daemon unit additionally carries `CAP_NET_RAW` solely for its marked raw-socket gateway underlay ICMP probe; the Linux full client unit remains `CAP_NET_ADMIN` only. Neither unit has `CAP_SYS_ADMIN`.
+
+- **Route mutation** is authorized only when the process is on Linux, holds CAP_NET_ADMIN, has the `ip` binary, and the operator has explicitly opted into live mode.
+- **DNS write** uses systemd-resolved through Polkit, not `CAP_NET_ADMIN`. Root remains authorized; the packaged `User=irp` account is authorized only when `polkitd` is installed and the root-owned IRP rule grants exactly `org.freedesktop.resolve1.set-dns-servers` to that account. Readiness also requires `resolvectl`, the running system D-Bus socket (`/run/dbus/system_bus_socket`) and the systemd-resolved runtime socket (`/run/systemd/resolve/io.systemd.Resolve`); missing or untrusted policy or either socket keeps `dns.write` blocked.
+- **Host route managers** (NetworkManager, systemd-networkd) are never stopped, disabled or reconfigured; Direct Mode preflight reports active route managers as a note and IRP manages only its IRP-tagged default routes.
+- All live network mutation still flows only through `@irp/resilience-runtime` and `PrivilegedMutationBoundary`.
+
+The Polkit rule intentionally does not grant DNS domain, default-route, DNSSEC, DNS-over-TLS, or broad resolver-revert operations. DNS rollback clears only the previous per-link nameserver override, preserving independent resolver settings on the interface.

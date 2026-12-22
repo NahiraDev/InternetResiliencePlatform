@@ -14,6 +14,10 @@ export class RuntimeScheduler {
   private timer: NodeJS.Timeout | undefined;
   private active = 0;
   private lastRun = 0;
+  private started = false;
+  private stopped = false;
+  /** Cycles that ran to completion (not merely attempted); wake() keys off this. */
+  private completedTotal = 0;
   runsTotal = 0;
   skippedTotal = 0;
   overlapPreventedTotal = 0;
@@ -27,10 +31,19 @@ export class RuntimeScheduler {
 
   start() {
     if (!this.config.enabled || this.timer) return;
+    this.started = true;
+    this.stopped = false;
     this.timer = setInterval(() => void this.runOnce(), this.config.cycleIntervalMs);
   }
 
   async runOnce() {
+    // A stopped scheduler never starts cycles. (A never-started disabled scheduler is
+    // still callable for one-shot operator cycles via runOnce/wake by design; `wake`
+    // applies the stricter gate below.)
+    if (this.stopped) {
+      this.skippedTotal++;
+      return;
+    }
     const now = Date.now();
     if (this.active >= this.config.maxConcurrentCycles) {
       this.overlapPreventedTotal++;
@@ -55,17 +68,59 @@ export class RuntimeScheduler {
         mode: this.config.mode,
         deadline: new Date(now + budgetMs).toISOString(),
       });
+      this.completedTotal++;
       this.lastFailure = undefined;
     } catch (error) {
-      this.failedTotal++;
+      const message = error instanceof Error ? error.message : String(error);
       this.skippedTotal++;
-      this.lastFailure = error instanceof Error ? error.message : String(error);
+      if (message === 'runtime cycle already active') {
+        // Another caller (e.g. an operator-requested cycle) holds the runtime: that is overlap
+        // prevention working, not a scheduler failure.
+        this.overlapPreventedTotal++;
+      } else {
+        this.failedTotal++;
+        this.lastFailure = message;
+      }
     } finally {
       this.active--;
     }
   }
 
+  /**
+   * Wakes the scheduler for a time-critical signal (e.g. an uplink going down): starts a
+   * cycle now, retrying boundedly while a cycle is active or the cooldown has not elapsed,
+   * instead of losing the wake. Resolves true only when a cycle actually completed.
+   *
+   * Gated on the scheduler lifecycle: a disabled or never-started scheduler refuses the
+   * wake immediately (event-driven cycles must not bypass the operator's enable choice),
+   * and stop() cancels a pending retry so no cycle can start after shutdown drain began.
+   */
+  async wake(maxWaitMs = 10_000): Promise<boolean> {
+    if (!this.config.enabled || !this.started || this.stopped) return false;
+    const deadline = Date.now() + maxWaitMs;
+    for (;;) {
+      const completedBefore = this.completedTotal;
+      await this.runOnce();
+      if (this.completedTotal > completedBefore) return true;
+      if (this.stopped || Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      if (this.stopped) return false;
+    }
+  }
+
+  /** Resolves once no scheduled cycle is running (or false after `timeoutMs`). */
+  async whenIdle(timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.active > 0) {
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return true;
+  }
+
   stop() {
+    this.stopped = true;
+    this.started = false;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
   }

@@ -15,6 +15,7 @@ import {
   type DiscoveredRoute,
   type RouteDiscoveryProvider,
   type RoutePlan,
+  type RouteHealth,
   type RoutingDecisionContext,
   type RouteProtocol,
   type RouteScope,
@@ -22,6 +23,13 @@ import {
 } from '@irp/routing';
 
 const execFileAsync = promisify(execFile);
+
+/** Health source for a managed VPN interface that may outlive a runtime process. */
+export interface LinuxRouteInterfaceMonitor {
+  readonly interfaceName: string;
+  readonly providerId: string;
+  health(): Promise<Pick<RouteHealth, 'score' | 'status' | 'checkedAt'>>;
+}
 
 export const IP_BINARY = 'ip';
 export const DEFAULT_TIMEOUT_MS = 5_000;
@@ -110,9 +118,26 @@ export function ipRouteToDiscovered(raw: IpRouteJson): DiscoveredRoute {
     metadata: {
       pathType: 'direct',
       rawTable: table,
+      // The raw kernel protocol, so a route IRP tagged as its own can be told from a foreign one.
+      ...(raw.protocol ? { kernelProtocol: raw.protocol } : {}),
       ...(raw.flags ? { flags: raw.flags } : {}),
     },
   };
+}
+
+function taggedProtocol(route: { readonly metadata?: Readonly<Record<string, unknown>> }): string | undefined {
+  const tag = route.metadata?.['kernelProtocol'];
+  return typeof tag === 'string' && /^[0-9]{1,3}$/.test(tag) ? tag : undefined;
+}
+
+/** True when a kernel route carries the plan's tag and sits at the plan's metric. */
+function atTaggedKey(
+  entry: Readonly<Record<string, unknown>>,
+  expected: { readonly metric?: number },
+  tag: string,
+): boolean {
+  if (String(entry['protocol']) !== tag) return false;
+  return !expected.metric || Number(entry['metric'] ?? 0) === expected.metric;
 }
 
 /**
@@ -135,6 +160,12 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
           options: { timeoutMs: number },
         ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
       };
+      readonly interfaceMonitors?: readonly LinuxRouteInterfaceMonitor[];
+      /**
+       * Drops discovered routes another provider reports instead, so one default route is never
+       * offered twice under two identities.
+       */
+      readonly excludeRoute?: (route: DiscoveredRoute) => boolean;
     } = {},
   ) {}
 
@@ -179,20 +210,47 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
     try {
       const parsed = JSON.parse(result.stdout);
       if (!Array.isArray(parsed)) return [];
-      return parsed.map((entry) => ipRouteToDiscovered(entry as IpRouteJson));
+      const exclude = this.options.excludeRoute;
+      const routes = parsed
+        .map((entry) => ipRouteToDiscovered(entry as IpRouteJson))
+        .filter((route) => !exclude?.(route));
+      return await Promise.all(routes.map(async (route) => {
+        const monitor = this.options.interfaceMonitors?.find(
+          (candidate) => candidate.interfaceName === route.interfaceName,
+        );
+        if (!monitor) return route;
+
+        let health: Pick<RouteHealth, 'score' | 'status' | 'checkedAt'>;
+        try {
+          health = await monitor.health();
+        } catch {
+          health = {
+            score: 0,
+            status: 'unhealthy',
+            checkedAt: new Date().toISOString(),
+          };
+        }
+        return {
+          ...route,
+          health,
+          metadata: {
+            ...route.metadata,
+            pathType: 'vpn',
+            provider: monitor.providerId,
+            interfaceHealthMonitored: true,
+          },
+        };
+      }));
     } catch {
       return [];
     }
   }
 
-  /**
-   * Verifies that an applied route plan's target route exists in the kernel
-   * routing table.
-   */
-  async verify(plan: RoutePlan): Promise<boolean> {
+  /** Routes currently installed for the plan's target, or undefined if they cannot be read. */
+  private async installedRoutes(plan: RoutePlan): Promise<readonly Record<string, unknown>[] | undefined> {
     const dest = plan.destination;
     const selected = plan.selectedPath;
-    if (!selected) return false;
+    if (!selected) return undefined;
 
     const family = dest.family === 'ipv6' ? 'ipv6' : 'ipv4';
     const target =
@@ -204,21 +262,77 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
             ? `${dest.value}/${family === 'ipv6' ? 128 : 32}`
             : undefined;
 
-    if (!target) return false;
+    if (!target) return undefined;
 
     const table = selected.route.table.name || 'main';
     const args: string[] = [];
     if (this.options.netns) args.push('-n', this.options.netns);
-    args.push('-j', '-f', family, 'route', 'show', 'table', table, target);
+    // iproute2 accepts `inet`/`inet6` for `-f`; the symbolic `ipv4`/`ipv6` are rejected with
+    // "invalid protocol family", which made every verification fail against a real kernel and
+    // every live route change roll itself back.
+    args.push('-j', '-f', family === 'ipv6' ? 'inet6' : 'inet', 'route', 'show', 'table', table, target);
 
     const result = await this.run(args);
-    if (result.exitCode !== 0) return false;
+    if (result.exitCode !== 0) return undefined;
 
     try {
       const parsed = JSON.parse(result.stdout);
-      return Array.isArray(parsed) && parsed.length > 0;
+      return Array.isArray(parsed) ? (parsed as Record<string, unknown>[]) : undefined;
     } catch {
-      return false;
+      return undefined;
     }
+  }
+
+  /**
+   * Verifies that an applied route plan's target route exists in the kernel
+   * routing table.
+   */
+  async verify(plan: RoutePlan): Promise<boolean> {
+    const routes = await this.installedRoutes(plan);
+    const expected = plan.selectedPath?.route;
+    if (routes === undefined || routes.length === 0 || !expected) return false;
+
+    // Presence alone is not enough: a pre-existing route through another
+    // interface/gateway must not verify a candidate that was meant to use the
+    // selected tunnel or uplink. Check every path attribute the plan specified.
+    const tag = taggedProtocol(expected);
+    return routes.some((route) => {
+      // A route IRP tagged as its own is verified at its own key: the native route through the
+      // same uplink at another metric must not stand in for it.
+      if (tag !== undefined && !atTaggedKey(route, expected, tag)) return false;
+      if (expected.interfaceName !== undefined && route['dev'] !== expected.interfaceName) {
+        return false;
+      }
+      if (expected.gateway !== undefined && route['gateway'] !== expected.gateway) {
+        return false;
+      }
+      if (
+        expected.gateway === undefined &&
+        expected.interfaceName !== undefined &&
+        typeof route['gateway'] === 'string'
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * Verifies a rollback from kernel state: no route to the plan's target still goes through the
+   * selected path's gateway and device. A route the rollback restored (a different gateway or
+   * device) does not count against it. An unreadable table is "unproven", never "rolled back".
+   */
+  async verifyRolledBack(plan: RoutePlan): Promise<boolean> {
+    const wanted = plan.selectedPath?.route;
+    if (!wanted) return false;
+    const routes = await this.installedRoutes(plan);
+    if (routes === undefined) return false;
+    const tag = taggedProtocol(wanted);
+    return !routes.some(
+      (entry) =>
+        (tag === undefined || atTaggedKey(entry, wanted, tag)) &&
+        (wanted.gateway === undefined || entry['gateway'] === wanted.gateway) &&
+        (wanted.interfaceName === undefined || entry['dev'] === wanted.interfaceName),
+    );
   }
 }

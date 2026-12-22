@@ -13,8 +13,8 @@ Phase records are implementation and audit evidence. They are **not** the produc
 ## Current implementation gate
 
 - **Gate:** Phase 71 — Cross-Platform Distribution & GitHub Releases.
-- **Status:** implementation complete; external release-certification evidence remains pending.
-- **Next architecture track:** Phase 72 — Control-Plane Architecture Completion. It may be prepared while Phase 71 evidence is pending, but it must not be declared complete in a way that implies Phase 71 certification.
+- **Status:** v0.4.0 published as GitHub prerelease with verified assets/checksums; external host/soak/production evidence remains open under #323.
+- **Next architecture track:** Phase 72 — Control-Plane Architecture Completion. Architecture contract documented; certification gated by Phase 71 external evidence.
 
 ## Current records
 
@@ -27,8 +27,9 @@ Phase records are implementation and audit evidence. They are **not** the produc
 |    43 | Distributed Probe Federation                  | recorded / verification pending                             | [`phase-43.md`](phase-43.md) |
 |    44 | Data Analytics & Decision Intelligence        | recorded / verification pending                             | [`phase-44.md`](phase-44.md) |
 | 45–70 | Historical/v1 product phases                  | See state/evidence records                                  | Historical baseline          |
-|    71 | Cross-Platform Distribution & GitHub Releases | implementation complete / external release evidence pending | [`phase-71.md`](phase-71.md) |
-|    72 | Control-Plane Architecture Completion         | architecture preparation / Phase 71 gate pending            | [`phase-72.md`](phase-72.md) |
+|    71 | Cross-Platform Distribution & GitHub Releases | v0.4.0 published / external evidence pending (#323)         | [`phase-71.md`](phase-71.md) |
+|    72 | Control-Plane Architecture Completion         | architecture contract documented / Phase 71 gate pending    | [`phase-72.md`](phase-72.md) |
+|    73 | Unified Network State Model                   | source + unit tests in main / CI + integration pending      | [`phase-73.md`](phase-73.md) |
 
 ## Historical phases 01–38
 
@@ -38,9 +39,9 @@ Use the [Historical Phase Evidence Matrix](../audits/phase-history-evidence-matr
 
 A historical evidence entry is not a completion claim. A phase becomes a canonical completed record only after its capability cluster is mapped to the applicable product contract and its acceptance evidence is sufficiently reconstructed.
 
-## Future phase records
+## Phase records 94–150
 
-Do not create speculative implementation reports for phases that have not started. Planned scope remains in the current roadmap until its phase is authorized for execution.
+Phases 94–150 have implementation records (`phase-94.md`…`phase-150.md`) written against local implementation and tests; all remain PARTIAL pending exact-SHA CI evidence. Do not create speculative reports for phases that have not started.
 
 |   Range | Product track                          |
 | ------: | -------------------------------------- |

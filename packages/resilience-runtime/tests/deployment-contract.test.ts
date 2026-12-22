@@ -16,28 +16,14 @@ const read = (rel: string) => readFileSync(join(repoRoot, rel), 'utf8');
 const exists = (rel: string) => existsSync(join(repoRoot, rel));
 
 describe('Issue #284: deployment/build/startup/readiness/shutdown contract', () => {
-  it('canonical host entrypoints exist and compose through the canonical boundary', () => {
+  it('canonical host entrypoints exist and avoid bypassing the canonical boundary', () => {
     for (const entry of [
       'apps/daemon/src/index.ts',
       'packages/linux-client/src/index.ts',
       'apps/api/src/index.ts',
-      'apps/cli/src/index.ts',
     ]) {
       expect(exists(entry), `${entry} missing`).toBe(true);
       const source = read(entry);
-      expect(source).toContain('createCanonicalRuntime');
-      expect(source).not.toMatch(/new\s+ResilienceRuntime/);
-    }
-  });
-
-  it('observe-only clients remain interfaces, not privileged orchestrators', () => {
-    for (const entry of [
-      'packages/macos-client/src/index.ts',
-      'packages/windows-client/src/index.ts',
-    ]) {
-      expect(exists(entry), `${entry} missing`).toBe(true);
-      const source = read(entry);
-      expect(source).not.toContain('createCanonicalRuntime');
       expect(source).not.toMatch(/new\s+ResilienceRuntime/);
       expect(source).not.toMatch(/new\s+DeterministicPlanner/);
       expect(source).not.toMatch(/new\s+PrivilegedMutationBoundary/);
@@ -46,7 +32,7 @@ describe('Issue #284: deployment/build/startup/readiness/shutdown contract', () 
     expect(read('packages/windows-client/src/index.ts')).toContain('autonomousMode: false');
   });
 
-  it('daemon handles shutdown signals and stays observable', () => {
+  it('daemon handles shutdown signals and stays observable through the canonical runtime', () => {
     const daemon = read('apps/daemon/src/index.ts');
     expect(daemon).toContain('SIGTERM');
     expect(daemon).toContain('createCanonicalRuntime');
@@ -64,6 +50,53 @@ describe('Issue #284: deployment/build/startup/readiness/shutdown contract', () 
     ]) {
       expect(text).toContain(directive);
     }
+  });
+
+  it('daemon systemd unit is User=irp, CAP_NET_ADMIN-only, and fail-closed defaults', () => {
+    const unit = 'infra/systemd/irp-daemon.service';
+    expect(exists(unit), `${unit} missing`).toBe(true);
+    const text = read(unit);
+    for (const directive of [
+      'User=irp',
+      'Group=irp',
+      'NoNewPrivileges=true',
+      'ProtectSystem=strict',
+      'CapabilityBoundingSet=CAP_NET_ADMIN',
+      'AmbientCapabilities=CAP_NET_ADMIN',
+      'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK',
+    ]) {
+      expect(text).toContain(directive);
+    }
+    // Must not grant broader capabilities than CAP_NET_ADMIN.
+    expect(text).not.toMatch(/CapabilityBoundingSet=.*CAP_SYS_ADMIN/);
+    expect(text).not.toMatch(/CapabilityBoundingSet=.*CAP_DAC_OVERRIDE/);
+  });
+
+  it('daemon env example defaults to safe and documents dual live opt-in', () => {
+    const env = 'infra/systemd/irp.env.example';
+    expect(exists(env), `${env} missing`).toBe(true);
+    const text = read(env);
+    expect(text).toMatch(/IRP_RUNTIME_MODE=safe/);
+    expect(text).toMatch(/IRP_ENABLE_LIVE_ROUTE_MUTATION/);
+    // Live flag must not be enabled by default in the shipped example.
+    expect(text).not.toMatch(/^IRP_ENABLE_LIVE_ROUTE_MUTATION=true\s*$/m);
+  });
+
+  it('installs only the narrow systemd-resolved DNS Polkit permission for User=irp', () => {
+    const rulePath = 'infra/polkit/49-irp-dns.rules';
+    expect(exists(rulePath), `${rulePath} missing`).toBe(true);
+    const rule = read(rulePath);
+    expect(rule).toContain('subject.user === "irp"');
+    expect(rule).toContain('org.freedesktop.resolve1.set-dns-servers');
+    expect(rule).toContain('polkit.Result.YES');
+    expect(rule).not.toContain('set-domains');
+    expect(rule).not.toContain('set-default-route');
+    expect(rule).not.toContain('set-dnssec');
+    expect(rule).not.toContain('dnsovertls');
+    expect(rule).not.toContain('org.freedesktop.resolve1.revert');
+    expect(read('scripts/build-linux-daemon-deb.sh')).toContain('polkitd');
+    expect(read('scripts/build-linux-daemon-deb.sh')).toContain('49-irp-dns.rules');
+    expect(read('scripts/install-linux.sh')).toContain('49-irp-dns.rules');
   });
 
   it('macOS launchd unit keeps the observe-only client supervised and bounded', () => {

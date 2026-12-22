@@ -1,6 +1,6 @@
 {
   "name": "@irp/connectivity",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -35,7 +35,7 @@
     "@irp/shared": "workspace:^"
   },
   "devDependencies": {
-    "@types/node": "^26.6.4",
+    "@types/node": "^26.6.12",
     "typescript": "^6.0.3",
     "vitest": "^4.1.11"
   }

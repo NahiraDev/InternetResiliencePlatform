@@ -93,6 +93,26 @@ describe('LinuxClientRuntime', () => {
       ]),
     );
   });
+  it('runs one bounded canonical cycle when autonomous mode is enabled', async () => {
+    const runtime = new LinuxClientRuntime(new FakeLinuxSystem());
+
+    await runtime.start();
+    await runtime.setAutonomousMode(true);
+    const enabled = await runtime.status();
+
+    expect(enabled.autonomousMode).toBe(true);
+    expect(enabled.runtime.counters.cyclesTotal).toBe(2);
+    expect(enabled.lastAutonomyCycle).toMatchObject({
+      cyclesCompleted: 1,
+      status: expect.any(String),
+    });
+
+    await runtime.setAutonomousMode(false);
+    const disabled = await runtime.status();
+    expect(disabled.autonomousMode).toBe(false);
+    expect(disabled.runtime.counters.cyclesTotal).toBe(2);
+  });
+
 });
 
 describe('LinuxClientServer', () => {
@@ -127,4 +147,5 @@ describe('LinuxClientServer', () => {
       ]),
     });
   });
+
 });

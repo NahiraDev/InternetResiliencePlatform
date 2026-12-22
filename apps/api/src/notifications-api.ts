@@ -5,7 +5,8 @@ import {
   UnauthorizedAppError,
   ValidationAppError,
 } from '@irp/core';
-import { createPrismaClient } from '@irp/database';
+import { createPrismaClient, type DatabaseClient } from '@irp/database';
+import { requireDurableOrDevelopment } from './durability.js';
 import {
   NotificationIncidentCenter,
   notificationsStatusSchema,
@@ -39,13 +40,27 @@ const routeId = (request: FastifyRequest): string => {
   return id;
 };
 
-export const registerNotificationIncidentRoutes = (app: FastifyInstance) => {
-  const db = createPrismaClient(process.env.DATABASE_URL);
+export interface NotificationIncidentRoutesOptions {
+  /** Shared database client; when omitted a dedicated client is created and closed with the app. */
+  database?: DatabaseClient;
+}
+export const registerNotificationIncidentRoutes = (
+  app: FastifyInstance,
+  options: NotificationIncidentRoutesOptions = {},
+) => {
+  // Incidents and notifications are only durable with PostgreSQL; refuse the memory client in production.
+  requireDurableOrDevelopment(
+    'incidents and notifications',
+    Boolean(options.database ?? process.env.DATABASE_URL),
+  );
+  const db = options.database ?? createPrismaClient(process.env.DATABASE_URL);
   const center = new NotificationIncidentCenter(db);
 
-  app.addHook('onClose', async () => {
-    await db.$disconnect();
-  });
+  if (!options.database) {
+    app.addHook('onClose', async () => {
+      await db.$disconnect();
+    });
+  }
 
   app.get('/api/v1/incidents', async (request) => {
     await requirePermission(request, 'runtime.read');
