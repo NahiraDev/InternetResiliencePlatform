@@ -274,6 +274,7 @@ export interface LinuxProductionRuntimeOptions {
   readonly composition?: CanonicalRuntimeComposition;
   readonly stateDirectory?: string;
   readonly destinationProbe?: { readonly port: number; readonly timeoutMs?: number };
+  readonly destinationReachability?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['destinationReachability'];
   readonly canonicalExtensions?: LinuxCanonicalNetworkExtensions;
   readonly wireGuard?: import('./linux-wireguard.js').LinuxWireGuardIntegration;
   readonly gatewaySelection?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['gatewaySelection'];
@@ -376,6 +377,9 @@ export class LinuxProductionRuntime {
       ...(options.starlinkOptions ? { starlinkOptions: options.starlinkOptions } : {}),
       ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),
       ...(options.destinationProbe ? { destinationProbe: options.destinationProbe } : {}),
+      ...(options.destinationReachability === false
+        ? { destinationReachability: false }
+        : { destinationReachability: options.destinationReachability ?? {} }),
       ...(options.canonicalExtensions ? { canonicalExtensions: options.canonicalExtensions } : {}),
       enableGatewaySelection:
         options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
@@ -784,6 +788,7 @@ export * from './route-journal.js';
 export * from './linux-network-control-plane.js';
 export * from './linux-route-executor.js';
 export * from './linux-destination-probe.js';
+export * from './linux-destination-reachability-policy.js';
 export {
   createLinuxHttpsDestinationVerifier,
   MAX_HTTPS_PROBE_TRANSFER_BYTES,

@@ -369,6 +369,17 @@ describe('acceptance script and CI wiring', () => {
     expect(script).toContain('trap finalize_evidence EXIT');
   });
 
+  it('initializes the pkcheck subprocess status before capturing its authorization result', () => {
+    const script = readFileSync(new URL('./accept-linux-daemon-deb.sh', import.meta.url), 'utf8');
+    expect(script).toContain(`bash -c '
+          rc=0
+          sleep 15 & probe=\$!
+          pkcheck --action-id "\$IRP_PKCHECK_ACTION" --process "\$probe" >/dev/null 2>&1 || rc=\$?
+          kill "\$probe" 2>/dev/null
+          exit "\$rc"
+        '`);
+  });
+
   it('keeps CI explicitly authorized, ships the evidence helper and uploads evidence JSON', () => {
     const workflow = readFileSync(
       new URL('../.github/workflows/linux-daemon-package.yml', import.meta.url),

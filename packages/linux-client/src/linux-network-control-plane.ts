@@ -19,7 +19,12 @@
 import { KernelRuntime, type Principal } from '@irp/kernel';
 import { ConnectivityManager, type ConnectivityProvider } from '@irp/connectivity';
 import { StarlinkProvider } from '@irp/connectivity/starlink';
-import { RoutingEngine, type RouteDiscoveryProvider, type RoutingDestination } from '@irp/routing';
+import {
+  RoutingEngine,
+  type RouteDiscoveryProvider,
+  type RoutingDecisionContext,
+  type RoutingDestination,
+} from '@irp/routing';
 import { MetricsRegistry } from '@irp/telemetry';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -39,6 +44,7 @@ import {
 import { LinuxMptcpManager, createMptcpCommandRunner } from './linux-mptcp-management.js';
 import { createMptcpContract } from './linux-mptcp-contract.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
+import { LinuxDestinationReachabilityPolicyProvider } from './linux-destination-reachability-policy.js';
 import {
   createLinuxGatewaySelectionPlane,
   GATEWAY_TRANSACTION_FILE,
@@ -58,7 +64,11 @@ import {
   readLinuxGatewayEnrollmentFile,
   type LinuxEnrolledGatewayIntegration,
 } from './linux-gateway-enrollment.js';
-import { LinuxGatewayFeedIngester, type GatewayFeedConfig } from './linux-gateway-feed.js';
+import {
+  LinuxGatewayFeedIngester,
+  selectDefaultLinuxHostUnderlaySourceId,
+  type GatewayFeedConfig,
+} from './linux-gateway-feed.js';
 import type {
   CanonicalNetworkControlPlane,
   CanonicalTunnelControlPlane,
@@ -127,6 +137,17 @@ export interface LinuxNetworkControlPlaneOptions {
   readonly destinationProbe?: {
     readonly port: number;
     readonly timeoutMs?: number;
+  };
+  /**
+   * Add read-only, interface-bound HTTPS evidence to canonical route candidate scoring.
+   * Undefined keeps direct composition tests/embedders opt-in; LinuxProductionRuntime enables
+   * this by default. Set false only when the host explicitly disables adaptive path probing.
+   */
+  readonly destinationReachability?: false | {
+    readonly timeoutMs?: number;
+    readonly defaultPort?: number;
+    readonly cacheTtlMs?: number;
+    readonly maxCacheEntries?: number;
   };
   /**
    * Local uplink failover between existing uplinks: moves the host's IPv4 default route from an
@@ -298,6 +319,14 @@ export function createLinuxNetworkControlPlane(
     principal: NETWORK_ROUTE_PRINCIPAL,
     ...(metrics ? { metrics } : {}),
   });
+  if (options.destinationReachability !== undefined && options.destinationReachability !== false) {
+    routing.registerPolicy(
+      new LinuxDestinationReachabilityPolicyProvider({
+        ...options.destinationReachability,
+        ...(netns ? { netns } : {}),
+      }),
+    );
+  }
 
   if (options.uplinkFailover && (options.gatewaySelection || options.enableGatewaySelection)) {
     throw new Error(
@@ -317,6 +346,19 @@ export function createLinuxNetworkControlPlane(
     ? new LinuxUplinkFailoverIPv6({ ...options.uplinkFailoverIPv6, ...(netns ? { netns } : {}) })
     : undefined;
 
+  const hostProvider =
+    options.registerHostConnectivity !== false
+      ? new LinuxHostConnectivityProvider({
+          ...(netns ? { netns } : {}),
+          ...(uplinkFailover
+            ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
+            : {}),
+        })
+      : undefined;
+  const discoveryProviderRef: { current: RouteDiscoveryProvider | undefined } = {
+    current: undefined,
+  };
+
   if (options.gatewaySelection?.enrolled && options.gatewaySelection?.enrollmentFile)
     throw new Error('gateway enrollment must be supplied either prebuilt or as a file, not both');
   const feedIngester =
@@ -324,6 +366,24 @@ export function createLinuxNetworkControlPlane(
       ? new LinuxGatewayFeedIngester(
           options.gatewaySelection.enrollmentFile,
           options.gatewaySelection.gatewayFeed,
+          {
+            resolveDefaultUnderlaySourceId: async () => {
+              const discovery = discoveryProviderRef.current;
+              if (!hostProvider || !discovery) return undefined;
+              try {
+                const [resources, routes] = await Promise.all([
+                  hostProvider.discover(),
+                  discovery.discoverRoutes({
+                    destination: { kind: 'default', value: 'default', family: 'ipv4' },
+                  } as RoutingDecisionContext),
+                ]);
+                return selectDefaultLinuxHostUnderlaySourceId(routes, resources);
+              } catch {
+                // Discovery failure must not guess an underlay or block the rest of feed refresh.
+                return undefined;
+              }
+            },
+          },
         )
       : undefined;
   if (options.gatewaySelection?.gatewayFeed && !options.gatewaySelection?.enrollmentFile)
@@ -362,6 +422,7 @@ export function createLinuxNetworkControlPlane(
           }
         : {}),
     });
+  discoveryProviderRef.current = discoveryProvider;
   routing.registerProvider(discoveryProvider);
   if (uplinkFailover) {
     routing.registerProvider(uplinkFailover.routeProvider);
@@ -391,16 +452,8 @@ export function createLinuxNetworkControlPlane(
 
   const providers: ConnectivityProvider[] = [...connectivityProviders];
 
-  // Register Linux host connectivity provider (real network interfaces).
-  if (options.registerHostConnectivity !== false) {
-    const hostProvider = new LinuxHostConnectivityProvider({
-      ...(netns ? { netns } : {}),
-      ...(uplinkFailover
-        ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
-        : {}),
-    });
-    providers.push(hostProvider);
-  }
+  // Register the same read-only host provider used by gateway-feed underlay discovery.
+  if (hostProvider) providers.push(hostProvider);
 
   // Register Starlink dish provider (monitor/health-check only).
   if (options.registerStarlink !== false) {

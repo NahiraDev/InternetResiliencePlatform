@@ -152,6 +152,8 @@ export interface LinuxHttpsDestinationProbeOptions {
    * provisioned tunnel.
    */
   readonly interfaceName?: string;
+  /** Ignore HTTPS_PROXY/ALL_PROXY environment variables for route-specific probes. */
+  readonly ignoreEnvironmentProxy?: boolean;
   /** Expected HTTP status code (or range start). Defaults to 200. Any 2xx is accepted. */
   readonly expectedHttpStatus?: number;
   /** Path to send the HTTP GET to. Default `/`. */
@@ -418,6 +420,7 @@ export class LinuxHttpsDestinationProbe {
       const started = Date.now();
       const curlArgs: string[] = [];
       if (bound !== undefined) curlArgs.push('--interface', bound);
+      if (this.options.ignoreEnvironmentProxy === true) curlArgs.push('--noproxy', '*');
       // --resolve maps the original hostname to our chosen IP, preserving SNI.
       // For IP literals and CIDRs, connect directly to the probe IP (no --resolve).
       if (useResolve) {
