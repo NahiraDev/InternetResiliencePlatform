@@ -259,8 +259,35 @@ export function buildLinuxWireGuardConfiguration(input: {
 }
 
 /**
- * Reads the private key from systemd LoadCredential, never from process env.
- * References are basenames; files must be regular, non-symlink and private.
+ * Permission policy for a delivered WireGuard credential file (pure, so every
+ * branch is unit-testable without root).
+ *
+ * systemd delivers ImportCredential= files as root:root 0440 plus a POSIX ACL
+ * granting the service user access, inside a read-only per-unit tmpfs (mode 0700)
+ * that only this service can traverse. Mode bits alone therefore cannot express
+ * "private" for the delivered copy: group-read on a root-owned file is the root
+ * group, which exposes nothing to an unprivileged principal. Owner-only copies
+ * (0600/0400 — the operator-provisioned source shape, the acceptance lab and the
+ * credential-delivery test drop-in) are accepted as before. Rejected: any
+ * other-access bit, any group write/execute bit (a credential is never group-
+ * writable or executable), and group-read on a file not owned by root:root.
+ */
+export function assertCredentialFilePermissions(mode: number, uid: number, gid: number): void {
+  if ((mode & 0o007) !== 0) {
+    throw new Error('WireGuard credential permissions must deny other access');
+  }
+  if ((mode & 0o030) !== 0) {
+    throw new Error('WireGuard credential permissions must deny group write and execute access');
+  }
+  if ((mode & 0o070) !== 0 && (uid !== 0 || gid !== 0)) {
+    throw new Error('WireGuard credential permissions must deny group access unless root-owned');
+  }
+}
+
+/**
+ * Reads the private key from systemd LoadCredential/ImportCredential, never from
+ * process env. References are basenames; files must be regular, non-symlink and
+ * private per {@link assertCredentialFilePermissions}.
  */
 export class SystemdWireGuardCredentialStore implements WireGuardCredentialStore {
   private readonly credentialsDirectory: string;
@@ -286,9 +313,7 @@ export class SystemdWireGuardCredentialStore implements WireGuardCredentialStore
       handle = await open(join(root, credentialRef), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
       const stats = await handle.stat();
       if (!stats.isFile()) throw new Error('WireGuard credential must be a regular file');
-      if ((stats.mode & 0o077) !== 0) {
-        throw new Error('WireGuard credential permissions must deny group and other access');
-      }
+      assertCredentialFilePermissions(stats.mode, stats.uid, stats.gid);
       if (stats.size > 128) throw new Error('WireGuard credential file is too large');
       const privateKey = (await handle.readFile({ encoding: 'utf8' })).trim();
       if (!WIREGUARD_KEY_PATTERN.test(privateKey)) {

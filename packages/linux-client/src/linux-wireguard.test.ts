@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { parseDestination } from '@irp/routing';
 import { createLinuxNetworkControlPlane } from './linux-network-control-plane.js';
 import {
+  assertCredentialFilePermissions,
   createLinuxWireGuardIntegrationFromEnvironment,
   parseLinuxWireGuardConfiguration,
   SystemdWireGuardCredentialStore,
@@ -125,6 +126,45 @@ describe('SystemdWireGuardCredentialStore', () => {
 
   it('requires systemd credentials when an enabled provider is constructed', () => {
     expect(() => new SystemdWireGuardCredentialStore('')).toThrow(/CREDENTIALS_DIRECTORY/);
+  });
+
+  it('rejects a group-readable credential file that is not root-owned', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'irp-wg-credentials-'));
+    credentialDirectories.push(directory);
+    const path = join(directory, 'irp_wireguard_private_key');
+    await writeFile(path, `${PRIVATE_KEY}\n`, { mode: 0o600 });
+    // Group-read without root ownership is exactly the shape systemd does NOT deliver
+    // (it delivers root:root), so the store must refuse it.
+    await chmod(path, 0o640);
+    const store = new SystemdWireGuardCredentialStore(directory);
+    await expect(store.getPrivateKey('irp_wireguard_private_key')).rejects.toThrow(
+      /group access unless root-owned/,
+    );
+  });
+});
+
+describe('assertCredentialFilePermissions', () => {
+  it('accepts owner-only credentials for any owner', () => {
+    expect(() => assertCredentialFilePermissions(0o600, 1000, 1000)).not.toThrow();
+    expect(() => assertCredentialFilePermissions(0o400, 0, 0)).not.toThrow();
+    expect(() => assertCredentialFilePermissions(0o400, 999, 989)).not.toThrow();
+  });
+
+  it('accepts the root:root group-read shape systemd delivers with ImportCredential=', () => {
+    // Debian 13 / systemd 257 delivers credential files as root:root 0440 plus a POSIX
+    // ACL for the service user; group-read there is the root group, never unprivileged.
+    expect(() => assertCredentialFilePermissions(0o440, 0, 0)).not.toThrow();
+    expect(() => assertCredentialFilePermissions(0o640, 0, 0)).not.toThrow();
+  });
+
+  it('rejects other access, group write/execute and non-root group access', () => {
+    expect(() => assertCredentialFilePermissions(0o644, 1000, 1000)).toThrow(/deny other access/);
+    expect(() => assertCredentialFilePermissions(0o606, 0, 0)).toThrow(/deny other access/);
+    expect(() => assertCredentialFilePermissions(0o620, 0, 0)).toThrow(/group write and execute/);
+    expect(() => assertCredentialFilePermissions(0o660, 1000, 1000)).toThrow(/group write and execute/);
+    expect(() => assertCredentialFilePermissions(0o440, 1000, 1000)).toThrow(/group access unless root-owned/);
+    expect(() => assertCredentialFilePermissions(0o440, 0, 989)).toThrow(/group access unless root-owned/);
+    expect(() => assertCredentialFilePermissions(0o640, 999, 0)).toThrow(/group access unless root-owned/);
   });
 });
 
