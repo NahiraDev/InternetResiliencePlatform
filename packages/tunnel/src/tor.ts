@@ -186,7 +186,6 @@ export async function socks5ConnectProbe(
     // Tor SOCKS replies are variable length; only the first two bytes of the
     // reply header are guaranteed before the BND.ADDR field.
     const status = response[1];
-    socket.write(Buffer.from([0x05, 0x01]));
     if (status !== 0x00)
       throw new Error(`SOCKS5 CONNECT refused by transport (status=${status})`);
   } finally {
