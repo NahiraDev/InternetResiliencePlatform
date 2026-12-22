@@ -213,13 +213,21 @@ function exchange(socket: Socket, write: Buffer, expect: number, timeoutMs: numb
       cleanup();
       reject(error);
     };
+    const onClose = (): void => {
+      cleanup();
+      reject(new Error('SOCKS exchange socket closed'));
+    };
     const cleanup = (): void => {
       clearTimeout(timer);
       socket.removeListener('data', onData);
       socket.removeListener('error', onError);
+      socket.removeListener('close', onClose);
+      socket.removeListener('end', onClose);
     };
     socket.on('data', onData);
     socket.once('error', onError);
+    socket.once('close', onClose);
+    socket.once('end', onClose);
     socket.write(write);
   });
 }
