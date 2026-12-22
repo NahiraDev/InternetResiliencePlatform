@@ -1488,6 +1488,9 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
       const saved = await deviceTelemetryStore.save({
         deviceId: remoteClient.deviceId,
         ...body,
+        // Explicit for newer zod inference (the schema field is required-nullable;
+        // some zod 4.x versions infer it as optional, which exactOptionalPropertyTypes rejects).
+        medianLatencyMs: body.medianLatencyMs ?? null,
         capturedAt: new Date(body.capturedAt).toISOString(),
       });
       return ok(saved);
