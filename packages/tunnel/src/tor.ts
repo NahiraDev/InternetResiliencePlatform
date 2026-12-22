@@ -137,8 +137,7 @@ const BRIDGE_LINE_PATTERN =
   /^(obfs4\s+\S+\s+\S+\s+cert=\S+(\s+iamtnt-ck=\S+)?(\s+mode=\S+)?|webtunnel\s+\S+\s+\S+|meek\s+\S+\s+\S+)(\s+.*)?$/;
 
 function sanitizeBridgeLine(line: string): string {
-  // Bridge lines may embed fingerprints; keep only transport/id/host tokens.
-  return line.trim().split(/\s+/).slice(0, 3).join(' ');
+  return line.trim();
 }
 
 function defaultEgressProbes(): Array<{ host: string; port: number }> {
