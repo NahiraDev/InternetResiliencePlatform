@@ -79,7 +79,9 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
     const tlsScript = [
       "const fs=require('node:fs');const tls=require('node:tls');",
       'const [keyPath, certPath, port, host] = process.argv.slice(1);',
-      'tls.createServer({key:fs.readFileSync(keyPath),cert:fs.readFileSync(certPath)},s=>s.end()).listen(Number(port),host);',
+      'const server=tls.createServer({key:fs.readFileSync(keyPath),cert:fs.readFileSync(certPath)},s=>s.end());',
+      "server.on('tlsClientError',e=>console.error('TLS_CLIENT_ERROR '+e.message));",
+      "server.listen(Number(port),host,()=>console.log('TLS_LISTENER_READY'));",
     ].join('\n');
     tlsListener = spawn(
       'ip',
@@ -87,9 +89,12 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
         new URL('../../network-intelligence/src/providers/__fixtures__/localhost-test-key.pem', import.meta.url).pathname,
         new URL('../../network-intelligence/src/providers/__fixtures__/localhost-test-cert.pem', import.meta.url).pathname,
         String(PORT + 1), '10.1.0.2'],
-      { stdio: 'ignore' },
+      { stdio: ['ignore', 'inherit', 'inherit'] },
     );
     await new Promise((r) => setTimeout(r, 700));
+    if (tlsListener.exitCode !== null) {
+      throw new Error(`TLS namespace listener exited during startup (${tlsListener.exitCode})`);
+    }
   }, 20_000);
   afterAll(cleanup, 10_000);
 
@@ -121,6 +126,13 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
   }, 15_000);
 
   it('uses candidate-link DNS and performs proxy-free HTTPS verification inside the namespace', async () => {
+    const tcp = await new LinuxTcpDestinationProbe({
+      netns: LOCAL,
+      port: PORT + 1,
+      timeoutMs: 1_500,
+      interfaceName: 'a0',
+    }).probe('10.1.0.2');
+    expect(tcp, JSON.stringify(tcp)).toMatchObject({ outcome: 'connected' });
     const realRunner = new ExecFileProbeCommandRunner();
     const runner = {
       run: async (file: string, args: readonly string[], options: { timeoutMs: number }): Promise<ProbeCommandResult> => {
