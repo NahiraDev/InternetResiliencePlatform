@@ -139,7 +139,9 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
         if (file === 'resolvectl') {
           return { stdout: 'localhost IN A 10.1.0.2\\n', stderr: '', exitCode: 0, timedOut: false };
         }
-        return realRunner.run(file, args, options);
+        const curlArgs = [...args];
+        if (curlArgs.includes('curl')) curlArgs.push('--verbose');
+        return realRunner.run(file, curlArgs, options);
       },
     };
     const probe = new LinuxHttpsDestinationProbe({
