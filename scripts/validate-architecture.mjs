@@ -44,15 +44,13 @@ mustContain(
   '@deprecated',
   'NetworkAutopilot must remain deprecated',
 );
-const autopilotInstantiation = (() => {
-  // Count non-test instantiation of NetworkAutopilot
-  const files = ['apps/api/src/index.ts', 'apps/daemon/src/index.ts', 'apps/cli/src/index.ts'];
-  for (const f of files) {
-    const t = read(f);
-    if (/new\s+NetworkAutopilot/.test(t))
-      errors.push(`${f}: must not instantiate NetworkAutopilot in production entrypoint`);
-  }
-})();
+// Count non-test instantiation of NetworkAutopilot
+const autopilotFiles = ['apps/api/src/index.ts', 'apps/daemon/src/index.ts', 'apps/cli/src/index.ts'];
+for (const f of autopilotFiles) {
+  const t = read(f);
+  if (/new\s+NetworkAutopilot/.test(t))
+    errors.push(`${f}: must not instantiate NetworkAutopilot in production entrypoint`);
+}
 
 // 4. ResilienceRuntime is canonical - daemon must wire it with networkControlPlane
 mustContain(
