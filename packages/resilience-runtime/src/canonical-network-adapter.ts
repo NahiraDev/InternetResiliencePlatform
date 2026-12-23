@@ -700,6 +700,20 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
     // A revert is never compensated, so there is no prior state to prove.
     if (plan.selectedAction.intent === 'gateway_revert')
       return createAdapterVerification(plan, context, 'failed');
+    if (plan.selectedAction.intent === 'dns_switch') {
+      const dns = this.controlPlane.dns;
+      const previousProviderId = this.previousDnsProviders.get(plan.selectedAction.id);
+      if (!dns || !previousProviderId) return createAdapterVerification(plan, context, 'failed');
+      try {
+        const activeId = dns.getActiveProviderId?.() ?? dns.engine.status().activeProviderId;
+        const restored = activeId === previousProviderId &&
+          (dns.verifyActiveServers ? await dns.verifyActiveServers(previousProviderId) : true);
+        if (restored) this.previousDnsProviders.delete(plan.selectedAction.id);
+        return createAdapterVerification(plan, context, restored ? 'success' : 'failed');
+      } catch {
+        return createAdapterVerification(plan, context, 'failed');
+      }
+    }
     const gatewayPlane = this.provableGatewayPlane(plan);
     if (gatewayPlane) {
       const gatewayId = this.attemptedGateways.get(plan.selectedAction.id);
@@ -788,7 +802,6 @@ export class CanonicalNetworkRuntimeAdapter implements RuntimeAdapter {
       if (!provider) return createAdapterExecution(plan, context, false, 'failed');
       try {
         await dns.applyProvider(provider);
-        this.previousDnsProviders.delete(plan.selectedAction.id);
         return createAdapterExecution(plan, context, false, 'success');
       } catch {
         return createAdapterExecution(plan, context, false, 'failed');

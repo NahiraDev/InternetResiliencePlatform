@@ -4,7 +4,7 @@
 
 
 
-**Authoritative main:** `63cc480ee745022784a365dc5465247cb95f6343` (parent `5b33e97d46dd7c3da3e99935251809f439dde267`, PR #707 merge). Open PRs at the latest query: #708 (documentation-only reconciliation) and #709 (two Linux DNS-probe assertion corrections); both are unmerged. The repository is prerelease / developer-preview and not production-certified.
+**Authoritative main:** `74191f8364ce992b3687d10904d7614eabbcc508` (includes PR #709 outcome assertion corrections and PR #708 documentation reconciliation). No open PRs at the latest live query. The repository is prerelease / developer-preview and not production-certified.
 
 
 
@@ -16,7 +16,9 @@
 
 
 
-**Exact-main CI:** [CI run 51287396529](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396529) fails two Linux client assertions in `linux-https-destination-probe.test.ts` lines 481/506 (expected `reachable`, received `ok`). Namespace E2E, gateway E2E and architecture jobs in that run passed. [System Assurance 51287396257](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396257), [Runtime Lab 51287396108](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396108) and [Linux Daemon Package 51287396252](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396252) succeeded on the same SHA. Vercel deployment status is blocked separately.
+**Exact-main CI:** On `74191f8364ce992b3687d10904d7614eabbcc508`, CI [51438410295](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410295) and Linux Daemon Package [51438410247](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410247) are in progress. Runtime Lab [51438410159](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410159) and System Assurance [51438410293](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410293) succeeded. The prior two Linux HTTPS outcome assertions were corrected by merged PR #709. Vercel deployment status remains separately tracked.
+
+**Current checkout follow-up for #701:** the working change extends candidate-link DNS caching/coalescing and failure classification, blocks global fallback for common split-DNS/private suffixes, verifies canonical resolver rollback/readback, and adds a namespace test that performs a real interface-bound HTTPS/TLS attempt after a scripted candidate-link answer. It does not yet demonstrate an independently bound encrypted DNS transport; namespace execution also depends on CAP_NET_ADMIN and is reported as skipped when unavailable.
 
 
 

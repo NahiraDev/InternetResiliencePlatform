@@ -61,6 +61,10 @@ const HOSTNAME_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z
 /** What the HTTPS connection attempt did. `unavailable` means the probe itself could not run. */
 export type HttpsProbeOutcome =
   | 'ok'
+  | 'dns-nxdomain'
+  | 'dns-timeout'
+  | 'dns-unavailable'
+  | 'dns-transport-failed'
   | 'tls-failed'
   | 'http-failed'
   | 'timeout'
@@ -87,6 +91,33 @@ export interface HttpsProbeResult {
    * Absent when nothing was downloaded or the outcome was not a successful response.
    */
   readonly throughputBps?: number;
+}
+
+const DNS_CACHE_TTL_MS = 30_000;
+const DNS_NEGATIVE_CACHE_TTL_MS = 3_000;
+const DNS_CACHE_LIMIT = 128;
+
+interface ResolvedHostname {
+  readonly addresses: string[];
+  readonly source: 'resolvectl' | 'system';
+  readonly failureCode?: string;
+  readonly detail?: string;
+}
+
+function isSplitDnsName(host: string): boolean {
+  const name = host.toLowerCase().replace(/\.$/, '');
+  return name === 'localhost' || name.endsWith('.localhost') || name.endsWith('.local') ||
+    name.endsWith('.internal') || name.endsWith('.home.arpa') || !name.includes('.');
+}
+
+function classifyDnsFailure(result: ProbeCommandResult): { code: string; detail: string } {
+  const detail = `${result.stderr} ${result.stdout}`.trim();
+  const text = detail.toLowerCase();
+  if (result.timedOut || /timed out|timeout/.test(text)) return { code: 'DNS_TIMEOUT', detail };
+  if (/nxdomain|name or service not known|no such name/.test(text)) return { code: 'DNS_NXDOMAIN', detail };
+  if (/servfail|dnssec|validation failure/.test(text)) return { code: 'DNS_VALIDATION_FAILED', detail };
+  if (result.errorCode === 'ENOENT') return { code: 'DNS_RESOLVER_UNAVAILABLE', detail: 'resolvectl is not installed' };
+  return { code: 'DNS_TRANSPORT_FAILED', detail: detail || 'candidate-link DNS query failed' };
 }
 
 /** Result of running one external command; never throws. */
@@ -209,13 +240,24 @@ async function resolveHostnameOnInterface(
   interfaceName: string,
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
-): Promise<{ addresses: string[]; source: 'resolvectl' | 'system' }> {
+): Promise<ResolvedHostname> {
   try {
     const result = await runner.run(
       'resolvectl',
       ['query', `--interface=${interfaceName}`, host],
       { timeoutMs: Math.min(timeoutMs, 3_000) },
     );
+    if (result.exitCode !== 0 || !result.stdout) {
+      const failure = classifyDnsFailure(result);
+      // Private and split-DNS names must not be sent to a different global resolver.
+      if (isSplitDnsName(host)) return {
+        addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
+      };
+      const fallback = await resolveHostname(host);
+      return fallback.length > 0
+        ? { addresses: fallback, source: 'system' }
+        : { addresses: [], source: 'system', failureCode: failure.code, detail: failure.detail };
+    }
     if (result.exitCode === 0 && result.stdout) {
       const addresses: string[] = [];
       const seen = new Set<string>();
@@ -231,9 +273,24 @@ async function resolveHostnameOnInterface(
       if (addresses.length > 0) {
         return { addresses, source: 'resolvectl' };
       }
+      const failure = classifyDnsFailure(result);
+      // Private and split-DNS names must not be sent to a different global resolver.
+      if (isSplitDnsName(host)) return {
+        addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
+      };
+      const fallback = await resolveHostname(host);
+      return fallback.length > 0
+        ? { addresses: fallback, source: 'system' }
+        : { addresses: [], source: 'system', failureCode: failure.code, detail: failure.detail };
     }
-  } catch {
-    // resolvectl missing or failed; fall through
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const failureCode = /timeout/i.test(detail) ? 'DNS_TIMEOUT' : 'DNS_TRANSPORT_FAILED';
+    if (isSplitDnsName(host)) return { addresses: [], source: 'resolvectl', failureCode, detail };
+    const fallback = await resolveHostname(host);
+    return fallback.length > 0
+      ? { addresses: fallback, source: 'system' }
+      : { addresses: [], source: 'system', failureCode, detail };
   }
   const fallback = await resolveHostname(host);
   return { addresses: fallback, source: 'system' };
@@ -329,6 +386,8 @@ export class LinuxHttpsDestinationProbe {
   private readonly timeoutMs: number;
   private readonly curlBinary: string;
   private readonly transferBytes: number;
+  private readonly dnsCache = new Map<string, { expiresAt: number; result: ResolvedHostname }>();
+  private readonly dnsInFlight = new Map<string, Promise<ResolvedHostname>>();
 
   constructor(private readonly options: LinuxHttpsDestinationProbeOptions) {
     assertValidPort(options.port, 'probe port');
@@ -352,6 +411,27 @@ export class LinuxHttpsDestinationProbe {
     this.timeoutMs = clampTimeout(options.timeoutMs);
     this.curlBinary = options.curlBinary ?? 'curl';
     this.transferBytes = options.transferBytes ?? 0;
+  }
+
+  private async resolveOnCandidate(host: string, interfaceName: string): Promise<ResolvedHostname> {
+    const key = `${interfaceName.toLowerCase()}\0${host.toLowerCase()}`;
+    const now = Date.now();
+    const cached = this.dnsCache.get(key);
+    if (cached && cached.expiresAt > now) return cached.result;
+    if (cached) this.dnsCache.delete(key);
+    const pending = this.dnsInFlight.get(key);
+    if (pending) return pending;
+    const query = resolveHostnameOnInterface(host, interfaceName, this.runner, this.timeoutMs);
+    this.dnsInFlight.set(key, query);
+    try {
+      const result = await query;
+      const ttl = result.addresses.length > 0 ? DNS_CACHE_TTL_MS : DNS_NEGATIVE_CACHE_TTL_MS;
+      this.dnsCache.set(key, { expiresAt: Date.now() + ttl, result });
+      while (this.dnsCache.size > DNS_CACHE_LIMIT) this.dnsCache.delete(this.dnsCache.keys().next().value!);
+      return result;
+    } finally {
+      this.dnsInFlight.delete(key);
+    }
   }
 
   /**
@@ -411,19 +491,14 @@ export class LinuxHttpsDestinationProbe {
       // so the query cannot silently use a different global resolver path. Falls back to
       // the system resolver when resolvectl is unavailable.
       let resolved: string[];
-      let resolutionSource = 'system';
+      let resolution: ResolvedHostname;
       try {
         if (bound !== undefined) {
-          const boundResult = await resolveHostnameOnInterface(
-            host,
-            bound,
-            this.runner,
-            this.timeoutMs,
-          );
-          resolved = boundResult.addresses;
-          resolutionSource = boundResult.source;
+          resolution = await this.resolveOnCandidate(host, bound);
+          resolved = resolution.addresses;
         } else {
           resolved = await resolveHostname(host);
+          resolution = { addresses: resolved, source: 'system' };
         }
       } catch (error) {
         return {
@@ -437,14 +512,16 @@ export class LinuxHttpsDestinationProbe {
         };
       }
       if (resolved.length === 0) {
+        const code = resolution.failureCode ?? 'DNS_NO_RESULTS';
         return {
           ...base,
-          outcome: 'unavailable',
+          outcome: code === 'DNS_NXDOMAIN' ? 'dns-nxdomain' : code === 'DNS_TIMEOUT' ? 'dns-timeout' :
+            code === 'DNS_RESOLVER_UNAVAILABLE' ? 'dns-unavailable' : 'dns-transport-failed',
           ip: undefined,
           interface: bound,
           latencyMs: 0,
-          code: 'DNS_NO_RESULTS',
-          detail: `hostname '${host}' resolved to no addresses (via ${resolutionSource})`,
+          code,
+          detail: resolution.detail ?? `hostname '${host}' resolved to no addresses (via ${resolution.source})`,
         };
       }
       probeAddresses = resolved;
@@ -722,6 +799,15 @@ export class LinuxHttpsDestinationProbe {
           status: 'unknown',
           service: target,
           reason: `destination probe could not run (${result.code ?? 'unknown'}): ${result.detail ?? 'no detail'}`,
+        };
+      case 'dns-nxdomain':
+      case 'dns-timeout':
+      case 'dns-unavailable':
+      case 'dns-transport-failed':
+        return {
+          status: 'unknown',
+          service: target,
+          reason: `destination DNS could not be verified (${result.code ?? result.outcome}): ${result.detail ?? 'no detail'}`,
         };
     }
   };

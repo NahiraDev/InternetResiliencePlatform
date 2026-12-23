@@ -3,25 +3,24 @@
 ## Live repository status — 2026-12-23
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
-- **Main baseline:** `63cc480ee745022784a365dc5465247cb95f6343` (parent `5b33e97d`, PR #707 merge). Re-read live main before every implementation slice.
-- **Open PRs:** #708 (documentation-only reconciliation) and #709 (two Linux DNS-probe assertion corrections) are open and unmerged. PR #700 and #707 are merged; do not keep working against their old branches.
+- **Main baseline:** `74191f8364ce992b3687d10904d7614eabbcc508` (includes PRs #707–#709). Re-read live main before every implementation slice.
+- **Open PRs:** none at latest live query. PRs #708 and #709 are merged; PR #700 and #707 are also merged.
 - **Product status:** prerelease / developer-preview; not production-certified.
 - **North star:** after installation and required one-time OS authorization, the user turns on ordinary Wi-Fi/Ethernet. IRP autonomously discovers available links and authorized international capacity, evaluates destination-specific paths, establishes and verifies the best path, and recovers without asking the user to configure a separate VPN/proxy, rent/manage a VPS, select a country/gateway, or manually edit DNS/routes/tunnels.
 - **Subsystems retained:** Direct Mode, routing, DNS, tunnels, gateways, capacity acquisition, multi-uplink, intelligence, security, policy, transactions, verification, failover, recovery, telemetry, federation, simulation and learning remain integrated under the single canonical `@irp/resilience-runtime`. Do not delete/rewrite these as a replacement architecture and do not create a second control plane.
 - **Physical constraint:** software cannot create upstream bandwidth when every path to every peer/provider is unreachable. The engineering requirement is to keep discovering, trying and recovering all legitimate reachable transports/capacity sources; never fake success or make the user configure a separate VPN/proxy.
 
-## Exact-main CI — SHA `63cc480ee745022784a365dc5465247cb95f6343`
+## Exact-main CI — SHA `74191f8364ce992b3687d10904d7614eabbcc508`
 
 | Workflow | Result | Evidence |
 |---|---|---|
-| CI | **FAILURE** — two Linux client assertions in `linux-https-destination-probe.test.ts` (lines 481, 506): expected `reachable`, got `ok` | [51287396529](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396529) |
-| System Assurance | SUCCESS | [51287396257](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396257) |
-| Runtime Lab | SUCCESS | [51287396108](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396108) |
-| Linux Daemon Package | SUCCESS | [51287396252](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396252) |
-| Namespace E2E / Gateway E2E / Architecture Contract (within CI) | SUCCESS | [51287396529](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396529) |
+| CI | IN PROGRESS | [51438410295](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410295) |
+| System Assurance | SUCCESS | [51438410293](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410293) |
+| Runtime Lab | SUCCESS | [51438410159](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410159) |
+| Linux Daemon Package | IN PROGRESS | [51438410247](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410247) |
 | Vercel deployment status | BLOCKED separately; not a local Linux gate | [deployment status](https://github.com/NahiraDev/InternetResiliencePlatform/commit/63cc480ee745022784a365dc5465247cb95f6343) |
 
-**Immediate action:** inspect the Linux HTTPS probe outcome contract and its mocks; decide whether the implementation or assertions are wrong; fix without weakening tests; rerun exact-SHA CI. Do not call main green until this passes.
+**Immediate action:** await exact-SHA CI and Linux package completion for `74191f8`; PR #709 corrected the prior Linux HTTPS outcome assertions to match the probe's `ok` contract.
 
 ## Current priority order
 
@@ -60,3 +59,7 @@
 - PR #694 — tenant-facing one-click capacity API/panel, canonical intent/device ownership and durable audit sink.
 - PRs #684/#686 — bounded capacity-end replacement logic and operator replace path.
 - PR #695 — shared API DB pool/readiness/metrics/alerts; hosted production infrastructure remains deferred.
+
+## Active implementation note — #701
+
+The current checkout is extending the existing Linux HTTPS destination probe and canonical DNS transaction adapter. Candidate-link `resolvectl` results are cached with bounded positive/negative freshness and in-flight coalescing; resolver failures remain distinct from transport/TLS/HTTP failures, and common private/split-DNS names do not fall back to a different global resolver. Canonical DNS rollback now verifies the restored provider/readback. Focused package checks passed locally; the namespace suite is skipped locally because the process lacks namespace capabilities. This remains a partial resolver recovery path: a separately bound encrypted resolver transport is not yet demonstrated, and no physical-host evidence is claimed.

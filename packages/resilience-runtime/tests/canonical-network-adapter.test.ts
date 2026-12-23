@@ -257,6 +257,41 @@ describe('CanonicalNetworkRuntimeAdapter', () => {
     ).toBe('failed');
   });
 
+  it('restores and verifies the previous persistent resolver after a failed DNS switch', async () => {
+    const previous = { id: 'previous', name: 'Previous', health: async () => ({ healthy: true }) };
+    const next = { id: 'next', name: 'Next', health: async () => ({ healthy: true }) };
+    const providers = [previous, next].map((provider, rank) => ({
+      provider, score: 2 - rank, rank, prediction: {},
+    }));
+    let activeProviderId = previous.id;
+    const applied: string[] = [];
+    const adapter = new CanonicalNetworkRuntimeAdapter({
+      connectivity: new ConnectivityManager(),
+      routing: new RoutingEngine(),
+      dns: {
+        engine: {
+          evaluate: async () => [providers[1]!],
+          status: () => ({ activeProviderId, providers }),
+        },
+        getActiveProviderId: () => activeProviderId,
+        applyProvider: async (provider) => {
+          activeProviderId = provider.id;
+          applied.push(provider.id);
+        },
+        verifyActiveServers: async (providerId) => activeProviderId === providerId,
+      },
+    });
+    const plan = actionPlan('dns_switch');
+
+    const execution = await adapter.execute(plan, context('live'));
+    expect(execution.status).toBe('success');
+    expect(activeProviderId).toBe('next');
+    const rollback = await adapter.rollback(plan, context('live'));
+    expect(rollback.status).toBe('success');
+    expect(applied).toEqual(['next', 'previous']);
+    expect((await adapter.verifyRollback(plan, context('live'))).status).toBe('success');
+  });
+
   it('requires destination outcome verification when the canonical port is configured', async () => {
     const connectivity = new ConnectivityManager();
     const provider = new FakeConnectivityProvider();

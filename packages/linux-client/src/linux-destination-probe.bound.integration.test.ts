@@ -8,6 +8,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { LinuxTcpDestinationProbe } from './linux-destination-probe.js';
+import {
+  ExecFileProbeCommandRunner,
+  LinuxHttpsDestinationProbe,
+  type ProbeCommandResult,
+} from './linux-https-destination-probe.js';
 
 const run = promisify(execFile);
 const LOCAL = 'irp-bp-local';
@@ -40,9 +45,11 @@ const privileged = hasNetAdmin && hasTools ? describe : describe.skip;
 const ip = (args: string[]) => run('ip', args, { timeout: 5_000 });
 const nsIp = (ns: string, args: string[]) => ip(['-n', ns, ...args]);
 let listener: ChildProcess | undefined;
+let tlsListener: ChildProcess | undefined;
 
 async function cleanup(): Promise<void> {
   listener?.kill('SIGKILL');
+  tlsListener?.kill('SIGKILL');
   for (const ns of [LOCAL, PEER]) await ip(['netns', 'del', ns]).catch(() => undefined);
 }
 
@@ -67,6 +74,19 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
       'ip',
       ['netns', 'exec', PEER, process.execPath, '-e',
         `require('net').createServer(s=>s.end()).listen(${PORT},'${TARGET}')`],
+      { stdio: 'ignore' },
+    );
+    const tlsScript = [
+      "const fs=require('node:fs');const tls=require('node:tls');",
+      'const [keyPath, certPath, port, host] = process.argv.slice(1);',
+      'tls.createServer({key:fs.readFileSync(keyPath),cert:fs.readFileSync(certPath)},s=>s.end()).listen(Number(port),host);',
+    ].join('\n');
+    tlsListener = spawn(
+      'ip',
+      ['netns', 'exec', PEER, process.execPath, '-e', tlsScript,
+        new URL('../../network-intelligence/src/providers/__fixtures__/localhost-test-key.pem', import.meta.url).pathname,
+        new URL('../../network-intelligence/src/providers/__fixtures__/localhost-test-cert.pem', import.meta.url).pathname,
+        String(PORT + 1), '10.1.0.2'],
       { stdio: 'ignore' },
     );
     await new Promise((r) => setTimeout(r, 700));
@@ -98,5 +118,30 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
     await nsIp(LOCAL, ['link', 'set', 'b0', 'down']);
     expect((await probeVia('b0')).outcome).not.toBe('connected');
     await nsIp(LOCAL, ['link', 'set', 'b0', 'up']);
+  }, 15_000);
+
+  it('uses candidate-link DNS and performs proxy-free HTTPS verification inside the namespace', async () => {
+    const realRunner = new ExecFileProbeCommandRunner();
+    const runner = {
+      run: async (file: string, args: readonly string[], options: { timeoutMs: number }): Promise<ProbeCommandResult> => {
+        if (file === 'resolvectl') {
+          return { stdout: 'localhost IN A 10.1.0.2\\n', stderr: '', exitCode: 0, timedOut: false };
+        }
+        return realRunner.run(file, args, options);
+      },
+    };
+    const probe = new LinuxHttpsDestinationProbe({
+      netns: LOCAL,
+      interfaceName: 'a0',
+      port: PORT + 1,
+      timeoutMs: 1_000,
+      ignoreEnvironmentProxy: true,
+      runner,
+    });
+    const result = await probe.probe('localhost', PORT + 1);
+    // The test certificate is deliberately not trusted. Reaching this result proves
+    // DNS supplied the private IP and a real bound TLS attempt occurred, while the
+    // verifier still rejects the invalid certificate.
+    expect(result).toMatchObject({ outcome: 'tls-failed', ip: '10.1.0.2', interface: 'a0' });
   }, 15_000);
 });

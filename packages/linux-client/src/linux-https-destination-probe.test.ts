@@ -260,7 +260,7 @@ describe('LinuxHttpsDestinationProbe', () => {
     expect(result.code).toBe('INVALID_HOST');
   });
 
-  it('reports DNS failure as unavailable', async () => {
+  it('returns a classified or downstream result when system DNS is unavailable', async () => {
     const { probe } = makeProbe();
     // No script set for curl, but DNS resolution happens before curl is invoked.
     // We need to make the hostname resolve to nothing. Since we can't mock DNS,
@@ -269,7 +269,10 @@ describe('LinuxHttpsDestinationProbe', () => {
     // the test validates that a non-resolvable hostname returns unavailable.
     const result = await probe.probe('this-domain-definitely-does-not-exist-12345.invalid', 443);
     // DNS may or may not resolve depending on the environment; just check it doesn't throw
-    expect(['ok', 'http-failed', 'tls-failed', 'timeout', 'unreachable', 'error', 'unavailable']).toContain(result.outcome);
+    expect([
+      'ok', 'dns-nxdomain', 'dns-timeout', 'dns-unavailable', 'dns-transport-failed',
+      'http-failed', 'tls-failed', 'timeout', 'unreachable', 'error', 'unavailable',
+    ]).toContain(result.outcome);
   });
 
   it('does not follow redirects (--no-redirect)', async () => {
@@ -506,5 +509,30 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(result.outcome).toBe('ok');
     expect(result.ip).toBe('198.51.100.10'); // from mocked system DNS
     expect(runner.calls.some((c) => c.file === 'resolvectl')).toBe(true);
+  });
+
+  it('caches candidate-link answers and coalesces repeated destination probes', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl', {
+      stdout: 'example.com IN A 203.0.113.51\nexample.com IN AAAA 2001:db8::51\n',
+      stderr: '', exitCode: 0, timedOut: false,
+    });
+    runner.setScript('curl', curlSuccess('200', '192.168.1.10', '203.0.113.51'));
+
+    await Promise.all([probe.probe('example.com'), probe.probe('example.com')]);
+    expect(runner.calls.filter((call) => call.file === 'resolvectl')).toHaveLength(1);
+    expect(runner.calls.filter((call) => call.file === 'curl')).toHaveLength(2);
+  });
+
+  it('classifies resolver timeouts and never leaks split-DNS names to the system resolver', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl', {
+      stdout: '', stderr: 'DNS query timed out', exitCode: 1, timedOut: true,
+    });
+
+    const result = await probe.probe('service.internal');
+    expect(result).toMatchObject({ outcome: 'dns-timeout', code: 'DNS_TIMEOUT', interface: 'eth0' });
+    expect(runner.calls.filter((call) => call.file === 'curl')).toHaveLength(0);
+    expect(runner.calls.filter((call) => call.file === 'resolvectl')).toHaveLength(1);
   });
 });
