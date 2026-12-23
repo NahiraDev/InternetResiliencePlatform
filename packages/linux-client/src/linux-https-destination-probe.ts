@@ -643,7 +643,7 @@ export class LinuxHttpsDestinationProbe {
             break;
           case 28:
             code = 'TIMEOUT';
-            detail = 'curl operation timed out';
+            detail = (result.stderr || 'curl operation timed out').trim().slice(0, 300);
             break;
           case 35:
           case 51:
