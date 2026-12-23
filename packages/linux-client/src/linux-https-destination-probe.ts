@@ -590,7 +590,9 @@ export class LinuxHttpsDestinationProbe {
           : ([this.curlBinary, curlArgs] as const);
 
       const result = await this.runner.run(file, args, {
-        timeoutMs: maxTimeMs,
+        // Let curl return its own timeout/TLS exit code before the outer process
+        // deadline kills it. maxTimeMs is also passed to curl's --max-time above.
+        timeoutMs: maxTimeMs + PROBE_PROCESS_SLACK_MS,
       });
       const elapsedMs = Date.now() - started;
 

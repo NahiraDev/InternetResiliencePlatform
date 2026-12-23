@@ -41,7 +41,7 @@ const context = {} as RuntimeContext;
 
 class ScriptedRunner implements HttpsProbeCommandRunner {
   private scripts = new Map<string, ProbeCommandResult>();
-  public calls: Array<{ file: string; args: readonly string[] }> = [];
+  public calls: Array<{ file: string; args: readonly string[]; timeoutMs: number }> = [];
 
   setScript(file: string, result: ProbeCommandResult): void {
     this.scripts.set(file, result);
@@ -50,9 +50,9 @@ class ScriptedRunner implements HttpsProbeCommandRunner {
   async run(
     file: string,
     args: readonly string[],
-    _options: { timeoutMs: number },
+    options: { timeoutMs: number },
   ): Promise<ProbeCommandResult> {
-    this.calls.push({ file, args });
+    this.calls.push({ file, args, timeoutMs: options.timeoutMs });
     const scripted = this.scripts.get(file);
     if (scripted) return scripted;
     return { stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT', timedOut: false };
@@ -292,6 +292,16 @@ describe('LinuxHttpsDestinationProbe', () => {
     const args = runner.lastArgs()!;
     expect(args).not.toContain('--location');
     expect(args).not.toContain('-L');
+  });
+
+  it('lets curl report its own deadline before the parent process timeout', async () => {
+    const { probe, runner } = makeProbe({ timeoutMs: 1_000 });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    await probe.probe('198.51.100.10', 443);
+    const args = runner.lastArgs()!;
+    const maxTimeIndex = args.indexOf('--max-time');
+    expect(Number(args[maxTimeIndex + 1]) * 1000).toBeLessThan(runner.calls.at(-1)!.timeoutMs);
   });
 
   it('fails on HTTP errors (--fail)', async () => {

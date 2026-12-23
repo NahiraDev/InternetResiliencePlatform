@@ -79,7 +79,7 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
     const tlsScript = [
       "const fs=require('node:fs');const tls=require('node:tls');",
       'const [keyPath, certPath, port, host] = process.argv.slice(1);',
-      'const server=tls.createServer({key:fs.readFileSync(keyPath),cert:fs.readFileSync(certPath)},s=>s.end());',
+      "const server=tls.createServer({key:fs.readFileSync(keyPath),cert:fs.readFileSync(certPath)},s=>s.end('HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n'));",
       "server.on('tlsClientError',e=>console.error('TLS_CLIENT_ERROR '+e.message));",
       "server.listen(Number(port),host,()=>console.log('TLS_LISTENER_READY'));",
     ].join('\n');
