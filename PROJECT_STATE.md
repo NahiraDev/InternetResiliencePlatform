@@ -1,18 +1,30 @@
 # PROJECT_STATE — InternetResiliencePlatform
 
-## Live reconciliation — 2026-12-22
+## Live reconciliation — 2026-12-23
 
-**Authoritative baseline:** `main` = `787ffa3606c696e259a1720def79e26d1eef87c5` (post PR #704). Active implementation slice is branch `feature/linux-destination-bound-dns-701` addressing #701 (interface-scoped DNS for destination probes).
 
-**Product status:** prerelease / developer-preview; not production-certified. The acceptance target is that the user only turns on ordinary Wi-Fi/Ethernet and IRP autonomously discovers, establishes and verifies international access without a separately configured VPN/proxy, user-owned VPS, country/gateway selection or manual DNS/route/tunnel edits. Existing subsystems remain integrated under the canonical `@irp/resilience-runtime`.
 
-**Current implementation slice:** Destination probes now prefer interface-scoped DNS resolution via `resolvectl query --interface=<iface>` when a candidate interface is known (falling back to the system resolver). This keeps candidate scoring read-only and prevents silent use of a different global resolver path. Previous slices (interface-bound HTTPS scoring, proxy bypass, bounded caching, gateway underlay discovery, Polkit fix) remain on main.
+**Authoritative main:** `63cc480ee745022784a365dc5465247cb95f6343` (parent `5b33e97d46dd7c3da3e99935251809f439dde267`, PR #707 merge). Open PRs at the latest query: #708 (documentation-only reconciliation) and #709 (two Linux DNS-probe assertion corrections); both are unmerged. The repository is prerelease / developer-preview and not production-certified.
 
-**Exact-head validation:** Earlier head `ed3db2d` passed Linux Primary Device, Linux namespace E2E, Architecture Contract and .deb build; its clean-install test exposed the Polkit shell bug now fixed. Head `8eaf7ed` then failed only at ESLint `prefer-const` because `discoveryProvider` was declared with `let` but never reassigned; the code correction uses a stable callback reference and a `const` provider. The exact current PR #700 head and its checks must be read live from GitHub immediately before merge. No final green claim is made.
 
-**Open delivery gates:** Issues #272, #323, #411, #463 and #701 remain open. #463 was reopened because provider-backed international egress and real G9 evidence were not proven; its G0 now requires platform-managed bootstrap trust and zero-touch discovery, and its dynamic gateway/provider registration and revocation lifecycle remains unimplemented. DNS path-specific resolution tracked by #701, real authorized capacity/credential delivery, physical Linux acceptance, real destination/throughput verification and sustained host soak remain open. Namespace/QEMU/container results are not physical-device evidence.
 
-The dated implementation narrative below this reconciliation contains historical snapshots from earlier branches and releases. Use this live block, current source and exact-head Actions as authority; do not treat older SHA/PR/issue statements below as current.
+**Product north star:** after installation and required one-time OS authorization, the user turns on ordinary Wi-Fi/Ethernet; IRP autonomously discovers and verifies usable international paths without requiring a separately configured VPN/proxy, user-owned VPS, country/gateway choice or manual DNS/route/tunnel edits. All existing subsystems remain; one canonical `@irp/resilience-runtime` owns orchestration and mutation. Software cannot invent bandwidth when every upstream route to every legitimate peer/provider is unreachable, so IRP must keep trying real reachable alternatives and never fake success.
+
+
+
+**Merged implementation:** PR #700 (`0d9f2634`) added destination/interface HTTPS path scoring; PR #707 (`5b33e97d`) added a first candidate-interface `resolvectl query --interface` attempt with system-resolver fallback. PR #703 added an initial TorProvider scaffold, but it is not integrated or production-ready. PR #694 delivered the G8 one-click capacity API/panel and audit sink; PRs #684/#686 added bounded capacity-end replacement; PR #695 improved hosted API database pooling/readiness/alerts.
+
+
+
+**Exact-main CI:** [CI run 51287396529](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396529) fails two Linux client assertions in `linux-https-destination-probe.test.ts` lines 481/506 (expected `reachable`, received `ok`). Namespace E2E, gateway E2E and architecture jobs in that run passed. [System Assurance 51287396257](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396257), [Runtime Lab 51287396108](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396108) and [Linux Daemon Package 51287396252](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51287396252) succeeded on the same SHA. Vercel deployment status is blocked separately.
+
+
+
+**Open delivery gates:** #272 master mission; #323 physical Linux acceptance and sustained soak; #411 deferred hosted database production readiness; #463 zero-touch trust/bootstrap and real authorized international egress; #701 complete destination-bound DNS/recovery (PR #707 is partial and CI currently fails two assertions); #702 harden/integrate managed community TCP transport (Tor scaffold only).
+
+
+
+**Current truth:** no real provider-backed international egress, end-to-end destination/throughput evidence or physical-host soak has been demonstrated. Do not call the finished one-touch international-access experience delivered. Namespace/QEMU/container evidence is not physical-device evidence. Keep historical narrative below as historical context only; it is not the current branch/CI status.
 
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 

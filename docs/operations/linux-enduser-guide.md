@@ -55,6 +55,10 @@ sudo irp status
 
 Without systemd: `IRP_STATE_DIR=$HOME/.irp IRP_CONTROL_SOCKET=$HOME/.irp/irp.sock node apps/daemon/dist/index.js`.
 
+## Important distinction: Direct Mode is not international-access completion
+
+Direct Mode operates the user's existing physical uplink(s) and can perform authorized local route/failover management. It does **not** by itself provide an alternate international egress, bypass upstream filtering, start a remote gateway, or guarantee access to blocked destinations. The full zero-touch international-access goal is tracked by #272/#463 and is not yet delivered or production-certified. The user-facing goal remains that no separate VPN/proxy app or user-owned VPS should be required; IRP must supply the transport lifecycle internally when a real authorized path is available. Do not interpret a healthy Direct Mode state as proof of international access.
+
 ## Direct Mode: one-action activation (recommended)
 
 Direct Mode manages your **existing** physical connection(s) — no VPN, proxy, tunnel, remote gateway or external provider is installed, started or required. One explicit action performs a read-only preflight (distro/kernel, root, systemd unit, physical interfaces, IPv4 and IPv6 default routes, route manager, per-link DNS, a real resolver lookup), takes a verbatim backup of `/etc/irp/irp.env`, writes only the Direct Mode keys (`IRP_RUNTIME_MODE=live`, `IRP_ENABLE_LIVE_ROUTE_MUTATION=true`, `IRP_RUNTIME_ENABLED=1`) plus the optional family failover keys when two independent uplinks and explicit probes are supplied, enables/starts the service, and verifies through the daemon's own health that it is genuinely live-authorized and managing:
