@@ -120,7 +120,9 @@ const capabilities: TunnelCapability[] = [
 ];
 
 function isTorTransport(value: unknown): value is TorTransport {
-  return typeof value === 'string' && (SUPPORTED_TOR_TRANSPORTS as readonly string[]).includes(value);
+  return (
+    typeof value === 'string' && (SUPPORTED_TOR_TRANSPORTS as readonly string[]).includes(value)
+  );
 }
 
 function assertPositiveInteger(name: string, value: number): void {
@@ -178,19 +180,22 @@ export async function socks5ConnectProbe(
       Buffer.from([(destination.port >> 8) & 0xff, destination.port & 0xff]),
     ]);
     const response = await exchange(socket, request, 2, timeoutMs);
-    if (response[0] !== 0x05)
-      throw new Error(`SOCKS5 response malformed (version=${response[0]})`);
+    if (response[0] !== 0x05) throw new Error(`SOCKS5 response malformed (version=${response[0]})`);
     // Tor SOCKS replies are variable length; only the first two bytes of the
     // reply header are guaranteed before the BND.ADDR field.
     const status = response[1];
-    if (status !== 0x00)
-      throw new Error(`SOCKS5 CONNECT refused by transport (status=${status})`);
+    if (status !== 0x00) throw new Error(`SOCKS5 CONNECT refused by transport (status=${status})`);
   } finally {
     socket.destroy();
   }
 }
 
-function exchange(socket: Socket, write: Buffer, expect: number, timeoutMs: number): Promise<Buffer> {
+function exchange(
+  socket: Socket,
+  write: Buffer,
+  expect: number,
+  timeoutMs: number,
+): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -281,8 +286,7 @@ export class TorProvider implements TunnelProvider {
       startupTimeoutMs: options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
       verifyTimeoutMs: options.verifyTimeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS,
       bootstrapTarget: options.bootstrapTarget ?? DEFAULT_BOOTSTRAP_TARGET,
-      verificationDestinations:
-        options.verificationDestinations ?? defaultEgressProbes(),
+      verificationDestinations: options.verificationDestinations ?? defaultEgressProbes(),
     };
     assertPositiveInteger('startupTimeoutMs', this.options.startupTimeoutMs);
     assertPositiveInteger('verifyTimeoutMs', this.options.verifyTimeoutMs);
@@ -343,7 +347,10 @@ export class TorProvider implements TunnelProvider {
       state: 'configured',
       capabilities: [...this.capabilities],
       securityProfile: config.securityProfile,
-      configuration: { ...config, metadata: config.metadata ? { ...config.metadata } : undefined },
+      configuration: {
+        ...config,
+        ...(config.metadata !== undefined ? { metadata: { ...config.metadata } } : {}),
+      },
       health: {
         status: 'unknown',
         connectivity: false,
@@ -419,7 +426,7 @@ export class TorProvider implements TunnelProvider {
           handshakeCount: 1,
           reconnectCount: 0,
           uptimeMs: 0,
-          latencyMs: egress.latencyMs,
+          ...(egress.latencyMs !== undefined ? { latencyMs: egress.latencyMs } : {}),
         },
       };
     } catch (error) {
@@ -467,12 +474,17 @@ export class TorProvider implements TunnelProvider {
     const alive = runtime.child === undefined || runtime.exitCode === null;
     const egress = runtime.ready && alive ? await this.verifyEgressThroughProxy(tunnel) : undefined;
     if (egress) runtime.egress = egress;
-    const healthy = alive && runtime.ready && (egress?.verified ?? runtime.egress?.verified === true);
+    const healthy =
+      alive && runtime.ready && (egress?.verified ?? runtime.egress?.verified === true);
     return {
       status: healthy ? 'healthy' : 'degraded',
       connectivity: healthy,
       handshake: runtime.bootstrap.progress >= this.options.bootstrapTarget,
-      latencyMs: egress?.latencyMs ?? runtime.egress?.latencyMs,
+      ...(egress?.latencyMs !== undefined
+        ? { latencyMs: egress.latencyMs }
+        : runtime.egress?.latencyMs !== undefined
+          ? { latencyMs: runtime.egress.latencyMs }
+          : {}),
       keepalive: false,
       routeReachable: healthy,
       dnsReachable: healthy,
@@ -489,8 +501,7 @@ export class TorProvider implements TunnelProvider {
    */
   async rotateProxy(tunnelId: string): Promise<{ rotated: boolean; rotations: number }> {
     const runtime = this.runtime.get(tunnelId);
-    if (!runtime)
-      throw tunnelErrors.state('No managed tor runtime for tunnel', { tunnelId });
+    if (!runtime) throw tunnelErrors.state('No managed tor runtime for tunnel', { tunnelId });
     runtime.proxyRotations += 1;
     if (runtime.child && runtime.exitCode === null) {
       // Best-effort control-port signal; absence of a controller is tolerated
@@ -519,7 +530,9 @@ export class TorProvider implements TunnelProvider {
     const spawnFn =
       this.options.spawnProcess ??
       ((command: string, argv: string[]) =>
-        spawn(command, argv, { stdio: ['ignore', 'pipe', 'pipe'] }) as ChildProcessWithoutNullStreams);
+        spawn(command, argv, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }) as unknown as ChildProcessWithoutNullStreams);
     let child: ChildProcessWithoutNullStreams;
     try {
       child = await spawnFn(this.options.torPath, args);
@@ -539,7 +552,7 @@ export class TorProvider implements TunnelProvider {
         if (!line.trim()) continue;
         runtime.stderrTail.push(line);
         if (runtime.stderrTail.length > MAX_STDERR_TAIL_LINES) runtime.stderrTail.shift();
-        const match = /BOOTSTRAP\s+(\d{1,3})%\s*(?:\((\S*)\))?(.*)/i.exec(line);
+        const match = /BOOTSTRAP(?:PED)?\s+(\d{1,3})%\s*(?:\(([^)]*)\))?(.*)/i.exec(line);
         if (match)
           runtime.bootstrap = {
             progress: Number(match[1]),
@@ -555,34 +568,35 @@ export class TorProvider implements TunnelProvider {
   }
 
   private buildTorArgs(tunnel: Tunnel): string[] {
+    const torDataDirectory = tunnel.metadata['torDataDirectory'];
     const args: string[] = [
       '--SocksPort',
       `127.0.0.1:${this.options.socksPort}`,
       '--ControlPort',
       `127.0.0.1:${this.options.controlPort}`,
       '--DataDirectory',
-      tunnel.metadata['torDataDirectory'] ?? `/var/lib/irp/tor/${tunnel.id}`,
-      '__Dormant',
+      typeof torDataDirectory === 'string' ? torDataDirectory : `/var/lib/irp/tor/${tunnel.id}`,
+      '--Dormant',
       '0',
       // Never log traffic; keep privacy guarantees explicit.
-      'SafeLogging',
+      '--SafeLogging',
       '1',
-      'AvoidDiskWrites',
+      '--AvoidDiskWrites',
       '1',
     ];
     if (this.options.transport === 'snowflake') {
-      args.push('ClientTransportPlugin', 'snowflake socks 127.0.0.1:44343');
-      args.push('UseBridges', '1');
-      args.push('Bridge', 'client-line snowflake');
-      args.push(
-        'ClientAuthenticator',
-        'BlobRequestURL https://broker.snowflake.me/userauth?v=3',
-      );
+      args.push('--ClientTransportPlugin', 'snowflake socks 127.0.0.1:44343');
+      args.push('--UseBridges', '1');
+      args.push('--Bridge', 'client-line snowflake');
+      args.push('--ClientAuthenticator', 'BlobRequestURL https://broker.snowflake.me/userauth?v=3');
     } else {
-      args.push('ClientTransportPlugin', `${this.options.transport} exec /usr/lib/tor/${this.options.transport}`);
-      args.push('UseBridges', '1');
+      args.push(
+        '--ClientTransportPlugin',
+        `${this.options.transport} exec /usr/lib/tor/${this.options.transport}`,
+      );
+      args.push('--UseBridges', '1');
       for (const line of this.options.bridgeLines ?? [])
-        args.push('Bridge', sanitizeBridgeLine(line));
+        args.push('--Bridge', sanitizeBridgeLine(line));
     }
     if (this.options.extraArgs) args.push(...this.options.extraArgs);
     return args;

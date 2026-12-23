@@ -28,7 +28,9 @@ class FakeChild extends EventEmitter {
 }
 
 function fakeSpawn(child: FakeChild) {
-  const fn = vi.fn(async () => child as unknown as ChildProcessWithoutNullStreams);
+  const fn = vi.fn(
+    async (_command: string, _args: string[]) => child as unknown as ChildProcessWithoutNullStreams,
+  );
   return fn;
 }
 
@@ -115,9 +117,7 @@ describe('TorProvider configuration', () => {
   });
 
   it('forbids user-pasted bridges for snowflake', () => {
-    expect(() => new TorProvider({ bridgeLines: ['obfs4 x y'] })).toThrowError(
-      /not permitted/,
-    );
+    expect(() => new TorProvider({ bridgeLines: ['obfs4 x y'] })).toThrowError(/not permitted/);
   });
 
   it('validates ports and timeouts', () => {
@@ -197,11 +197,12 @@ describe('TorProvider supervised connect lifecycle', () => {
     child.emitBootstrap(100);
     await p;
     const [, args] = spawnProcess.mock.calls[0]!;
-    expect(args).toContain('snowflake');
-    expect(args.join(' ')).toContain('broker.snowflake.me');
-    expect(args).toContain('SafeLogging');
-    expect(args).toContain('UseBridges');
-    expect(args).toContain('--Dormant');
+    const argv = args.join(' ');
+    expect(argv).toContain('snowflake socks 127.0.0.1:44343');
+    expect(argv).toContain('broker.snowflake.me');
+    expect(argv).toContain('--SafeLogging');
+    expect(argv).toContain('--UseBridges');
+    expect(argv).toContain('--Dormant');
     // Internal-only endpoint, never a user-facing manual proxy setting.
     expect(args).toContain('127.0.0.1:9050');
   });
@@ -317,7 +318,7 @@ describe('socks5ConnectProbe', () => {
     const received: Buffer[] = [];
     const server = net.createServer((socket) => {
       socket.on('data', (chunk) => {
-        received.push(chunk);
+        received.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         if (received.length === 1) socket.write(Buffer.from([0x05, 0x00]));
         else socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
       });
