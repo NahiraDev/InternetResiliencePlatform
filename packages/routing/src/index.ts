@@ -35,7 +35,13 @@ export type PathCapability =
   | string;
 export type RoutingActionType = 'noop' | 'apply-route' | 'rollback-route' | 'verify-route';
 export type CandidateDecision = 'eligible' | 'selected' | 'rejected';
-export type DestinationRouteIntent = 'direct' | 'vpn-required' | 'vpn-preferred' | 'unknown';
+export type DestinationRouteIntent =
+  | 'direct'
+  | 'vpn-required'
+  | 'vpn-preferred'
+  | 'proxy-required'
+  | 'proxy-preferred'
+  | 'unknown';
 export type CandidateRejectionReason =
   | 'interface-unavailable'
   | 'provider-unavailable'
@@ -52,7 +58,9 @@ export type CandidateRejectionReason =
   | 'no-destination-match'
   | 'flapping-stabilization'
   | 'unknown-path-type'
-  | 'destination-requires-vpn';
+  | 'destination-requires-vpn'
+  | 'destination-requires-proxy'
+  | 'destination-local';
 
 export interface RoutingDestination {
   kind: 'ip' | 'cidr' | 'hostname' | 'service' | 'domain-profile' | 'network-segment' | 'default';
@@ -590,6 +598,116 @@ export function longestPrefix(routes: Route[], dest: RoutingDestination): Route[
   return matched.filter((r) => r.prefix === best);
 }
 
+/**
+ * An application-scoped proxy path (for example the managed Tor/Snowflake
+ * SOCKS endpoint) carries application TCP streams through a loopback proxy. It
+ * installs no kernel route, is never a system-wide path, and must never carry
+ * UDP/QUIC or local/private destinations.
+ */
+export function isApplicationScopedProxyPath(path: NetworkPath): boolean {
+  return (
+    path.type === 'proxy' &&
+    (path.metadata.applicationScoped === true || path.metadata.proxyOnly === true)
+  );
+}
+
+export interface ApplicationProxyEndpoint {
+  readonly host: string;
+  readonly port: number;
+}
+
+function applicationProxyOwnerId(path: NetworkPath): string | undefined {
+  const metadataProvider = path.metadata.providerId;
+  if (typeof metadataProvider === 'string' && metadataProvider) return metadataProvider;
+  if (path.source?.providerId) return path.source.providerId;
+  if (path.provider) return path.provider.split(':')[0] || undefined;
+  return undefined;
+}
+
+export function applicationProxyDestinationBlocked(destination: RoutingDestination): boolean {
+  // A default route contains local and private destinations, so it must stay direct.
+  return destination.kind === 'default' || isPrivateOrLocalDestination(destination);
+}
+
+export function applicationProxyEndpoint(path: NetworkPath): ApplicationProxyEndpoint | undefined {
+  const endpoint = path.metadata.socksEndpoint as
+    | { host?: unknown; port?: unknown }
+    | undefined;
+  if (!endpoint || typeof endpoint.host !== 'string') return undefined;
+  if (!['127.0.0.1', '::1', 'localhost'].includes(endpoint.host)) return undefined;
+  if (typeof endpoint.port !== 'number' || !Number.isInteger(endpoint.port)) return undefined;
+  if (endpoint.port < 1 || endpoint.port > 65_535) return undefined;
+  return { host: endpoint.host, port: endpoint.port };
+}
+
+const LOCAL_HOSTNAME_SUFFIXES = ['.localhost', '.local', '.lan', '.home', '.internal', '.intranet'];
+
+function isPrivateOrLocalIpv4(value: string): boolean {
+  const parts = value.split('.');
+  if (parts.length !== 4 || parts.some((p) => !/^\d{1,3}$/.test(p))) return false;
+  const octets = parts.map(Number);
+  if (octets.some((n) => n > 255)) return false;
+  const [a, b] = octets as [number, number, number, number];
+  return (
+    a === 0 || // "this host" / unspecified network
+    a === 10 || // private
+    a === 127 || // loopback
+    (a === 172 && b >= 16 && b <= 31) || // private
+    (a === 192 && b === 168) || // private
+    (a === 100 && b >= 64 && b <= 127) || // CGNAT shared address space
+    (a === 169 && b === 254) || // link-local
+    (a === 192 && b === 0 && (octets[2] === 0 || octets[2] === 2)) || // IETF special registry
+    (a === 198 && (b === 18 || b === 19)) || // benchmarking
+    a >= 224 // multicast / reserved / broadcast
+  );
+}
+
+function isPrivateOrLocalIpv6(value: string): boolean {
+  let ip = value.toLowerCase();
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
+  if (mapped?.[1]) return isPrivateOrLocalIpv4(mapped[1]);
+  if (ip.includes('.')) {
+    // IPv4-embedded tail: only the prefix before the tail can be judged here.
+    ip = ip.slice(0, ip.lastIndexOf(':') + 1) + '0';
+  }
+  if (ip === '::' || ip === '::1') return true;
+  const firstHextet = Number.parseInt(ip.split(':').find((p) => p !== '') ?? '0', 16);
+  if (Number.isNaN(firstHextet)) return false;
+  return (
+    (firstHextet >= 0xfe80 && firstHextet <= 0xfebf) || // link-local fe80::/10
+    (firstHextet & 0xfe00) === 0xfc00 || // unique-local fc00::/7
+    (firstHextet & 0xff00) === 0xff00 || // multicast ff00::/8
+    (firstHextet === 0x2001 &&
+      (ip.startsWith('2001:db8:') || ip.startsWith('2001:0db8:'))) // documentation
+  );
+}
+
+/**
+ * Destinations that must stay on the direct/local path and never be sent to an
+ * application-scoped community proxy: private, loopback, link-local, CGNAT,
+ * multicast/reserved and obviously local names. Hostnames are judged by name
+ * only; the proxy still resolves public hostnames remotely.
+ */
+export function isPrivateOrLocalDestination(destination: RoutingDestination): boolean {
+  if (destination.kind === 'default') return false;
+  if (destination.kind === 'service' || destination.kind === 'network-segment') return true;
+  const raw = (destination.kind === 'cidr' ? destination.value.split('/')[0] : destination.value) ?? '';
+  const value = raw.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (value === 'localhost' || value === 'localdomain') return true;
+  if (isIp(value)) return inferFamily(value) === 'ipv4' ? isPrivateOrLocalIpv4(value) : isPrivateOrLocalIpv6(value);
+  if (destination.kind === 'hostname' || destination.kind === 'domain-profile') {
+    if (!value.includes('.')) return true; // bare single-label names are host-local
+    return LOCAL_HOSTNAME_SUFFIXES.some((suffix) => value.endsWith(suffix));
+  }
+  return false;
+}
+
+function destinationIsUdpOrQuic(destination: RoutingDestination): boolean {
+  const protocol = destination.protocol?.trim().toLowerCase();
+  if (!protocol) return false;
+  return protocol.includes('udp') || protocol.includes('quic');
+}
+
 export class StaticRouteDiscoveryProvider implements RouteDiscoveryProvider {
   constructor(
     public readonly id: string,
@@ -727,7 +845,9 @@ export class RoutingEngine {
                 type: 'apply-route',
                 capability: 'network.route',
                 input: { planId: 'pending', pathId: selected.path.id, routeId: selected.route.id },
-                description: 'apply selected route through kernel routing capability',
+                description: isApplicationScopedProxyPath(selected.path)
+                  ? 'select application-scoped proxy path (no kernel route mutation)'
+                  : 'apply selected route through kernel routing capability',
               },
               {
                 type: 'verify-route',
@@ -810,7 +930,23 @@ export class RoutingEngine {
    * path index is updated only after that operation succeeds.
    */
   async rollbackPlan(plan: RoutePlan): Promise<boolean> {
-    if (!plan.selectedPath || !this.options.kernel) return false;
+    if (!plan.selectedPath) return false;
+    if (isApplicationScopedProxyPath(plan.selectedPath)) {
+      // An application-scoped proxy selection installed no kernel route, so
+      // compensation is restoring the previously active path selection. The
+      // tunnel/proxy lifecycle itself is owned by the canonical tunnel plane
+      // and is not torn down by a route rollback.
+      const key = this.key(plan.destination);
+      if (plan.currentPath) this.active.set(key, plan.currentPath);
+      else this.active.delete(key);
+      await this.emit('routing.transition.rolled_back', {
+        planId: plan.id,
+        restoredPathId: plan.currentPath?.id,
+      });
+      this.metric('routing_path_switch_rollback_total', 1);
+      return true;
+    }
+    if (!this.options.kernel) return false;
     try {
       await this.options.kernel.execute('routing', 'rollbackRoutePlan', plan, {
         ...(this.options.principal ? { principal: this.options.principal } : {}),
@@ -842,6 +978,9 @@ export class RoutingEngine {
    * is the safe direction.
    */
   async confirmPlan(plan: RoutePlan): Promise<boolean> {
+    // Application-scoped proxy selections never touch the kernel journal, so
+    // there is nothing for the kernel to confirm.
+    if (plan.selectedPath && isApplicationScopedProxyPath(plan.selectedPath)) return true;
     if (!this.options.kernel) return false;
     try {
       // The kernel bus resolves `undefined` (it does not throw) when no handler is registered for
@@ -866,6 +1005,28 @@ export class RoutingEngine {
    * outcome, or if any provider errors or disagrees, the rollback is reported as unproven.
    */
   async verifyRollback(plan: RoutePlan): Promise<boolean> {
+    if (plan.selectedPath && isApplicationScopedProxyPath(plan.selectedPath)) {
+      // No kernel route was installed, so the observable proof is the restored
+      // active selection, plus any matching provider's own rollback observer.
+      const key = this.key(plan.destination);
+      const restored = plan.currentPath
+        ? this.active.get(key)?.id === plan.currentPath.id
+        : !this.active.has(key);
+      if (!restored) return false;
+      const ownerId = applicationProxyOwnerId(plan.selectedPath);
+      const observers = this.providers.filter(
+        (p) => typeof p.verifyRolledBack === 'function' && ownerId !== undefined && p.id === ownerId,
+      );
+      let proven = true;
+      for (const provider of observers) {
+        try {
+          proven = (await provider.verifyRolledBack!(plan)) && proven;
+        } catch {
+          proven = false;
+        }
+      }
+      return proven;
+    }
     const observers = this.providers.filter((p) => typeof p.verifyRolledBack === 'function');
     if (!observers.length) return false;
     let proven = true;
@@ -945,7 +1106,7 @@ export class RoutingEngine {
       capabilities: r.capabilities,
       health: r.health,
       state: r.state,
-      metadata: {},
+      metadata: { ...r.metadata },
     }));
     return [...providerPaths, ...direct];
   }
@@ -991,6 +1152,31 @@ export class RoutingEngine {
     else if (intent === 'vpn-required' && path.type !== 'vpn')
       reject('destination-requires-vpn', `destination requires VPN but path type is ${path.type}`);
     else if (intent === 'vpn-preferred' && path.type !== 'vpn') c.policyScore -= 20;
+    else if (intent === 'proxy-required' && !isApplicationScopedProxyPath(path))
+      reject(
+        'destination-requires-proxy',
+        `destination requires an application-scoped proxy path but path type is ${path.type}`,
+      );
+    else if (intent === 'proxy-preferred' && !isApplicationScopedProxyPath(path)) c.policyScore -= 20;
+    // Application-scoped proxy paths (managed community transports such as Tor)
+    // are TCP-only loopback endpoints: local destinations stay direct, UDP/QUIC
+    // never enters the TCP-only path, and readiness requires verified egress.
+    if (c.eligibility !== 'rejected' && isApplicationScopedProxyPath(path)) {
+      if (applicationProxyDestinationBlocked(context.destination))
+        reject('destination-local', 'local/private destinations stay direct and are never sent to the application proxy');
+      else if (destinationIsUdpOrQuic(context.destination))
+        reject('capability-missing', 'application proxy path is TCP-only; UDP/QUIC destinations must select another route');
+      else if (!applicationProxyEndpoint(path))
+        reject('capability-missing', 'application proxy path has no valid loopback SOCKS endpoint');
+      else if (path.metadata.egressVerified !== true)
+        reject('route-unhealthy', 'application proxy path has no verified external egress');
+    } else if (
+      c.eligibility !== 'rejected' &&
+      path.metadata.tcpOnly === true &&
+      destinationIsUdpOrQuic(context.destination)
+    ) {
+      reject('capability-missing', 'path is TCP-only; UDP/QUIC destinations must select another route');
+    }
     if (!this.config.allowedPathTypes.includes(path.type))
       reject('unknown-path-type', `path type ${path.type} is not enabled`);
     else if (path.route.state === 'disabled') reject('provider-disabled', 'route is disabled');
@@ -1096,8 +1282,68 @@ export class RoutingEngine {
       { id: 'metric', weight: 0.5, score: (c) => lowerBetter(c.metric, 0, 1000) },
     ];
   }
+  private applicationProxyVerifiers(
+    path: NetworkPath,
+  ): ((routePlan: RoutePlan) => Promise<boolean>)[] {
+    const ownerId = applicationProxyOwnerId(path);
+    if (ownerId === undefined) return [];
+    return this.providers
+      .filter((p) => p.id === ownerId && typeof p.verify === 'function')
+      .map((p) => (routePlan: RoutePlan) => p.verify!(routePlan));
+  }
+  /**
+   * Commits an application-scoped proxy selection. This path installs no
+   * kernel route: only the discovery provider that advertised the loopback
+   * proxy endpoint may verify it, and the engine's active selection changes
+   * only after that provider proves external egress. Kernel verifiers are
+   * deliberately not consulted — a kernel route must not stand in for (or
+   * veto) a proxy path it never carried.
+   */
+  private async commitApplicationProxy(plan: RoutePlan, key: string): Promise<RoutePlan> {
+    const selected = plan.selectedPath!;
+    const fail = async (reason: string): Promise<RoutePlan> => {
+      plan.verification.status = 'failed';
+      await this.emit('routing.transition.failed', { planId: plan.id, reason });
+      this.metric('routing_path_switch_failure_total', 1);
+      return plan;
+    };
+    if (applicationProxyDestinationBlocked(plan.destination))
+      return fail('local/private destinations are never sent to the application proxy');
+    if (destinationIsUdpOrQuic(plan.destination))
+      return fail('application proxy path is TCP-only');
+    if (!applicationProxyEndpoint(selected))
+      return fail('application proxy path has no valid loopback SOCKS endpoint');
+    if (selected.metadata.egressVerified !== true)
+      return fail('application proxy path has no verified external egress');
+    const verifiers = this.applicationProxyVerifiers(selected);
+    if (!verifiers.length) return fail('no verification provider owns this application proxy path');
+    let verified = true;
+    for (const verify of verifiers) {
+      try {
+        verified = (await verify(plan)) && verified;
+      } catch {
+        verified = false;
+      }
+    }
+    if (!verified) return fail('application proxy verification failed');
+    const previous = this.active.get(key);
+    this.active.set(key, selected);
+    this.history.push({
+      at: Date.now(),
+      ...(previous ? { from: previous.id } : {}),
+      to: selected.id,
+    });
+    this.history = this.history.slice(-this.config.maxHistory);
+    plan.verification.status = 'succeeded';
+    await this.emit('routing.path.selected', { planId: plan.id, pathId: selected.id });
+    await this.emit('routing.transition.succeeded', { planId: plan.id });
+    this.metric('routing_path_switch_success_total', 1);
+    return plan;
+  }
   private async commit(plan: RoutePlan, key: string): Promise<RoutePlan> {
     await this.emit('routing.transition.started', { planId: plan.id });
+    if (plan.selectedPath && isApplicationScopedProxyPath(plan.selectedPath))
+      return this.commitApplicationProxy(plan, key);
     // True once the kernel has accepted the mutation. From then on any failure must compensate,
     // because the system is no longer in its pre-mutation state.
     let kernelApplied = false;
