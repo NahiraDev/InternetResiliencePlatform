@@ -478,7 +478,7 @@ describe('interface-bound DNS resolution (#701)', () => {
     runner.setScript('curl', curlSuccess('200', '192.168.1.10', '203.0.113.50'));
 
     const result = await probe.probe('example.com');
-    expect(result.outcome).toBe('reachable');
+    expect(result.outcome).toBe('ok');
     expect(result.ip).toBe('203.0.113.50');
 
     const resolvectlCall = runner.calls.find((c) => c.file === 'resolvectl');
@@ -503,7 +503,7 @@ describe('interface-bound DNS resolution (#701)', () => {
     runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
 
     const result = await probe.probe('example.com');
-    expect(result.outcome).toBe('reachable');
+    expect(result.outcome).toBe('ok');
     expect(result.ip).toBe('198.51.100.10'); // from mocked system DNS
     expect(runner.calls.some((c) => c.file === 'resolvectl')).toBe(true);
   });
