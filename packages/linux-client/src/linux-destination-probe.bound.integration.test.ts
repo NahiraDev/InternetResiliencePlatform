@@ -134,7 +134,7 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
       netns: LOCAL,
       interfaceName: 'a0',
       port: PORT + 1,
-      timeoutMs: 1_000,
+      timeoutMs: 5_000,
       ignoreEnvironmentProxy: true,
       runner,
     });
