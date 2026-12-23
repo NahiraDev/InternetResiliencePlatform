@@ -155,7 +155,7 @@ describe('Phase 71 release contract', () => {
 
     await expect(
       validateReleaseInventory({ tag: TAG, assetsDir: directory, manifest }),
-    ).rejects.toThrow(new RegExp(`checksum mismatch for ${name.replace(/\./g, '\\.')}`));
+    ).rejects.toThrow(new RegExp(`checksum mismatch for ${escapeRegExp(name)}`));
   });
 
   it('rejects a checksum file that does not cover every asset', async () => {
