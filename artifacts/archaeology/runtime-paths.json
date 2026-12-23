@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "f2f0da0a02c3621b37e7c93785d6fe98cda7e2d4785d0004f3da2307cd12e131",
+  "generatedAt": "fb37186f40d39c5eaa0a9a912e3390caa263dddc4c3955d3e864e260e66bf676",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
@@ -37,6 +37,10 @@
     {
       "marker": "direct-route-mutation",
       "path": "apps/daemon/src/linux-acceptance.test.ts"
+    },
+    {
+      "marker": "direct-route-mutation",
+      "path": "apps/daemon/src/linux-dns-polkitt.integration.test.ts"
     },
     {
       "marker": "transaction-engine",
@@ -151,7 +155,7 @@
   ],
   "summary": {
     "entrypoints": 2,
-    "mutationSites": 6,
+    "mutationSites": 7,
     "verificationSites": 26,
     "everyEntrypointComposesCanonically": true,
     "noDirectRuntimeConstruction": true
