@@ -216,6 +216,17 @@ describe('LinuxHttpsDestinationProbe', () => {
 
     const result = await probe.probe('198.51.100.10', 443);
     expect(result.outcome).toBe('ok');
+    expect(runner.lastArgs()).toContain('--ipv4');
+  });
+
+  it('forces curl to the selected IPv6 candidate family', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlSuccess('200', '2001:db8::2', '2001:db8::10'));
+
+    const result = await probe.probe('2001:db8::10', 443);
+
+    expect(result.outcome).toBe('ok');
+    expect(runner.lastArgs()).toContain('--ipv6');
   });
 
   it('maps HTTP non-2xx to http-failed', async () => {

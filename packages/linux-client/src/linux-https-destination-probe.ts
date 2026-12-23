@@ -41,6 +41,7 @@
 
 import { execFile } from 'node:child_process';
 import { resolve4, resolve6 } from 'node:dns';
+import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type { CanonicalDestinationOutcome, RuntimeContext } from '@irp/resilience-runtime';
 import type { RoutingDestination } from '@irp/routing';
@@ -555,6 +556,9 @@ export class LinuxHttpsDestinationProbe {
       const curlArgs: string[] = [];
       if (bound !== undefined) curlArgs.push('--interface', bound);
       if (this.options.ignoreEnvironmentProxy === true) curlArgs.push('--noproxy', '*');
+      // The selected candidate is already resolved. Do not let curl try another
+      // address family (for example ambient ::1 for a candidate-link A record).
+      curlArgs.push(isIP(probeIp) === 6 ? '--ipv6' : '--ipv4');
       // --resolve maps the original hostname to our chosen IP, preserving SNI.
       // For IP literals and CIDRs, connect directly to the probe IP (no --resolve).
       if (useResolve) {
