@@ -4,7 +4,7 @@
 
 
 
-**Authoritative main:** `63cc480ee745022784a365dc5465247cb95f6343` (parent `5b33e97d46dd7c3da3e99935251809f439dde267`, PR #707 merge). No open PRs were returned at the latest GitHub query. The repository is prerelease / developer-preview and not production-certified.
+**Authoritative main:** `63cc480ee745022784a365dc5465247cb95f6343` (parent `5b33e97d46dd7c3da3e99935251809f439dde267`, PR #707 merge). Open PRs at the latest query: #708 (documentation-only reconciliation) and #709 (two Linux DNS-probe assertion corrections); both are unmerged. The repository is prerelease / developer-preview and not production-certified.
 
 
 
