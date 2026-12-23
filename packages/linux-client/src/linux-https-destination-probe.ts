@@ -541,7 +541,8 @@ export class LinuxHttpsDestinationProbe {
     }
 
     const path = this.options.path ?? '/';
-    const url = `https://${urlHost}${path}`;
+    const urlPort = port === 443 ? '' : `:${port}`;
+    const url = `https://${urlHost}${urlPort}${path}`;
     const transferBytes = this.transferBytes;
     const transferAllowanceMs =
       transferBytes > 0 ? 5_000 + Math.ceil(transferBytes / (1024 * 1024)) * 2_000 : 0;

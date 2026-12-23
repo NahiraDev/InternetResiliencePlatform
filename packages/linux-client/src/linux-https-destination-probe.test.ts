@@ -219,6 +219,20 @@ describe('LinuxHttpsDestinationProbe', () => {
     expect(runner.lastArgs()).toContain('--ipv4');
   });
 
+  it('includes a non-default port in both the URL and candidate resolve mapping', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('resolvectl', { stdout: '', stderr: '', exitCode: 1, timedOut: false });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    const result = await probe.probe('example.com', 8443);
+
+    expect(result.outcome).toBe('ok');
+    const args = runner.lastArgs()!;
+    expect(args).toContain('--resolve');
+    expect(args).toContain('example.com:8443:198.51.100.10');
+    expect(args).toContain('https://example.com:8443/');
+  });
+
   it('forces curl to the selected IPv6 candidate family', async () => {
     const { probe, runner } = makeProbe();
     runner.setScript('curl', curlSuccess('200', '2001:db8::2', '2001:db8::10'));
