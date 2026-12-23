@@ -235,6 +235,15 @@ describe('LinuxHttpsDestinationProbe', () => {
     expect(result.code).toBe('TLS_FAILED');
   });
 
+  it('classifies TLS and certificate diagnostics even when curl uses another exit code', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlError(1, 'curl: (1) SSL certificate problem: self-signed certificate'));
+
+    const result = await probe.probe('198.51.100.10', 443);
+    expect(result.outcome).toBe('tls-failed');
+    expect(result.code).toBe('TLS_FAILED');
+  });
+
   it('maps connection failure (exit 7) to error', async () => {
     const { probe, runner } = makeProbe();
     runner.setScript('curl', curlError(7, 'Failed to connect'));

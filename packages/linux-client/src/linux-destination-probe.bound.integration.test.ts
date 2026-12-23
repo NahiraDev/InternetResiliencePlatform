@@ -142,6 +142,10 @@ privileged('interface-bound TCP probe (real namespaces)', () => {
     // The test certificate is deliberately not trusted. Reaching this result proves
     // DNS supplied the private IP and a real bound TLS attempt occurred, while the
     // verifier still rejects the invalid certificate.
-    expect(result).toMatchObject({ outcome: 'tls-failed', ip: '10.1.0.2', interface: 'a0' });
+    expect(result, JSON.stringify(result)).toMatchObject({
+      outcome: 'tls-failed',
+      ip: '10.1.0.2',
+      interface: 'a0',
+    });
   }, 15_000);
 });

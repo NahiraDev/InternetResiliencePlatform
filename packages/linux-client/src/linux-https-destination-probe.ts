@@ -626,6 +626,10 @@ export class LinuxHttpsDestinationProbe {
         // 51 = SSL peer certificate failed, 60 = SSL certificate problem, etc.
         let code: string | undefined;
         let detail: string | undefined;
+        const curlDetail = `${result.stderr} ${result.stdout}`.trim();
+        const certificateOrTlsFailure =
+          /(?:tls|ssl|certificate|cert verify|certification)/i.test(curlDetail) &&
+          !/(?:could not resolve|resolve host|connection refused|failed to connect|timed out)/i.test(curlDetail);
         switch (result.exitCode) {
           case 7:
             code = 'CONNECTION_FAILED';
@@ -646,8 +650,10 @@ export class LinuxHttpsDestinationProbe {
             detail = `HTTP request failed (exit ${result.exitCode})`;
             break;
           default:
-            code = 'CURL_ERROR';
-            detail = (result.stderr || result.stdout || `exit ${result.exitCode}`).trim().slice(0, 300);
+            code = certificateOrTlsFailure ? 'TLS_FAILED' : 'CURL_ERROR';
+            detail = certificateOrTlsFailure
+              ? 'TLS handshake or certificate validation failed'
+              : (result.stderr || result.stdout || `exit ${result.exitCode}`).trim().slice(0, 300);
         }
         const outcome = code === 'TLS_FAILED' ? 'tls-failed' : 'error';
         lastResult = {
