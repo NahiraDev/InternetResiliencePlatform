@@ -391,7 +391,7 @@ export class TorProvider implements TunnelProvider {
       await this.waitForBootstrap(tunnel, runtime);
       // No fake ready state: require a verified TCP connection to a real
       // external destination plus measured egress before reporting connected.
-      const egress = await this.verifyEgressThroughProxy(tunnel);
+      const egress = await this.verifyEgressThroughProxy();
       runtime.egress = egress;
       if (!egress.verified) {
         await this.stopRuntime(runtime);
@@ -472,7 +472,7 @@ export class TorProvider implements TunnelProvider {
         leakProtection: 'unknown',
       };
     const alive = runtime.child === undefined || runtime.exitCode === null;
-    const egress = runtime.ready && alive ? await this.verifyEgressThroughProxy(tunnel) : undefined;
+    const egress = runtime.ready && alive ? await this.verifyEgressThroughProxy() : undefined;
     if (egress) runtime.egress = egress;
     const healthy =
       alive && runtime.ready && (egress?.verified ?? runtime.egress?.verified === true);
@@ -628,7 +628,7 @@ export class TorProvider implements TunnelProvider {
     );
   }
 
-  private async verifyEgressThroughProxy(tunnel: Tunnel): Promise<EgressVerificationResult> {
+  private async verifyEgressThroughProxy(): Promise<EgressVerificationResult> {
     const checkedAt = new Date().toISOString();
     const endpoint = this.socksEndpoint;
     if (this.options.verifyEgress)
