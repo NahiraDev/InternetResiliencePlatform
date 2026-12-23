@@ -1,8 +1,8 @@
 # PROJECT_STATE — InternetResiliencePlatform
 
-## Live reconciliation — 2026-12-22
+## Live reconciliation — 2026-12-23
 
-**Authoritative baseline:** `main` = `787ffa3606c696e259a1720def79e26d1eef87c5` (post PR #704). Active implementation slice is branch `feature/linux-destination-bound-dns-701` addressing #701 (interface-scoped DNS for destination probes).
+**Authoritative baseline:** `main` = `5b33e97d46dd7c3da3e99935251809f439dde267` (post PR #707 merge). Interface-scoped DNS preference for destination probes merged via PR #707; #701 remains open for full resolver-path recovery (interface-scoped DNS for destination probes).
 
 **Product status:** prerelease / developer-preview; not production-certified. The acceptance target is that the user only turns on ordinary Wi-Fi/Ethernet and IRP autonomously discovers, establishes and verifies international access without a separately configured VPN/proxy, user-owned VPS, country/gateway selection or manual DNS/route/tunnel edits. Existing subsystems remain integrated under the canonical `@irp/resilience-runtime`.
 
