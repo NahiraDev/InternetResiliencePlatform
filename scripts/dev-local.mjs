@@ -21,10 +21,9 @@
  * Usage: pnpm dev:local
  */
 
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import os from 'node:os';
 
