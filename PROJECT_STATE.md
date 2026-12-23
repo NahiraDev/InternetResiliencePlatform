@@ -2,11 +2,11 @@
 
 ## Live reconciliation — 2026-12-22
 
-**Authoritative baseline:** `main` = `e9422a39b1b884345b62045089bd0475816dfc21` (PR #699 merge). The active implementation is [PR #700](https://github.com/NahiraDev/InternetResiliencePlatform/pull/700), branch `feature/linux-autonomous-destination-reachability`, head the live head shown on PR #700 (compare against the current main before merge). PR #700 is open and not merged.
+**Authoritative baseline:** `main` = `787ffa3606c696e259a1720def79e26d1eef87c5` (post PR #704). Active implementation slice is branch `feature/linux-destination-bound-dns-701` addressing #701 (interface-scoped DNS for destination probes).
 
 **Product status:** prerelease / developer-preview; not production-certified. The acceptance target is that the user only turns on ordinary Wi-Fi/Ethernet and IRP autonomously discovers, establishes and verifies international access without a separately configured VPN/proxy, user-owned VPS, country/gateway selection or manual DNS/route/tunnel edits. Existing subsystems remain integrated under the canonical `@irp/resilience-runtime`.
 
-**Current implementation slice:** Linux destination/interface-bound HTTPS evidence is now scored by the existing `RoutingEngine`; route probes bypass environment proxies and use bounded TTL/LRU caching plus in-flight coalescing. Linux gateway feed can derive a new offer's underlay from the active host default route and discovered host interfaces; no valid route means no new enrollment. The package-acceptance Polkit fallback shell bug has also been fixed with a regression test. Route mutation and final verification/rollback remain under the existing canonical runtime.
+**Current implementation slice:** Destination probes now prefer interface-scoped DNS resolution via `resolvectl query --interface=<iface>` when a candidate interface is known (falling back to the system resolver). This keeps candidate scoring read-only and prevents silent use of a different global resolver path. Previous slices (interface-bound HTTPS scoring, proxy bypass, bounded caching, gateway underlay discovery, Polkit fix) remain on main.
 
 **Exact-head validation:** Earlier head `ed3db2d` passed Linux Primary Device, Linux namespace E2E, Architecture Contract and .deb build; its clean-install test exposed the Polkit shell bug now fixed. Head `8eaf7ed` then failed only at ESLint `prefer-const` because `discoveryProvider` was declared with `let` but never reassigned; the code correction uses a stable callback reference and a `const` provider. The exact current PR #700 head and its checks must be read live from GitHub immediately before merge. No final green claim is made.
 

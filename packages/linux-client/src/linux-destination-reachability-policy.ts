@@ -10,9 +10,10 @@
  * proof that the network path itself is unusable. The canonical transaction verifier remains the
  * final authority after any route mutation.
  *
- * Hostname resolution currently uses the host resolver before the HTTPS socket is bound to the
- * candidate interface. A DNS failure is therefore deliberately neutral and must be handled by the
- * existing DNS/resolver workstream rather than misclassified as an uplink failure.
+ * Hostname resolution prefers an interface-scoped query (via resolvectl --interface) when a
+ * candidate interface is known, falling back to the host resolver. A pure DNS failure remains
+ * deliberately neutral so it is not misclassified as an uplink failure; further resolver-path
+ * recovery is tracked by #701.
  */
 
 import type {

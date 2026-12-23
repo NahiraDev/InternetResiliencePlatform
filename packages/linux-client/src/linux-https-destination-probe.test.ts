@@ -465,3 +465,46 @@ describe('LinuxHttpsDestinationProbe.verifyDestination', () => {
     expect(args).toContain('curl');
   });
 });
+
+describe('interface-bound DNS resolution (#701)', () => {
+  it('prefers resolvectl query --interface when an interface is bound', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0', ignoreEnvironmentProxy: true });
+    runner.setScript('resolvectl', {
+      stdout: 'example.com IN A 203.0.113.50\n',
+      stderr: '',
+      exitCode: 0,
+      timedOut: false,
+    });
+    runner.setScript('curl', curlSuccess('200', '192.168.1.10', '203.0.113.50'));
+
+    const result = await probe.probe('example.com');
+    expect(result.outcome).toBe('reachable');
+    expect(result.ip).toBe('203.0.113.50');
+
+    const resolvectlCall = runner.calls.find((c) => c.file === 'resolvectl');
+    expect(resolvectlCall).toBeDefined();
+    expect(resolvectlCall?.args).toEqual(['query', '--interface=eth0', 'example.com']);
+
+    // curl must still receive the interface and noproxy
+    const curlCall = runner.calls.find((c) => c.file === 'curl');
+    expect(curlCall?.args).toContain('--interface');
+    expect(curlCall?.args).toContain('eth0');
+    expect(curlCall?.args).toContain('--noproxy');
+  });
+
+  it('falls back to system resolver when resolvectl returns no addresses', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'wlan0' });
+    runner.setScript('resolvectl', {
+      stdout: '',
+      stderr: 'no result',
+      exitCode: 1,
+      timedOut: false,
+    });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    const result = await probe.probe('example.com');
+    expect(result.outcome).toBe('reachable');
+    expect(result.ip).toBe('198.51.100.10'); // from mocked system DNS
+    expect(runner.calls.some((c) => c.file === 'resolvectl')).toBe(true);
+  });
+});

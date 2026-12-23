@@ -3,8 +3,8 @@
 ## Current live status — 2026-12-22
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
-- **Main baseline:** `e9422a39b1b884345b62045089bd0475816dfc21` (PR #699 merge). Re-check main before every new implementation slice.
-- **Active PR:** [#700 — destination-aware autonomous Linux path scoring](https://github.com/NahiraDev/InternetResiliencePlatform/pull/700), branch `feature/linux-autonomous-destination-reachability`; open, not merged. Read the current head and ahead/behind count live from GitHub, never from a copied summary.
+- **Main baseline:** `787ffa3606c696e259a1720def79e26d1eef87c5` (post #704). Re-check main before every new implementation slice.
+- **Active PR:** none yet; implementing #701 on `feature/linux-destination-bound-dns-701`.
 - **Product status:** prerelease / developer-preview; not production-certified.
 - **North star:** after install and the required one-time OS authorization, the user turns on ordinary Wi-Fi/Ethernet. IRP autonomously discovers local links and authorized international capacity, identifies working paths for destinations, establishes and verifies the best path, and recovers without asking the user to configure a separate VPN/proxy, rent/manage a VPS, choose a country or gateway, or edit DNS/routes/tunnels.
 - **No artificial geography restrictions:** IRP must not impose arbitrary country allowlists or manual transport choices. Existing subsystems are retained and integrated under the single canonical `@irp/resilience-runtime`; no second control plane.
@@ -12,8 +12,7 @@
 
 ## Current priority order
 
-1. **Close the current Linux implementation slice (#700).** Destination/interface-bound HTTPS probes now contribute evidence to the existing RoutingEngine; proxy environment is bypassed; probe work is bounded by TTL/LRU cache and in-flight coalescing. Gateway feed can discover a new offer's underlay from active Linux default-route + host-interface evidence. Fixes were also added for package Polkit fallback and a Linux lint issue. Confirm all required jobs on the exact live PR head; do not merge without owner approval.
-2. **Implement destination-bound DNS and resolver-path recovery (#701).** Use the existing DNS subsystem and canonical runtime; keep candidate scoring read-only, protect split-DNS/private names, preserve SNI/hostname verification, and commit persistent changes only through the existing DNS transaction.
+1. **Implement destination-bound DNS and resolver-path recovery (#701).** Destination probes now prefer interface-scoped `resolvectl` queries when a candidate interface is known; further resolver transports, negative caching and full recovery remain open. Use the existing DNS subsystem and canonical runtime; keep candidate scoring read-only, protect split-DNS/private names, preserve SNI/hostname verification, and commit persistent changes only through the existing DNS transaction.
 3. **Deliver zero-touch real international egress (#463).** Still required: platform-managed signed bootstrap/trust root, real provider/partner/consenting community capacity, authenticated owner-scoped credentials, dynamic gateway/provider registration and revocation without daemon restart, real destination/throughput verification and external provider/terms evidence. The issue is OPEN again.
 4. **Physical Linux acceptance (#323).** Exact-SHA CI, clean Debian 13 install, physical host/kernel acceptance, actual independent uplink and egress, reboot/recovery and sustained host soak must remain separate evidence gates. Namespace/QEMU/container evidence is not physical-host evidence.
 5. **Hosted API/database (#411).** Keep its production deployment/configuration blockers visible, but do not let hosted control-plane work block the local-first Linux runtime when it is not a dependency.
