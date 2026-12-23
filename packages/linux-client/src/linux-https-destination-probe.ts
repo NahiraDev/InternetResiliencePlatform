@@ -41,6 +41,7 @@
 
 import { execFile } from 'node:child_process';
 import { resolve4, resolve6 } from 'node:dns';
+import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type { CanonicalDestinationOutcome, RuntimeContext } from '@irp/resilience-runtime';
 import type { RoutingDestination } from '@irp/routing';
@@ -540,7 +541,8 @@ export class LinuxHttpsDestinationProbe {
     }
 
     const path = this.options.path ?? '/';
-    const url = `https://${urlHost}${path}`;
+    const urlPort = port === 443 ? '' : `:${port}`;
+    const url = `https://${urlHost}${urlPort}${path}`;
     const transferBytes = this.transferBytes;
     const transferAllowanceMs =
       transferBytes > 0 ? 5_000 + Math.ceil(transferBytes / (1024 * 1024)) * 2_000 : 0;
@@ -555,6 +557,9 @@ export class LinuxHttpsDestinationProbe {
       const curlArgs: string[] = [];
       if (bound !== undefined) curlArgs.push('--interface', bound);
       if (this.options.ignoreEnvironmentProxy === true) curlArgs.push('--noproxy', '*');
+      // The selected candidate is already resolved. Do not let curl try another
+      // address family (for example ambient ::1 for a candidate-link A record).
+      curlArgs.push(isIP(probeIp) === 6 ? '--ipv6' : '--ipv4');
       // --resolve maps the original hostname to our chosen IP, preserving SNI.
       // For IP literals and CIDRs, connect directly to the probe IP (no --resolve).
       if (useResolve) {
@@ -573,7 +578,8 @@ export class LinuxHttpsDestinationProbe {
         String(Math.trunc(this.timeoutMs / 1000) || 1),
         '--max-time',
         String(Math.trunc(maxTimeMs / 1000) || 1),
-        '--no-redirect',
+        // curl does not follow redirects unless --location/-L is supplied. Keeping
+        // that default avoids probing a different destination after a redirect.
         '--fail',
         '-sS',
         '-o',
@@ -589,7 +595,9 @@ export class LinuxHttpsDestinationProbe {
           : ([this.curlBinary, curlArgs] as const);
 
       const result = await this.runner.run(file, args, {
-        timeoutMs: maxTimeMs,
+        // Let curl return its own timeout/TLS exit code before the outer process
+        // deadline kills it. maxTimeMs is also passed to curl's --max-time above.
+        timeoutMs: maxTimeMs + PROBE_PROCESS_SLACK_MS,
       });
       const elapsedMs = Date.now() - started;
 
@@ -625,6 +633,10 @@ export class LinuxHttpsDestinationProbe {
         // 51 = SSL peer certificate failed, 60 = SSL certificate problem, etc.
         let code: string | undefined;
         let detail: string | undefined;
+        const curlDetail = `${result.stderr} ${result.stdout}`.trim();
+        const certificateOrTlsFailure =
+          /(?:tls|ssl|certificate|cert verify|certification)/i.test(curlDetail) &&
+          !/(?:could not resolve|resolve host|connection refused|failed to connect|timed out)/i.test(curlDetail);
         switch (result.exitCode) {
           case 7:
             code = 'CONNECTION_FAILED';
@@ -632,7 +644,7 @@ export class LinuxHttpsDestinationProbe {
             break;
           case 28:
             code = 'TIMEOUT';
-            detail = 'curl operation timed out';
+            detail = (result.stderr || 'curl operation timed out').trim().slice(0, 300);
             break;
           case 35:
           case 51:
@@ -645,8 +657,10 @@ export class LinuxHttpsDestinationProbe {
             detail = `HTTP request failed (exit ${result.exitCode})`;
             break;
           default:
-            code = 'CURL_ERROR';
-            detail = (result.stderr || result.stdout || `exit ${result.exitCode}`).trim().slice(0, 300);
+            code = certificateOrTlsFailure ? 'TLS_FAILED' : 'CURL_ERROR';
+            detail = certificateOrTlsFailure
+              ? 'TLS handshake or certificate validation failed'
+              : (result.stderr || result.stdout || `exit ${result.exitCode}`).trim().slice(0, 300);
         }
         const outcome = code === 'TLS_FAILED' ? 'tls-failed' : 'error';
         lastResult = {

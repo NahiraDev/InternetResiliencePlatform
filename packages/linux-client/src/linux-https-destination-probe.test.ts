@@ -41,7 +41,7 @@ const context = {} as RuntimeContext;
 
 class ScriptedRunner implements HttpsProbeCommandRunner {
   private scripts = new Map<string, ProbeCommandResult>();
-  public calls: Array<{ file: string; args: readonly string[] }> = [];
+  public calls: Array<{ file: string; args: readonly string[]; timeoutMs: number }> = [];
 
   setScript(file: string, result: ProbeCommandResult): void {
     this.scripts.set(file, result);
@@ -50,9 +50,9 @@ class ScriptedRunner implements HttpsProbeCommandRunner {
   async run(
     file: string,
     args: readonly string[],
-    _options: { timeoutMs: number },
+    options: { timeoutMs: number },
   ): Promise<ProbeCommandResult> {
-    this.calls.push({ file, args });
+    this.calls.push({ file, args, timeoutMs: options.timeoutMs });
     const scripted = this.scripts.get(file);
     if (scripted) return scripted;
     return { stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT', timedOut: false };
@@ -216,6 +216,31 @@ describe('LinuxHttpsDestinationProbe', () => {
 
     const result = await probe.probe('198.51.100.10', 443);
     expect(result.outcome).toBe('ok');
+    expect(runner.lastArgs()).toContain('--ipv4');
+  });
+
+  it('includes a non-default port in both the URL and candidate resolve mapping', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('resolvectl', { stdout: '', stderr: '', exitCode: 1, timedOut: false });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    const result = await probe.probe('example.com', 8443);
+
+    expect(result.outcome).toBe('ok');
+    const args = runner.lastArgs()!;
+    expect(args).toContain('--resolve');
+    expect(args).toContain('example.com:8443:198.51.100.10');
+    expect(args).toContain('https://example.com:8443/');
+  });
+
+  it('forces curl to the selected IPv6 candidate family', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlSuccess('200', '2001:db8::2', '2001:db8::10'));
+
+    const result = await probe.probe('2001:db8::10', 443);
+
+    expect(result.outcome).toBe('ok');
+    expect(runner.lastArgs()).toContain('--ipv6');
   });
 
   it('maps HTTP non-2xx to http-failed', async () => {
@@ -229,6 +254,15 @@ describe('LinuxHttpsDestinationProbe', () => {
   it('maps TLS failure (exit 35/51/60) to tls-failed', async () => {
     const { probe, runner } = makeProbe();
     runner.setScript('curl', curlError(35, 'SSL connect error'));
+
+    const result = await probe.probe('198.51.100.10', 443);
+    expect(result.outcome).toBe('tls-failed');
+    expect(result.code).toBe('TLS_FAILED');
+  });
+
+  it('classifies TLS and certificate diagnostics even when curl uses another exit code', async () => {
+    const { probe, runner } = makeProbe();
+    runner.setScript('curl', curlError(1, 'curl: (1) SSL certificate problem: self-signed certificate'));
 
     const result = await probe.probe('198.51.100.10', 443);
     expect(result.outcome).toBe('tls-failed');
@@ -275,13 +309,24 @@ describe('LinuxHttpsDestinationProbe', () => {
     ]).toContain(result.outcome);
   });
 
-  it('does not follow redirects (--no-redirect)', async () => {
+  it('does not follow redirects by omitting curl location options', async () => {
     const { probe, runner } = makeProbe();
     runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
 
     await probe.probe('198.51.100.10', 443);
     const args = runner.lastArgs()!;
-    expect(args).toContain('--no-redirect');
+    expect(args).not.toContain('--location');
+    expect(args).not.toContain('-L');
+  });
+
+  it('lets curl report its own deadline before the parent process timeout', async () => {
+    const { probe, runner } = makeProbe({ timeoutMs: 1_000 });
+    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+
+    await probe.probe('198.51.100.10', 443);
+    const args = runner.lastArgs()!;
+    const maxTimeIndex = args.indexOf('--max-time');
+    expect(Number(args[maxTimeIndex + 1]) * 1000).toBeLessThan(runner.calls.at(-1)!.timeoutMs);
   });
 
   it('fails on HTTP errors (--fail)', async () => {
