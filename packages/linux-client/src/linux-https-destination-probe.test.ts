@@ -275,13 +275,14 @@ describe('LinuxHttpsDestinationProbe', () => {
     ]).toContain(result.outcome);
   });
 
-  it('does not follow redirects (--no-redirect)', async () => {
+  it('does not follow redirects by omitting curl location options', async () => {
     const { probe, runner } = makeProbe();
     runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
 
     await probe.probe('198.51.100.10', 443);
     const args = runner.lastArgs()!;
-    expect(args).toContain('--no-redirect');
+    expect(args).not.toContain('--location');
+    expect(args).not.toContain('-L');
   });
 
   it('fails on HTTP errors (--fail)', async () => {

@@ -573,7 +573,8 @@ export class LinuxHttpsDestinationProbe {
         String(Math.trunc(this.timeoutMs / 1000) || 1),
         '--max-time',
         String(Math.trunc(maxTimeMs / 1000) || 1),
-        '--no-redirect',
+        // curl does not follow redirects unless --location/-L is supplied. Keeping
+        // that default avoids probing a different destination after a redirect.
         '--fail',
         '-sS',
         '-o',
