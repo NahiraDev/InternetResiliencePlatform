@@ -5,7 +5,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
 
 const root = process.cwd();
 const errors = [];
