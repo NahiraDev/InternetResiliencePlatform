@@ -196,6 +196,49 @@ async function resolveHostname(host: string): Promise<string[]> {
   return addresses;
 }
 
+/**
+ * Attempts interface-bound DNS resolution via systemd-resolved.
+ * Uses `resolvectl query --interface=<iface>` so the query is scoped to the candidate link
+ * and does not silently use the global host resolver. Falls back to system resolution
+ * when resolvectl is unavailable or returns no usable addresses.
+ *
+ * This keeps candidate evaluation read-only and does not mutate host DNS configuration.
+ */
+async function resolveHostnameOnInterface(
+  host: string,
+  interfaceName: string,
+  runner: HttpsProbeCommandRunner,
+  timeoutMs: number,
+): Promise<{ addresses: string[]; source: 'resolvectl' | 'system' }> {
+  try {
+    const result = await runner.run(
+      'resolvectl',
+      ['query', `--interface=${interfaceName}`, host],
+      { timeoutMs: Math.min(timeoutMs, 3_000) },
+    );
+    if (result.exitCode === 0 && result.stdout) {
+      const addresses: string[] = [];
+      const seen = new Set<string>();
+      // Parse lines like "foo.example IN A 1.2.3.4" or "1.2.3.4"
+      for (const line of result.stdout.split('\n')) {
+        const match = line.match(/\b(?:IN\s+)?(?:A|AAAA)\s+([0-9a-fA-F:.]+)\b/) ??
+          line.match(/^\s*([0-9.]+|[0-9a-fA-F:]+)\s*$/);
+        if (match?.[1] && isIpLiteral(match[1]) && !seen.has(match[1])) {
+          seen.add(match[1]);
+          addresses.push(match[1]);
+        }
+      }
+      if (addresses.length > 0) {
+        return { addresses, source: 'resolvectl' };
+      }
+    }
+  } catch {
+    // resolvectl missing or failed; fall through
+  }
+  const fallback = await resolveHostname(host);
+  return { addresses: fallback, source: 'system' };
+}
+
 /** Formats a host for use in a URL: wraps IPv6 literals in brackets. Strips existing brackets first. */
 function formatUrlHost(host: string): string {
   const clean = host.replace(/[[]]/g, '').replace(/[\]]/g, '');
@@ -315,7 +358,7 @@ export class LinuxHttpsDestinationProbe {
    * Performs one HTTPS GET to `host:port` bound to the configured interface, and reports what
    * happened. Never throws.
    *
-   * The hostname is resolved first via the Node `dns` module; the resolved IP is passed to curl
+   * The hostname is resolved first (preferring interface-scoped `resolvectl query` when an interface is bound, otherwise the Node `dns` module); the resolved IP is passed to curl
    * through `--resolve`, so (a) SNI preserves the original hostname, (b) DNS does not leak to an
    * unintended resolver, and (c) curl connects to the address we chose. `curl --interface` binds
    * the socket to the named interface via `SO_BINDTODEVICE`.
@@ -364,10 +407,24 @@ export class LinuxHttpsDestinationProbe {
       urlHost = formatUrlHost(host);
       // Connect directly to the IP literal; no --resolve needed.
     } else if (HOSTNAME_PATTERN.test(host)) {
-      // Hostname: resolve via the system DNS resolver so we control the resolver path.
+      // Hostname: prefer interface-scoped resolution when a candidate interface is known
+      // so the query cannot silently use a different global resolver path. Falls back to
+      // the system resolver when resolvectl is unavailable.
       let resolved: string[];
+      let resolutionSource = 'system';
       try {
-        resolved = await resolveHostname(host);
+        if (bound !== undefined) {
+          const boundResult = await resolveHostnameOnInterface(
+            host,
+            bound,
+            this.runner,
+            this.timeoutMs,
+          );
+          resolved = boundResult.addresses;
+          resolutionSource = boundResult.source;
+        } else {
+          resolved = await resolveHostname(host);
+        }
       } catch (error) {
         return {
           ...base,
@@ -387,7 +444,7 @@ export class LinuxHttpsDestinationProbe {
           interface: bound,
           latencyMs: 0,
           code: 'DNS_NO_RESULTS',
-          detail: `hostname '${host}' resolved to no addresses`,
+          detail: `hostname '${host}' resolved to no addresses (via ${resolutionSource})`,
         };
       }
       probeAddresses = resolved;
