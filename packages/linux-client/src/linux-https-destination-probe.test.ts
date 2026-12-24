@@ -594,6 +594,7 @@ describe('interface-bound DNS resolution (#701)', () => {
     runner.run = async (file, args, options) => {
       if (file === 'curl' && args.includes('--doh-url')) {
         dohCalled = true;
+        runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
         return { stdout: '203.0.113.60', stderr: '', exitCode: 0, timedOut: false };
       }
       return originalRun(file, args, options);
