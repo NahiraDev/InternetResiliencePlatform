@@ -232,3 +232,42 @@ backup shrunk, backup stale, backup job not reporting.
   commit-signature policy).
 - Real Vercel concurrency, real provider latency, real Supabase PITR retention and a drill that restores
   actual production data remain owner actions, itemised in the runbook.
+
+## Re-verification after rebase onto `8d7b0b69`
+
+`main` advanced (PR #711) after the change set was first verified, so the branch was rebased and the whole
+evidence set was re-run on the rebased tree. The only file difference the rebase introduced in this change
+set is `.github/ACTIVE_WORK.md` (conflict resolution: #711's priority list kept, the #411 item replaced);
+`packages/linux-client/*` differences come from #711 itself, not from this branch.
+
+Environment: self-contained PostgreSQL 17.12, `ssl = on`, `ssl_min_protocol_version = TLSv1.2`,
+`password_encryption = scram-sha-256`, `max_connections = 40`, `pg_hba` limited to `local peer` plus
+`hostssl all all 127.0.0.1/32 scram-sha-256`.
+
+| Step | Result |
+| --- | --- |
+| `roles.sql` on a fresh database | exit 0; `irp_migrator` limit 4, `irp_runtime` limit 20, both non-superuser, passwords present |
+| `prisma migrate deploy` **as `irp_migrator`** | exit 0, 12/12 applied (proves the non-superuser migrator and trusted extensions) |
+| `runtime-grants.sql` as the migrator | exit 0; `36 tables / 35 runtime grants / migration_history_hidden=true` |
+| `verify.sql` | exit 0, five PASS assertions (`TLSv1.3`, least privilege, 12 migrations, 35 reachable tables, DDL denied) |
+| `verify.sql` negative (`expected_migration_count=13`) | `FAIL: 12 migration(s) applied but the repository declares 13` |
+| `roles.sql` negative (superuser migrator) | `refusing to provision …: it is a SUPERUSER role` |
+| `verify-migrations.sh` | `status ok` — empty 12/12 in 1474 ms, upgrade 11→12 in 1349 ms, drift exit 0, rollback ok, **equal schema digests** |
+| `verify-migrations.sh` negative (injected drift) | `status schema_drift`, `drift.exit_code 2`, non-zero exit |
+| `db-backup.sh` | exit 0; 98 822-byte archive, 214 TOC objects, 12 migrations, SHA-256 recorded; five metric series published to the textfile dir |
+| retention | with three stale files: `files_retained 3, files_deleted 1` — newest three kept, floor respected |
+| `db-restore-rehearsal.sh` | `{"status":"ok","tables_verified":36,"rows_verified":294,"migrations_verified":12,"extensions_recreated":2,"schema_digest_match":"true","grants":"applied_and_verified"}` |
+| rehearsal negatives | populated target → `refusing: target already has 36 tables`; same endpoint → `refusing: source and target are identical` |
+| `verify.sql` on the restored target | exit 0, five PASS assertions |
+| `db-preflight.mjs` | `status pass`, 18/18 checks, 0 failed, 35 tables, budget 6×3=18 ≤ 20 |
+| `db-preflight.mjs` negative (no CA) | `status fail`, `failed_checks ["ca_certificate_present","authenticated_connection"]`, no URL echoed |
+| readiness, migrated database | HTTP 200 `{'api': 'healthy', 'database': 'healthy'}`, `databaseLatencyMs 3` |
+| readiness, **unmigrated** database | HTTP 503 `database: degraded` (this is the fix; it previously returned 200) |
+| readiness, `CONNECT` revoked + backends terminated | HTTP 503 `database: degraded`, `irp_dependency_ready 0`, `irp_dependency_failures_total{category="authorization"} 1`, while `/health` and `/live` stayed 200 |
+| readiness, after re-grant | HTTP 200 healthy, same process, no restart |
+| load, two warm instances (`IRP_DB_POOL_MAX=3` each) | 2 × 4 000 requests at 64 concurrency: all HTTP 200, p50 61/72 ms, p95 152/177 ms, per-instance `total_peak 3`, **server-side peak exactly 6 = 2 × 3**, `waiting_peak 61` |
+| credential scan | 0 occurrences of the harness password in the API logs or in any evidence artifact |
+
+Suites re-run on the rebased tree with `CI=1` and a real PostgreSQL: `apps/api` **31 files / 304 tests
+passed**, `@irp/database` **26**, `@irp/telemetry` **26**, `pnpm ops:test` **17**, and the CI rehearsal
+simulation (roles → grants → seed → backup → restore with grants → `verify.sql`) exited 0 end to end.
