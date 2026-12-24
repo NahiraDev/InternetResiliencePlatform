@@ -515,3 +515,81 @@ describe('feed environment wiring', () => {
     expect(http.errors.join(' ')).toContain('must use https');
   });
 });
+
+describe('feed with a root-signed trust bundle', () => {
+  const root = makePublisher('root-1');
+  const publisher = makePublisher();
+  const rootKeys = [
+    { keyId: root.keyId, algorithm: 'ed25519' as const, publicKey: root.publicKeyPem },
+  ];
+  const bundleJson = (version: number, revokedKeyIds: string[]) => {
+    const payload = {
+      version,
+      issuedAt: new Date(Date.now() - 1000).toISOString(),
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      keys: [{ keyId: publisher.keyId, publicKey: publisher.derBase64 }],
+      revokedKeyIds,
+    };
+    return JSON.stringify({
+      schemaVersion: 1,
+      payload,
+      rootKeyId: root.keyId,
+      signature: signed(payload, root),
+    });
+  };
+
+  it('enrolls with a bundled key and removes the gateway once that key is revoked', async () => {
+    const path = tempEnrollmentPath();
+    let bundle = bundleJson(1, []);
+    const feed = feedJson([signOffer(offerCore(), publisher)]);
+    const ingester = new LinuxGatewayFeedIngester(path, {
+      url: 'https://feed.example.test/gateways.json',
+      trustBundle: { url: 'https://feed.example.test/trust.json', rootKeys },
+      defaultUnderlaySourceId: 'linux-host:eth0',
+      fetch: async (url) => (url.endsWith('trust.json') ? bundle : feed),
+    });
+
+    expect((await ingester.refresh()).enrolled).toBe(1);
+    bundle = bundleJson(2, [publisher.keyId]);
+    const result = await ingester.refresh();
+    expect(result).toMatchObject({ verified: 0, removed: 1 });
+    expect(existsSync(path)).toBe(false);
+
+    bundle = bundleJson(1, []);
+    await expect(ingester.refresh()).rejects.toThrow(/rollback/);
+  });
+
+  it('accepts exactly one trust method from the environment', () => {
+    const base = {
+      IRP_GATEWAY_SELECTION_ENABLED: '1',
+      IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:eth0',
+      IRP_GATEWAY_DESTINATION_HOST: '198.51.100.10',
+      IRP_GATEWAY_DESTINATION_PORT: '443',
+      IRP_GATEWAY_ENROLLMENT_FILE: tempEnrollmentPath(),
+      IRP_GATEWAY_FEED_URL: 'https://feed.example.test/gateways.json',
+    };
+    const bundleEnv = {
+      IRP_GATEWAY_TRUST_BUNDLE_URL: 'https://feed.example.test/trust.json',
+      IRP_GATEWAY_TRUST_ROOT_KEYS: `root-1=${root.derBase64}`,
+    };
+    const errors = (extra: Record<string, string>) =>
+      readLinuxNetworkingEnvironment({ ...base, ...extra }).errors.join(' ');
+
+    const core = offerCore();
+    writeFileSync(
+      base.IRP_GATEWAY_ENROLLMENT_FILE,
+      JSON.stringify({
+        schemaVersion: 1,
+        gateways: [{ ...core, underlaySourceId: 'linux-host:eth0', trusted: false }],
+      }),
+    );
+
+    expect(errors(bundleEnv)).toBe('');
+    expect(
+      errors({ ...bundleEnv, IRP_GATEWAY_FEED_TRUSTED_KEYS: `p=${publisher.derBase64}` }),
+    ).toContain('not both');
+    expect(errors({ IRP_GATEWAY_TRUST_ROOT_KEYS: `root-1=${root.derBase64}` })).toContain(
+      'set together',
+    );
+  });
+});

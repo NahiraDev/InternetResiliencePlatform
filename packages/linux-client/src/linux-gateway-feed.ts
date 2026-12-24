@@ -58,6 +58,7 @@ import {
   INTERFACE_NAME_PATTERN,
   WIREGUARD_KEY_PATTERN,
 } from './linux-wireguard.js';
+import { acceptGatewayTrustBundle } from './linux-gateway-trust.js';
 
 /**
  * Select the real host interface for newly enrolled gateway underlays.
@@ -119,7 +120,12 @@ export type GatewayFeedFetcher = (url: string) => Promise<string>;
 export interface GatewayFeedConfig {
   readonly url: string;
   /** Operator-pinned publisher keys (Ed25519). Offers signed by other keys are rejected. */
-  readonly trustedKeys: readonly GatewaySecurityKey[];
+  readonly trustedKeys?: readonly GatewaySecurityKey[];
+  /** Alternative to `trustedKeys`: publisher keys come from a root-signed bundle. */
+  readonly trustBundle?: {
+    readonly url: string;
+    readonly rootKeys: readonly GatewaySecurityKey[];
+  };
   /** Local underlay source assigned to newly enrolled gateways. */
   readonly defaultUnderlaySourceId?: string;
   /** Minimum seconds between refreshes (default 900). */
@@ -412,8 +418,22 @@ export class LinuxGatewayFeedIngester {
     }
   }
 
+  private async publisherKeys(fetch: GatewayFeedFetcher): Promise<readonly GatewaySecurityKey[]> {
+    const { trustedKeys, trustBundle } = this.config;
+    if ((trustedKeys === undefined) === (trustBundle === undefined))
+      throw new Error('gateway feed needs exactly one of trustedKeys or trustBundle');
+    if (!trustBundle) return trustedKeys ?? [];
+    return acceptGatewayTrustBundle(
+      await fetch(trustBundle.url),
+      trustBundle.rootKeys,
+      `${this.enrollmentPath}.trust-state.json`,
+      (this.deps.now ?? (() => new Date()))(),
+    );
+  }
+
   async refresh(): Promise<GatewayFeedRefreshResult> {
     const fetchFeed = this.config.fetch ?? defaultFetcher;
+    const publisherKeys = await this.publisherKeys(fetchFeed);
     const content = await fetchFeed(this.config.url);
     let document: unknown;
     try {
@@ -423,7 +443,7 @@ export class LinuxGatewayFeedIngester {
     }
     const offers = parseGatewayFeedDocument(document);
     const now = this.deps.now ?? (() => new Date());
-    const verifier = new GatewaySecurityVerifier(this.config.trustedKeys, {
+    const verifier = new GatewaySecurityVerifier(publisherKeys, {
       requireArtifactAttestation: true,
       maxAttestationAgeMs: 31 * 24 * 60 * 60 * 1000,
     });

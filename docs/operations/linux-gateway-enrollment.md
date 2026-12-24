@@ -149,3 +149,43 @@ IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID=linux-host:<uplink-interface>
 - Evidence level: namespace tests with two real WireGuard peer namespaces
   (`gateway-two-gateways.integration.test.ts`, required in CI). Physical
   multi-gateway hardware/provider evidence is still open (#323/#463).
+
+## Publisher trust bundle
+
+Instead of pinning publisher keys on every host (`IRP_GATEWAY_FEED_TRUSTED_KEYS`), pin a root
+key and publish a signed bundle that lists the publisher keys:
+
+```bash
+IRP_GATEWAY_TRUST_BUNDLE_URL=https://feed.example.org/trust-bundle.json
+IRP_GATEWAY_TRUST_ROOT_KEYS=root-1=<base64-der-spki-root-public-key>
+```
+
+Set one method, not both. Create keys and bundles after `pnpm build`:
+
+```bash
+node scripts/gateway-trust.mjs keygen root.pem        # keep offline
+node scripts/gateway-trust.mjs keygen publisher.pem
+node scripts/gateway-trust.mjs sign root.pem root-1 payload.json > trust-bundle.json
+```
+
+`payload.json`:
+
+```json
+{
+  "version": 1,
+  "issuedAt": "2027-01-01T00:00:00Z",
+  "expiresAt": "2027-03-01T00:00:00Z",
+  "keys": [{ "keyId": "publisher-1", "publicKey": "<base64-der-spki>" }],
+  "revokedKeyIds": []
+}
+```
+
+- Rotate by listing the old and new key, then removing the old one in a higher version.
+- Revoke by adding the key to `revokedKeyIds` in a higher version. Offers it signed are removed
+  on the next successful refresh.
+- A bundle may live at most 90 days. Older versions, and changed content under the same version,
+  are rejected. The accepted version is kept in `<enrollment file>.trust-state.json`.
+- A rejected or unreachable bundle stops the feed refresh and leaves existing enrollment as it is.
+  Expiry therefore does not remove gateways already enrolled.
+- No root key ships with IRP. Whoever distributes it has to create, guard and publish one.
+

@@ -801,6 +801,7 @@ export * from './linux-uplink-failover-ipv6.js';
 export * from './linux-gateway-selection.js';
 export * from './linux-gateway-enrollment.js';
 export * from './linux-gateway-feed.js';
+export * from './linux-gateway-trust.js';
 export * from './linux-host-detection.js';
 export * from './linux-entitlement.js';
 

@@ -120,6 +120,8 @@ export interface LinuxGatewaySelectionEnvironment {
   readonly IRP_GATEWAY_ENROLLMENT_FILE?: string;
   readonly IRP_GATEWAY_FEED_URL?: string;
   readonly IRP_GATEWAY_FEED_TRUSTED_KEYS?: string;
+  readonly IRP_GATEWAY_TRUST_BUNDLE_URL?: string;
+  readonly IRP_GATEWAY_TRUST_ROOT_KEYS?: string;
   readonly IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?: string;
   readonly IRP_GATEWAY_FEED_REFRESH_SECONDS?: string;
 }
@@ -360,10 +362,20 @@ export function readLinuxGatewaySelectionEnvironment(
     }
     if (feedParsed.protocol !== 'https:') throw new Error('IRP_GATEWAY_FEED_URL must use https');
     const trustedKeysRaw = env.IRP_GATEWAY_FEED_TRUSTED_KEYS?.trim() || undefined;
-    if (trustedKeysRaw === undefined)
+    const bundleUrl = env.IRP_GATEWAY_TRUST_BUNDLE_URL?.trim() || undefined;
+    const rootKeysRaw = env.IRP_GATEWAY_TRUST_ROOT_KEYS?.trim() || undefined;
+    if ((bundleUrl === undefined) !== (rootKeysRaw === undefined))
       throw new Error(
-        'IRP_GATEWAY_FEED_TRUSTED_KEYS is required with IRP_GATEWAY_FEED_URL (operator-pinned publisher keys, keyId=base64-der-spki)',
+        'IRP_GATEWAY_TRUST_BUNDLE_URL and IRP_GATEWAY_TRUST_ROOT_KEYS must be set together',
       );
+    if (trustedKeysRaw === undefined && bundleUrl === undefined)
+      throw new Error(
+        'IRP_GATEWAY_FEED_TRUSTED_KEYS is required with IRP_GATEWAY_FEED_URL (keyId=base64-der-spki), unless a trust bundle is set (IRP_GATEWAY_TRUST_BUNDLE_URL + IRP_GATEWAY_TRUST_ROOT_KEYS)',
+      );
+    if (trustedKeysRaw !== undefined && bundleUrl !== undefined)
+      throw new Error('set either IRP_GATEWAY_FEED_TRUSTED_KEYS or a trust bundle, not both');
+    if (bundleUrl !== undefined && !/^https:\/\/[^\s]+$/.test(bundleUrl))
+      throw new Error('IRP_GATEWAY_TRUST_BUNDLE_URL must use https');
     const refreshSeconds = positiveInteger(
       'IRP_GATEWAY_FEED_REFRESH_SECONDS',
       env.IRP_GATEWAY_FEED_REFRESH_SECONDS,
@@ -371,7 +383,12 @@ export function readLinuxGatewaySelectionEnvironment(
     );
     gatewayFeed = {
       url: feedUrl,
-      trustedKeys: parseGatewayFeedTrustedKeys(trustedKeysRaw),
+      ...(trustedKeysRaw !== undefined
+        ? { trustedKeys: parseGatewayFeedTrustedKeys(trustedKeysRaw) }
+        : {}),
+      ...(bundleUrl !== undefined && rootKeysRaw !== undefined
+        ? { trustBundle: { url: bundleUrl, rootKeys: parseGatewayFeedTrustedKeys(rootKeysRaw) } }
+        : {}),
       ...(env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?.trim()
         ? { defaultUnderlaySourceId: env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID.trim() }
         : {}),
