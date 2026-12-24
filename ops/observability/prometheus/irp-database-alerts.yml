@@ -25,10 +25,15 @@ groups:
           description: 'GET /api/v1/ready reports database: degraded (HTTP 503). Check Supabase status, the irp_runtime transaction-pooler connection and Vercel runtime logs. Credentials are never emitted in metrics or logs.'
 
       - alert: IRPProductionDatabaseReadinessSlow
+        # Group by (le, instance, job) as well as le: histogram_quantile() consumes the le label, and any
+        # label dropped by the aggregation is lost from the alert, which would make routing impossible and
+        # blend every API instance into one p95.
         expr: >-
           histogram_quantile(
             0.95,
-            sum(rate(irp_dependency_latency_ms_bucket{dependency="postgresql",operation="readiness",status="success"}[5m])) by (le)
+            sum by (le, job, instance) (
+              rate(irp_dependency_latency_ms_bucket{dependency="postgresql",operation="readiness",status="success"}[5m])
+            )
           ) > 2000
         for: 5m
         labels:
@@ -39,9 +44,12 @@ groups:
           description: 'The 95th percentile PostgreSQL readiness latency exceeded 2 seconds for 5 minutes. Check connection pool pressure, statement timeouts and Supabase status.'
 
       - alert: IRPProductionDatabasePoolSaturated
+        # ignoring(state): the two gauges do not share a label set (only the connection series carries
+        # state), so a bare 1-to-1 division matches nothing and the alert can never fire. ignoring(state)
+        # matches on dependency/job/instance and the result keeps those labels (state is excluded).
         expr: >-
           irp_dependency_pool_connections{dependency="postgresql",state="total"}
-          /
+          / ignoring(state)
           clamp_min(irp_dependency_pool_max{dependency="postgresql"}, 1)
           >= 0.8
         for: 5m

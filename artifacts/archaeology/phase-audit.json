@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "fb37186f40d39c5eaa0a9a912e3390caa263dddc4c3955d3e864e260e66bf676",
+  "generatedAt": "d8ccd62773fd406821273dc4c3eb620468faf4e171def3c6130a213cb4573d55",
   "phases": [
     {
       "file": "docs/phases/README.md",
@@ -1044,9 +1044,7 @@
       "claimsImplementation": true,
       "citesEvidence": true,
       "hasTestEvidence": false,
-      "pinnedShas": [
-        "a2facc37a6f8607554971d69b0cb89baf88b4cbb"
-      ],
+      "pinnedShas": [],
       "stalePins": [],
       "evidenceClass": "claim-with-citation"
     },
@@ -1579,6 +1577,10 @@
       "citesEvidence": true,
       "hasTestEvidence": false,
       "pinnedShas": [
+        "74191f8364ce992b3687d10904d7614eabbcc508",
+        "74191f8364ce992b3687d10904d7614eabbcc508",
+        "e9422a39b1b884345b62045089bd0475816dfc21",
+        "e9422a39b1b884345b62045089bd0475816dfc21",
         "9070e87eac9b4dc779f68ad0730b6076c5eb1bb3",
         "4a8253230ca468d7b8e306676003c94e26bf3f30",
         "8b381a92d512f723b13aa2a091f99720c5731d9a",
@@ -1589,6 +1591,10 @@
       ],
       "stalePins": [],
       "behindHead": [
+        "74191f8364ce992b3687d10904d7614eabbcc508",
+        "74191f8364ce992b3687d10904d7614eabbcc508",
+        "e9422a39b1b884345b62045089bd0475816dfc21",
+        "e9422a39b1b884345b62045089bd0475816dfc21",
         "9070e87eac9b4dc779f68ad0730b6076c5eb1bb3",
         "4a8253230ca468d7b8e306676003c94e26bf3f30",
         "8b381a92d512f723b13aa2a091f99720c5731d9a",
@@ -1608,11 +1614,17 @@
       "citesEvidence": true,
       "hasTestEvidence": false,
       "pinnedShas": [
-        "4a8253230ca468d7b8e306676003c94e26bf3f30"
+        "00b299b4516e2d809f8878453ff895566474f068",
+        "9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c",
+        "00b299b4516e2d809f8878453ff895566474f068",
+        "9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c"
       ],
       "stalePins": [],
       "behindHead": [
-        "4a8253230ca468d7b8e306676003c94e26bf3f30"
+        "00b299b4516e2d809f8878453ff895566474f068",
+        "9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c",
+        "00b299b4516e2d809f8878453ff895566474f068",
+        "9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c"
       ],
       "evidenceClass": "behind-head"
     }
@@ -1710,6 +1722,10 @@
       {
         "file": "PROJECT_STATE.md",
         "behindHead": [
+          "74191f8364ce992b3687d10904d7614eabbcc508",
+          "74191f8364ce992b3687d10904d7614eabbcc508",
+          "e9422a39b1b884345b62045089bd0475816dfc21",
+          "e9422a39b1b884345b62045089bd0475816dfc21",
           "9070e87eac9b4dc779f68ad0730b6076c5eb1bb3",
           "4a8253230ca468d7b8e306676003c94e26bf3f30",
           "8b381a92d512f723b13aa2a091f99720c5731d9a",
@@ -1722,7 +1738,10 @@
       {
         "file": ".github/ACTIVE_WORK.md",
         "behindHead": [
-          "4a8253230ca468d7b8e306676003c94e26bf3f30"
+          "00b299b4516e2d809f8878453ff895566474f068",
+          "9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c",
+          "00b299b4516e2d809f8878453ff895566474f068",
+          "9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c"
         ]
       }
     ]

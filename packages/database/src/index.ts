@@ -14,6 +14,9 @@ const taggedQuery = (strings: TemplateStringsArray, values: readonly unknown[]) 
   values,
 });
 
+/** Exported for the readiness contract test only; production code reaches it through createPrismaClient. */
+export const createMemoryDatabaseClientForTest = (): DatabaseClient => createMemoryDatabaseClient();
+
 const createMemoryDatabaseClient = (): DatabaseClient => ({
   async $queryRaw(): Promise<unknown> {
     return [{ ok: 1 }];
@@ -229,6 +232,65 @@ export const checkDatabaseHealth = async (
   const started = performance.now();
   await client.$queryRaw`SELECT 1`;
   return { ok: true, latencyMs: Math.round(performance.now() - started) };
+};
+
+/**
+ * Tables whose absence means the deployed schema is not the schema this API serves (issue #411). Kept to
+ * one table per durable subsystem: identity, remote clients, device plane, intents, subscriptions. A
+ * database that answers `SELECT 1` but is missing these is unreachable-but-empty, i.e. a migration that
+ * never ran, which must never be reported as production ready. Order is stable so evidence is diffable.
+ */
+export const REQUIRED_SCHEMA_TABLES = [
+  'User',
+  'Session',
+  'RemoteClientCredential',
+  'DeviceCommand',
+  'DeviceTelemetry',
+  'DevicePolicy',
+  'NetworkIntentRecord',
+  'SubscriptionPlan',
+] as const;
+
+/** Thrown by readiness when the database answers but the versioned schema is not deployed. */
+export class DatabaseNotMigratedError extends Error {
+  readonly code = 'DATABASE_NOT_MIGRATED';
+  readonly missingTables: readonly string[];
+  constructor(missingTables: readonly string[]) {
+    super(
+      `database is reachable but the schema is not deployed; missing table(s): ${[...missingTables].join(', ')}`,
+    );
+    this.name = 'DatabaseNotMigratedError';
+    this.missingTables = [...missingTables];
+  }
+}
+
+export interface DatabaseReadiness extends DatabaseHealth {
+  missingTables: string[];
+}
+
+/**
+ * Readiness probe: an authenticated round trip PLUS proof that the versioned schema is present.
+ *
+ * `checkDatabaseHealth` alone only shows that the credential, TLS path and server are alive, so an
+ * unmigrated or freshly provisioned database reported `database: healthy` (issue #411). The table names
+ * arrive as a bound `text[]` parameter and are matched through `quote_ident`, never interpolated into SQL.
+ * A client that cannot answer the catalog probe (the development in-memory double) is treated as ready,
+ * because that client is unreachable in production and staging (`createPrismaClient` throws there).
+ */
+export const checkDatabaseReady = async (
+  client: Pick<DatabaseClient, '$queryRaw'>,
+  tables: readonly string[] = REQUIRED_SCHEMA_TABLES,
+): Promise<DatabaseReadiness> => {
+  const started = performance.now();
+  await client.$queryRaw`SELECT 1`;
+  const rows = (await client.$queryRaw`SELECT coalesce(array_agg(t), '{}'::text[]) AS missing
+    FROM unnest(${[...tables]}::text[]) AS t
+    WHERE to_regclass('public.' || quote_ident(t)) IS NULL`) as { missing?: string[] | null }[];
+  const missing = rows?.[0]?.missing;
+  const latencyMs = Math.round(performance.now() - started);
+  if (missing === undefined || missing === null) return { ok: true, latencyMs, missingTables: [] };
+  if (missing.length > 0) throw new DatabaseNotMigratedError(missing);
+  return { ok: true, latencyMs, missingTables: [] };
 };
 
 export interface IntentRecordRow {

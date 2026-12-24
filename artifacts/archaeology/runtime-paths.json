@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "fb37186f40d39c5eaa0a9a912e3390caa263dddc4c3955d3e864e260e66bf676",
+  "generatedAt": "d8ccd62773fd406821273dc4c3eb620468faf4e171def3c6130a213cb4573d55",
   "traces": [
     {
       "entrypoint": "apps/daemon/src/index.ts",
