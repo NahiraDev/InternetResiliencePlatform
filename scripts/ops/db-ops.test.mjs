@@ -50,7 +50,9 @@ describe('issue #411 database operation scripts never disclose credentials', () 
   it('db-preflight.mjs reports the CA parse failure without echoing the PEM', () => {
     const result = run('db-preflight.mjs', [], {
       DATABASE_URL: `postgresql://irp_runtime:${CANARY}@127.0.0.1:1/irp?sslmode=verify-full`,
-      DATABASE_CA_CERT: `-----BEGIN CERTIFICATE-----\n${CANARY}-pem\n-----END CERTIFICATE-----`,
+      // Deliberately malformed CA text with no PEM framing: certificate material must never be copied
+      // into the repository, and the check under test is that the value is never echoed back.
+      DATABASE_CA_CERT: `not-a-ca-${CANARY}`,
       IRP_PREFLIGHT_ALLOW_LOOPBACK: '1',
     });
     expect(leaked(result)).toBe(false);
@@ -118,6 +120,15 @@ describe('issue #411 SQL and shell assets contain no committed secrets', () => {
     expect(text).toMatch(/\\set ON_ERROR_STOP on/);
     // every statement that could carry a secret is a variable or a format placeholder
     expect(text).toMatch(/PASSWORD %L/);
+  });
+
+  it('roles.sql refuses to provision a superuser migrator', () => {
+    // Regression guard: the original default pointed the migrator at the provider's administrative
+    // account, which would rotate a superuser password and defeat least privilege.
+    const text = readFileSync(join(repo, 'infra/postgres/roles.sql'), 'utf8');
+    expect(text).toContain('it is a SUPERUSER role');
+    expect(text).toMatch(/rolsuper/);
+    expect(text).not.toMatch(/\\set irp_migrator_role postgres\b/);
   });
 
   it('verify.sql is read-only and reports no credential-bearing columns', () => {

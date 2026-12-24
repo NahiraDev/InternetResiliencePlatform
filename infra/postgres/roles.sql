@@ -20,12 +20,18 @@
 
 \set ON_ERROR_STOP on
 
--- Optional overrides; the defaults match docs/guides/production-database.md. Timeouts are plain interval
--- values, for example -v irp_runtime_statement_timeout=20s.
+-- Optional overrides. Timeouts are plain interval values, for example
+-- -v irp_runtime_statement_timeout=20s.
+--
+-- irp_migrator_role must be a DEDICATED non-superuser role. The provider's own administrative role
+-- (Supabase `postgres`, `supabase_admin`) must not be used as the migrator: rotating its password or
+-- capping its connections breaks the managed control plane, and granting the application schema access
+-- through a superuser defeats the point of least privilege.
 \if :{?irp_migrator_role}
 \else
-  \set irp_migrator_role postgres
+  \set irp_migrator_role irp_migrator
 \endif
+SELECT set_config('irp.migrator_role', :'irp_migrator_role', false) \gset _
 \if :{?irp_runtime_connection_limit}
 \else
   \set irp_runtime_connection_limit 20
@@ -53,6 +59,21 @@
   DO $$ BEGIN RAISE EXCEPTION 'irp_runtime_password is not set; pass -v irp_runtime_password="$SECRET"'; END $$;
 \endif
 
+-- 0. Guard: never mutate a superuser role. On Supabase the administrative accounts (`postgres`,
+--    `supabase_admin`) are superusers, so this also refuses the roles an operator might be tempted to pass.
+DO $$
+DECLARE rec record;
+BEGIN
+  SELECT * INTO rec FROM pg_roles WHERE rolname = current_setting('irp.migrator_role', true);
+  IF rec IS NULL THEN
+    NULL; -- created below
+  ELSIF rec.rolsuper THEN
+    RAISE EXCEPTION 'refusing to provision %: it is a SUPERUSER role. Create a dedicated non-superuser migrator (see infra/postgres/README.md).', current_setting('irp.migrator_role', true);
+  ELSIF rec.rolname IN ('postgres','supabase_admin','supabase_auth_admin','supabase_storage_admin') THEN
+    RAISE EXCEPTION 'refusing to mutate the provider administrative role %', rec.rolname;
+  END IF;
+END $$;
+
 -- 1. Create the roles once. CREATE ROLE has no IF NOT EXISTS, so gate it on the catalog.
 SELECT format('CREATE ROLE %I LOGIN PASSWORD %L CONNECTION LIMIT %s',
               :'irp_migrator_role', :'irp_migrator_password', :irp_migrator_connection_limit)
@@ -63,8 +84,9 @@ SELECT format('CREATE ROLE irp_runtime LOGIN PASSWORD %L CONNECTION LIMIT %s',
  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'irp_runtime') \gexec
 
 -- 2. Re-assert the properties on every apply (rotation + privilege floor).
-SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L CONNECTION LIMIT %s',
+SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L CONNECTION LIMIT %s NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
               :'irp_migrator_role', :'irp_migrator_password', :irp_migrator_connection_limit) \gexec
+SELECT format('ALTER ROLE %I SET statement_timeout = %L', :'irp_migrator_role', :'irp_runtime_statement_timeout') \gexec
 
 ALTER ROLE irp_runtime WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 ALTER ROLE irp_runtime WITH CONNECTION LIMIT :irp_runtime_connection_limit;

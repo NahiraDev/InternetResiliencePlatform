@@ -55,6 +55,24 @@ Negative controls for `verify.sql`, each exiting non-zero:
 | table with RLS enabled and no `irp_runtime` policy/grant | `FAIL: 1 table(s) unreachable … and 1 table(s) with RLS but no runtime policy` (exit 3) |
 | `GRANT CREATE ON SCHEMA public TO irp_runtime` | `FAIL: irp_runtime was able to execute DDL` (exit 3) |
 | TLS-disabled connection attempt | refused by the server: `no pg_hba.conf entry … no encryption` |
+| migrator variable pointed at a superuser role | `refusing to provision …: it is a SUPERUSER role` (exit 3) |
+| migrator variable pointed at `postgres` | same refusal (exit 3) — protects the provider control plane |
+| `roles.sql` re-applied with the intended roles | exit 0, idempotent, passwords rotated in place |
+
+End-to-end provisioning of a fresh environment, run exactly as the runbook documents it (2026-12-24):
+create database owned by `irp_migrator` → `roles.sql` with the non-superuser migrator → `prisma migrate
+deploy` **as `irp_migrator`** → `runtime-grants.sql` as the migrator → `verify.sql` as the admin.
+
+```text
+All migrations have been successfully applied.            (non-superuser migrator, 12 migrations)
+public_tables=36 | runtime_select_grants=35 | migration_history_hidden=true
+verify.sql: exit 0, five PASS assertions
+db-preflight: {"status":"pass","failed_checks":[],"tables_probed":35,"role_connection_limit":20}
+```
+
+This matters because the repository had never demonstrated that a dedicated migrator role — rather than a
+superuser — can own this schema; the trusted-extension behaviour (`citext`, `uuid-ossp`) is what makes it
+possible, and it is now shown rather than assumed.
 
 Role-level behavioural checks as `irp_runtime`:
 

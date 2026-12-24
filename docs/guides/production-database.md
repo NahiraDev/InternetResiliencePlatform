@@ -440,7 +440,7 @@ The role model the API expects:
 
 | Role | Purpose | Limits |
 | --- | --- | --- |
-| `irp_migrator` | owns the schema, runs `prisma migrate deploy` | `CONNECTION LIMIT 4`, never used by the API |
+| `irp_migrator` | owns the schema, runs `prisma migrate deploy` | non-superuser, `CONNECTION LIMIT 4`, never used by the API |
 | `irp_runtime` | the only role the API connects as | `CONNECTION LIMIT 20`, DML only, no DDL, no `_prisma_migrations`, role-level `statement_timeout=15s`, `idle_in_transaction_session_timeout=60s`, `lock_timeout=5s`, `application_name=irp-api`, TLS-only `pg_hba` |
 
 Verification on 2026-12-24 against a fresh provisioning (`psql "$URL" -v expected_migration_count=12 -f infra/postgres/verify.sql`, exit 0):
@@ -458,6 +458,18 @@ Negative controls proving the gate bites (each exited non-zero): an inflated `ex
 a table with RLS enabled but no `irp_runtime` policy, and `GRANT CREATE ON SCHEMA public TO irp_runtime`.
 As `irp_runtime` itself: application reads succeed, `SELECT … FROM "_prisma_migrations"` returns
 `permission denied`, `CREATE TABLE` is denied, and a non-TLS connection is refused by the server.
+
+`roles.sql` refuses to mutate a superuser, which is what stops it from rotating a provider admin account
+(`postgres`, `supabase_admin`) on Supabase and locking the operator out of their own control plane. Two
+negative controls confirmed the refusal and a non-zero exit; a re-apply with the intended non-superuser
+`irp_migrator` is a no-op that rotates credentials in place.
+
+The complete sequence was then exercised on a fresh empty database exactly as documented, including the
+part that used to be an assumption: `prisma migrate deploy` run **as `irp_migrator`** applied all 12
+migrations (the trusted-extension path works for a non-superuser holding `CREATE` on schema `public`),
+`runtime-grants.sql` produced `36 tables / 35 runtime grants / migration history hidden`, and
+`verify.sql` exited 0. `db-preflight.mjs` against that environment reported `status: pass` with 0 failed
+checks and 35 reachable tables.
 
 **Open provisioning question.** The repository's migrations enable RLS only on `DeviceCommand`,
 `DeviceTelemetry` and `DevicePolicy`, so a fresh replay leaves 32 of 35 application tables without RLS.
