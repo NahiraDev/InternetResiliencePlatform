@@ -76,7 +76,7 @@ import {
   type Principal,
 } from '@irp/auth';
 import { InMemoryEventBus } from '@irp/events';
-import { checkDatabaseHealth, createPrismaClient, createSqlClient, createSqlDatabaseClient } from '@irp/database';
+import { checkDatabaseReady, createPrismaClient, createSqlClient, createSqlDatabaseClient } from '@irp/database';
 import { PostgresHistoricalMeasurementStore } from '@irp/historical-analysis';
 import { AuthService } from './identity/auth-service.js';
 import { resolveEmailSender, resolvePublicBaseUrl, type EmailSender } from './identity/mailer.js';
@@ -475,7 +475,7 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
     let dbLatencyMs: number | undefined;
     try {
       const health = await observeDependency('postgresql', 'readiness', () =>
-        (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
+        (async () => { await repos.ping(); return checkDatabaseReady(db); })(),
       );
       dbLatencyMs = health.latencyMs;
       setDependencyReady('postgresql', true);
@@ -769,7 +769,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     let dbLatencyMs: number | undefined;
     try {
       const health = await observeDependency('postgresql', 'readiness', () =>
-        (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
+        (async () => { await repos.ping(); return checkDatabaseReady(db); })(),
       );
       dbLatencyMs = health.latencyMs;
       setDependencyReady('postgresql', true);

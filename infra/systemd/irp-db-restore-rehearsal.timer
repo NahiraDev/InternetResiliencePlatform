@@ -1,0 +1,14 @@
+[Unit]
+Description=Weekly IRP PostgreSQL restore rehearsal (issue #411)
+Documentation=file:infra/postgres/README.md
+Requires=irp-db-restore-rehearsal.service
+
+[Timer]
+Unit=irp-db-restore-rehearsal.service
+# Saturday 04:40 UTC, after the Saturday 03:00 provider snapshot and well before business hours.
+OnCalendar=Sat *-*-* 04:40:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
