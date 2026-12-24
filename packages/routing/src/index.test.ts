@@ -3,12 +3,17 @@ import { KernelRuntime, createContract } from '@irp/kernel';
 import {
   RoutingEngine,
   StaticRouteDiscoveryProvider,
+  applicationProxyDestinationBlocked,
+  applicationProxyEndpoint,
+  isApplicationScopedProxyPath,
+  isPrivateOrLocalDestination,
   longestPrefix,
   normalizeRoute,
   parseDestination,
   routeMatchesDestination,
   type DiscoveredRoute,
   type RoutePlan,
+  type RoutingDestination,
 } from './index.js';
 
 const route = (
