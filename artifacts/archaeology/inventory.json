@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "fb37186f40d39c5eaa0a9a912e3390caa263dddc4c3955d3e864e260e66bf676",
+  "generatedAt": "7fb58ae07e21f3f7d8dc83011f332ec98bfdf286bd4c97893adb09e525f3da16",
   "packages": [
     {
       "group": "apps",
@@ -42,8 +42,8 @@
         "prom-client",
         "zod"
       ],
-      "sourceFiles": 67,
-      "testFiles": 30,
+      "sourceFiles": 68,
+      "testFiles": 31,
       "hasTests": true
     },
     {
@@ -221,8 +221,8 @@
         "@prisma/client",
         "pg"
       ],
-      "sourceFiles": 6,
-      "testFiles": 3,
+      "sourceFiles": 7,
+      "testFiles": 4,
       "hasTests": true
     },
     {
@@ -365,8 +365,8 @@
         "@irp/telemetry",
         "@irp/tunnel"
       ],
-      "sourceFiles": 79,
-      "testFiles": 39,
+      "sourceFiles": 81,
+      "testFiles": 40,
       "hasTests": true
     },
     {
@@ -814,8 +814,8 @@
         "@irp/shared",
         "@irp/telemetry"
       ],
-      "sourceFiles": 12,
-      "testFiles": 6,
+      "sourceFiles": 14,
+      "testFiles": 7,
       "hasTests": true
     },
     {
@@ -912,7 +912,7 @@
     "nativeClients": 2,
     "packagesWithoutTests": 0,
     "workflows": 16,
-    "docs": 253,
+    "docs": 254,
     "phaseDocs": 115
   },
   "infrastructure": {
@@ -960,6 +960,9 @@
       "scripts/integration-graph.mjs",
       "scripts/ios-simulator.test.mjs",
       "scripts/operational-diagnostics.mjs",
+      "scripts/ops/db-connection-load-test.mjs",
+      "scripts/ops/db-ops.test.mjs",
+      "scripts/ops/db-preflight.mjs",
       "scripts/package-linux-bundle.mjs",
       "scripts/package-linux-bundle.test.mjs",
       "scripts/phase69-readiness.mjs",
@@ -994,7 +997,10 @@
       "ops/observability/grafana/provisioning/dashboards/dashboards.yml",
       "ops/observability/grafana/provisioning/datasources/datasources.yml",
       "ops/observability/prometheus/irp-database-alerts.yml",
+      "ops/observability/prometheus/irp-database-backup-alerts.yml",
       "ops/observability/prometheus/prometheus.yml",
+      "ops/observability/prometheus/tests/irp-database-alerts.test.yml",
+      "ops/observability/prometheus/tests/irp-database-backup-alerts.test.yml",
       "ops/observability/tempo/tempo.yml",
       "ops/release/full-system-assurance.json",
       "ops/release/integration-baseline.json",
@@ -1076,6 +1082,7 @@
       "docs/audits/control-plane-execution-baseline-2026-09-03.md",
       "docs/audits/documentation-audit-2026-08-23.md",
       "docs/audits/documentation-quality-standard.md",
+      "docs/audits/evidence/2026-12-24-issue-411-db-verification.md",
       "docs/audits/evidence/phase-1-38-acceptance-evidence.md",
       "docs/audits/finalization-baseline-2026-10-12.md",
       "docs/audits/full-system-architecture-reconstruction.md",
