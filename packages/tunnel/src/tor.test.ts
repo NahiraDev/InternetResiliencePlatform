@@ -430,7 +430,7 @@ describe('TorProvider managed torrc and launch', () => {
     expect(torrc).toContain('ClientOnly 1');
     expect(torrc).toContain('UseBridges 1');
     expect(torrc).toContain(
-      `ClientTransportPlugin /usr/bin/snowflake-client -url ${DEFAULT_SNOWFLAKE_BROKER_URL}`,
+      `ClientTransportPlugin snowflake exec /usr/bin/snowflake-client -url ${DEFAULT_SNOWFLAKE_BROKER_URL}`,
     );
     expect(torrc).toContain('Bridge snowflake 192.0.2.3:1 2B280B23E1107BB62ABFC40DDCC8824814F80A72');
     expect(torrc).toContain(`url=${DEFAULT_SNOWFLAKE_BROKER_URL}`);

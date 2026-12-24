@@ -1364,6 +1364,8 @@ export class TorProvider implements TunnelProvider {
     ];
     if (this.options.transport === 'snowflake') {
       const pluginArgs = [
+        'snowflake',
+        'exec',
         this.transportExecutable,
         '-url',
         this.snowflakeBrokerUrl,
