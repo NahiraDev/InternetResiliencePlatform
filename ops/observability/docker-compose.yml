@@ -29,11 +29,24 @@ services:
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/irp-database-alerts.yml:/etc/prometheus/irp-database-alerts.yml:ro
+      - ./prometheus/irp-database-backup-alerts.yml:/etc/prometheus/irp-database-backup-alerts.yml:ro
       - prometheus-data:/prometheus
     ports:
       - '9090:9090'
     depends_on:
       - lab
+    restart: 'no'
+
+  # Receives the batch-job results that Prometheus cannot scrape from a serverless API: backup age,
+  # backup size and the last verified restore drill (issue #411). Pushed by scripts/ops/db-backup.sh and
+  # scripts/ops/db-restore-rehearsal.sh via BACKUP_PUSHGATEWAY_URL.
+  pushgateway:
+    image: prom/pushgateway:v1.11.2
+    command: ['--persistence.file=/data/irp-batch-metrics', '--persistence.interval=5m']
+    volumes:
+      - pushgateway-data:/data
+    ports:
+      - '9091:9091'
     restart: 'no'
 
   tempo:
@@ -82,4 +95,5 @@ services:
 volumes:
   grafana-data:
   prometheus-data:
+  pushgateway-data:
   tempo-data:
