@@ -1,35 +1,26 @@
 # Active Work
 
-## Live repository status — 2026-12-23
+## Live repository status — 2026-12-24
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
-- **Main baseline:** `74191f8364ce992b3687d10904d7614eabbcc508` (includes PRs #707–#709). Re-read live main before every implementation slice.
-- **Open PRs:** none at latest live query. PRs #708 and #709 are merged; PR #700 and #707 are also merged.
+- **Main baseline:** `00b299b4516e2d809f8878453ff895566474f068` (merge of PR #710). Re-read live main before every implementation slice.
+- **Open PRs:** #711 (interface-bound DoH recovery for destination DNS, #701). Head `9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c`.
 - **Product status:** prerelease / developer-preview; not production-certified.
 - **North star:** after installation and required one-time OS authorization, the user turns on ordinary Wi-Fi/Ethernet. IRP autonomously discovers available links and authorized international capacity, evaluates destination-specific paths, establishes and verifies the best path, and recovers without asking the user to configure a separate VPN/proxy, rent/manage a VPS, select a country/gateway, or manually edit DNS/routes/tunnels.
 - **Subsystems retained:** Direct Mode, routing, DNS, tunnels, gateways, capacity acquisition, multi-uplink, intelligence, security, policy, transactions, verification, failover, recovery, telemetry, federation, simulation and learning remain integrated under the single canonical `@irp/resilience-runtime`. Do not delete/rewrite these as a replacement architecture and do not create a second control plane.
 - **Physical constraint:** software cannot create upstream bandwidth when every path to every peer/provider is unreachable. The engineering requirement is to keep discovering, trying and recovering all legitimate reachable transports/capacity sources; never fake success or make the user configure a separate VPN/proxy.
 
-## Exact-main CI — SHA `74191f8364ce992b3687d10904d7614eabbcc508`
+## Exact-main CI — SHA `00b299b4516e2d809f8878453ff895566474f068`
 
-| Workflow | Result | Evidence |
-|---|---|---|
-| CI | IN PROGRESS | [51438410295](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410295) |
-| System Assurance | SUCCESS | [51438410293](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410293) |
-| Runtime Lab | SUCCESS | [51438410159](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410159) |
-| Linux Daemon Package | IN PROGRESS | [51438410247](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410247) |
-| Vercel deployment status | BLOCKED separately; not a local Linux gate | [deployment status](https://github.com/NahiraDev/InternetResiliencePlatform/commit/63cc480ee745022784a365dc5465247cb95f6343) |
-
-**Immediate action:** await exact-SHA CI and Linux package completion for `74191f8`; PR #709 corrected the prior Linux HTTPS outcome assertions to match the probe's `ok` contract.
+CI and package workflows for the current main are tracked live. Vercel deployment status remains separately blocked and is not a local Linux gate.
 
 ## Current priority order
 
-1. **Repair #701's exact-main CI regression.** PR #707 merged the first `resolvectl query --interface=<iface>` attempt and fallback. The two incorrect assertions are corrected in open PR #709 to expect the existing `ok` outcome. Await exact-head CI, then rerun the required exact-main workflows.
-2. **Complete destination-bound DNS (#701).** Continue from the existing DNS subsystem and Linux probe. Implement genuine candidate-link resolver behavior beyond a systemd-resolved lookup with global resolver fallback; trusted/rotatable DoH bootstrap addresses where appropriate; A/AAAA, TTL and negative caching, coalescing/cancellation, split-DNS/private-name protection, failure classification, and end-to-end DNS→HTTPS destination verification. Keep scoring read-only; persistent DNS changes only through the canonical transaction/readback/rollback boundary.
-3. **Harden and integrate managed community TCP transport (#702).** PR #703 added only an initial `TorProvider` scaffold. It is not integrated into Linux production composition, RoutingEngine candidate discovery, daemon/systemd configuration or Debian packaging. Fix Snowflake client configuration, managed torrc/data directory, dynamic loopback SOCKS port, safe supervision/restart/backoff, robust SOCKS5 remote-hostname CONNECT and external TLS/HTTP verification. Integrate as optional application-scoped TCP-only candidate; never claim UDP/QUIC/VoIP or full-device routing through Tor. Latest recorded feature branch was not pushed; re-check live branches before resuming.
-4. **Deliver zero-touch real international egress (#463).** G8 one-click API/panel and canonical intent/device-ownership path are implemented and tested via PR #694. Capacity-end replacement code/tests landed via #684/#686. Still missing: platform-managed signed bootstrap/trust lifecycle, real authorized provider/partner/consenting community inventory and credentials, dynamic provider registration/revocation without daemon restart, real destination/throughput verification and provider-terms/security evidence. No real provider-backed egress is demonstrated.
-5. **Physical Linux acceptance (#323).** Keep exact-SHA CI, clean Debian 13 install, physical host/kernel and route-manager acceptance, actual independent uplink/authorized egress, reboot/interrupted-transaction recovery and sustained host soak as distinct evidence gates. Namespace/QEMU/container evidence is not physical-host evidence. Do not run destructive tests on the owner's daily-use workstation.
-6. **Hosted API/database (#411) — deferred.** PR #695 improved shared pool bounds, readiness/metrics and alerts, but production DATABASE_URL/CA/email webhook/deployment policy and production readiness/backup-restore evidence remain unverified. This does not block the local-first Linux runtime; no paid infrastructure or production-secret mutation without owner approval.
+1. **Complete destination-bound DNS (#701).** PR #711 adds interface-bound DoH recovery (curl `--interface --doh-url`) when `resolvectl query --interface` fails for non-private names, plus a regression test. Private/split-DNS names remain protected. Await exact-head CI on `9a43068`. Remaining: rotatable DoH endpoints, fuller A/AAAA/TTL/negative caching integration, and end-to-end DNS→HTTPS verification in namespace/physical environments.
+2. **Harden and integrate managed community TCP transport (#702).** PR #703 added only an initial `TorProvider` scaffold. It is not integrated into Linux production composition, RoutingEngine candidate discovery, daemon/systemd configuration or Debian packaging. Fix Snowflake client configuration, managed torrc/data directory, dynamic loopback SOCKS port, safe supervision/restart/backoff, robust SOCKS5 remote-hostname CONNECT and external TLS/HTTP verification. Integrate as optional application-scoped TCP-only candidate; never claim UDP/QUIC/VoIP or full-device routing through Tor.
+3. **Deliver zero-touch real international egress (#463).** G8 one-click API/panel and canonical intent/device-ownership path are implemented and tested via PR #694. Capacity-end replacement code/tests landed via #684/#686. Still missing: platform-managed signed bootstrap/trust lifecycle, real authorized provider/partner/consenting community inventory and credentials, dynamic provider registration/revocation without daemon restart, real destination/throughput verification and provider-terms/security evidence. No real provider-backed egress is demonstrated.
+4. **Physical Linux acceptance (#323).** Keep exact-SHA CI, clean Debian 13 install, physical host/kernel and route-manager acceptance, actual independent uplink/authorized egress, reboot/interrupted-transaction recovery and sustained host soak as distinct evidence gates. Namespace/QEMU/container evidence is not physical-host evidence. Do not run destructive tests on the owner's daily-use workstation.
+5. **Hosted API/database (#411) — deferred.** PR #695 improved shared pool bounds, readiness/metrics and alerts, but production DATABASE_URL/CA/email webhook/deployment policy and production readiness/backup-restore evidence remain unverified. This does not block the local-first Linux runtime; no paid infrastructure or production-secret mutation without owner approval.
 
 ## Open issue disposition
 
@@ -37,7 +28,7 @@
 - [#323](https://github.com/NahiraDev/InternetResiliencePlatform/issues/323): keep open for exact-main CI, physical Linux and final evidence.
 - [#411](https://github.com/NahiraDev/InternetResiliencePlatform/issues/411): keep open / deferred for hosted production DB operations only.
 - [#463](https://github.com/NahiraDev/InternetResiliencePlatform/issues/463): keep open; G8 source/UI/API implemented, real capacity and G0/G9 remain blocked.
-- [#701](https://github.com/NahiraDev/InternetResiliencePlatform/issues/701): keep open; PR #707 is partial and current Linux client tests fail.
+- [#701](https://github.com/NahiraDev/InternetResiliencePlatform/issues/701): keep open; PR #711 advances interface-bound DoH recovery; full resolver path and physical evidence remain.
 - [#702](https://github.com/NahiraDev/InternetResiliencePlatform/issues/702): keep open; Tor scaffold is not yet a safe integrated transport.
 
 ## Coordination and safety rules
@@ -53,13 +44,14 @@
 
 ## Recently merged slices
 
-- PR #700 — destination/interface HTTPS path scoring, proxy-independent probes, bounded caching/coalescing and automatic Linux underlay selection.
-- PR #707 — first interface-scoped `resolvectl` lookup for destination probes; partial DNS slice, with two current failing assertions to fix.
+- PR #710 — fix(linux): use curl's default redirect behavior.
+- PR #709 — corrected Linux HTTPS outcome assertions.
+- PR #708 — documentation reconciliation.
+- PR #707 — first interface-scoped `resolvectl` lookup for destination probes.
+- PR #700 — destination/interface HTTPS path scoring.
 - PR #703 — initial TorProvider scaffold only; not production-integrated.
 - PR #694 — tenant-facing one-click capacity API/panel, canonical intent/device ownership and durable audit sink.
-- PRs #684/#686 — bounded capacity-end replacement logic and operator replace path.
-- PR #695 — shared API DB pool/readiness/metrics/alerts; hosted production infrastructure remains deferred.
 
 ## Active implementation note — #701
 
-The current checkout is extending the existing Linux HTTPS destination probe and canonical DNS transaction adapter. Candidate-link `resolvectl` results are cached with bounded positive/negative freshness and in-flight coalescing; resolver failures remain distinct from transport/TLS/HTTP failures, and common private/split-DNS names do not fall back to a different global resolver. Canonical DNS rollback now verifies the restored provider/readback. Focused package checks passed locally; the namespace suite is skipped locally because the process lacks namespace capabilities. This remains a partial resolver recovery path: a separately bound encrypted resolver transport is not yet demonstrated, and no physical-host evidence is claimed.
+PR #711 (head `9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c`) adds an interface-bound DoH recovery path in `resolveHostnameViaDoh` using `curl --interface --doh-url` against a public endpoint when `resolvectl` fails for non-private names. A regression test scripts the command runner to assert the DoH call is interface-bound and the returned address is used. This is a partial encrypted resolver transport; it does not yet demonstrate independent A/AAAA/TTL caching beyond existing logic or physical-host evidence. Namespace execution remains capability-dependent.

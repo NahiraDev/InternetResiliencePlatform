@@ -580,4 +580,33 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(runner.calls.filter((call) => call.file === 'curl')).toHaveLength(0);
     expect(runner.calls.filter((call) => call.file === 'resolvectl')).toHaveLength(1);
   });
+
+  it('recovers via interface-bound DoH when resolvectl fails for a public name', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl', {
+      stdout: '',
+      stderr: 'no result',
+      exitCode: 1,
+      timedOut: false,
+    });
+    let dohCalled = false;
+    const originalRun = runner.run.bind(runner);
+    runner.run = async (file, args, options) => {
+      if (file === 'curl' && args.includes('--doh-url')) {
+        dohCalled = true;
+        return { stdout: '203.0.113.60', stderr: '', exitCode: 0, timedOut: false };
+      }
+      return originalRun(file, args, options);
+    };
+    runner.setScript('curl', curlSuccess('200', '192.168.1.10', '203.0.113.60'));
+
+    const result = await probe.probe('example.com');
+    expect(result.outcome).toBe('ok');
+    expect(result.ip).toBe('203.0.113.60');
+    expect(dohCalled).toBe(true);
+    const dohCall = runner.calls.find((c) => c.args.includes('--doh-url'));
+    expect(dohCall).toBeDefined();
+    expect(dohCall?.args).toContain('--interface');
+    expect(dohCall?.args).toContain('eth0');
+  });
 });

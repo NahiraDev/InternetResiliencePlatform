@@ -100,7 +100,7 @@ const DNS_CACHE_LIMIT = 128;
 
 interface ResolvedHostname {
   readonly addresses: string[];
-  readonly source: 'resolvectl' | 'system';
+  readonly source: 'resolvectl' | 'system' | 'doh';
   readonly failureCode?: string;
   readonly detail?: string;
 }
@@ -229,6 +229,49 @@ async function resolveHostname(host: string): Promise<string[]> {
 }
 
 /**
+ * Attempts interface-bound DNS-over-HTTPS resolution using curl.
+ * Uses a trusted public DoH endpoint and binds the transport to the candidate interface
+ * so the resolver path itself is scoped to the underlay under test. This is a recovery
+ * path when the host resolver or resolvectl cannot provide an answer. Private/split-DNS
+ * names are never sent to public DoH.
+ */
+async function resolveHostnameViaDoh(
+  host: string,
+  interfaceName: string,
+  runner: HttpsProbeCommandRunner,
+  timeoutMs: number,
+): Promise<ResolvedHostname> {
+  if (isSplitDnsName(host)) {
+    return { addresses: [], source: 'system', failureCode: 'DNS_SPLIT_SCOPE', detail: 'private name not sent to public DoH' };
+  }
+  try {
+    const result = await runner.run(
+      'curl',
+      [
+        '--silent',
+        '--show-error',
+        '--interface', interfaceName,
+        '--doh-url', 'https://cloudflare-dns.com/dns-query',
+        '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
+        '--max-time', String(Math.min(timeoutMs / 1000, 5)),
+        '-o', '/dev/null',
+        '-w', '%{remote_ip}',
+        `https://${host}/`,
+      ],
+      { timeoutMs: Math.min(timeoutMs, 6_000) },
+    );
+    if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
+      const ip = result.stdout.trim();
+      return { addresses: [ip], source: 'doh' };
+    }
+    return { addresses: [], source: 'system', failureCode: 'DNS_TRANSPORT_FAILED', detail: result.stderr || 'DoH query returned no address' };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return { addresses: [], source: 'system', failureCode: 'DNS_TRANSPORT_FAILED', detail };
+  }
+}
+
+/**
  * Attempts interface-bound DNS resolution via systemd-resolved.
  * Uses `resolvectl query --interface=<iface>` so the query is scoped to the candidate link
  * and does not silently use the global host resolver. Falls back to system resolution
@@ -254,6 +297,8 @@ async function resolveHostnameOnInterface(
       if (isSplitDnsName(host)) return {
         addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
       };
+      const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
+      if (doh.addresses.length > 0) return doh;
       const fallback = await resolveHostname(host);
       return fallback.length > 0
         ? { addresses: fallback, source: 'system' }
@@ -279,6 +324,8 @@ async function resolveHostnameOnInterface(
       if (isSplitDnsName(host)) return {
         addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
       };
+      const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
+      if (doh.addresses.length > 0) return doh;
       const fallback = await resolveHostname(host);
       return fallback.length > 0
         ? { addresses: fallback, source: 'system' }
@@ -288,11 +335,16 @@ async function resolveHostnameOnInterface(
     const detail = error instanceof Error ? error.message : String(error);
     const failureCode = /timeout/i.test(detail) ? 'DNS_TIMEOUT' : 'DNS_TRANSPORT_FAILED';
     if (isSplitDnsName(host)) return { addresses: [], source: 'resolvectl', failureCode, detail };
+    const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
+    if (doh.addresses.length > 0) return doh;
     const fallback = await resolveHostname(host);
     return fallback.length > 0
       ? { addresses: fallback, source: 'system' }
       : { addresses: [], source: 'system', failureCode, detail };
   }
+  // Try interface-bound DoH recovery before unrestricted system resolver.
+  const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
+  if (doh.addresses.length > 0) return doh;
   const fallback = await resolveHostname(host);
   return { addresses: fallback, source: 'system' };
 }
