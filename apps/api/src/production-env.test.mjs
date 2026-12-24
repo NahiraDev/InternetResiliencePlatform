@@ -63,6 +63,25 @@ describe('Vercel production API environment preflight', () => {
     expect(message).not.toContain(databaseUrl);
   });
 
+  // Issue #411: the deployed Production value was a loopback placeholder, which made
+  // /api/v1/ready return 503 forever while the build still succeeded. Catching that shape at build
+  // time - with everything else configured - is what keeps a placeholder from shipping again.
+  it('rejects a loopback placeholder even when every other production variable is valid', () => {
+    const placeholder = `postgresql://irp_runtime.project:${'placeholder-secret-8f21c'}@127.0.0.1:6543/postgres?sslmode=verify-full`;
+    const env = { ...productionEnv, DATABASE_URL: placeholder };
+
+    let message = '';
+    try {
+      validateProductionApiEnvironment(env);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(message).toContain('not a loopback host');
+    expect(message).not.toContain('placeholder-secret-8f21c');
+    expect(message).not.toContain(placeholder);
+  });
+
   it('rejects non-runtime roles, unverified TLS and missing CA references', () => {
     expect(() => validateProductionApiEnvironment({
       ...productionEnv,
