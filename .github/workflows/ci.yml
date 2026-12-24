@@ -403,21 +403,68 @@ jobs:
       - name: Install dependencies with frozen lockfile (exclude Windows/macOS clients)
         run: pnpm install --frozen-lockfile --filter=!@irp/windows-client --filter=!@irp/macos-client
 
-      - name: Apply Prisma migrations to a clean database and check for schema drift
+      # Issue #411: the migration set is verified the way a deployment consumes it - empty database,
+      # upgrade from the previous schema, drift against schema.prisma and the newest rollback file.
+      # The script publishes one JSON evidence line (counts, durations, digest) and no connection strings.
+      - name: Verify versioned migrations (empty, upgrade, drift, rollback)
         env:
           PGPASSWORD: irp_ci_postgres_password
+          MIGRATE_DATABASE_URL: postgresql://irp:irp_ci_postgres_password@127.0.0.1:5432/postgres
+        run: bash scripts/ops/verify-migrations.sh
+
+      # Issue #411: backup + isolated restore rehearsal on every push, so "we can restore" stays proven
+      # rather than remembered. The target is a scratch database created here and dropped afterwards.
+      - name: Backup and restore rehearsal against an isolated database
+        env:
+          PGPASSWORD: irp_ci_postgres_password
+          # Ephemeral CI-container credential only. It authenticates nothing real: the service container is
+          # destroyed with the job. Production and staging credentials never appear in this workflow.
+          IRP_CI_RUNTIME_PASSWORD: irp_ci_rehearsal_only_password
         run: |
           set -euo pipefail
-          psql -h 127.0.0.1 -U irp -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE irp_migrate' -c 'CREATE DATABASE irp_shadow'
-          export DATABASE_URL=postgresql://irp:irp_ci_postgres_password@127.0.0.1:5432/irp_migrate
-          # 1. Every checked-in migration must apply cleanly, in order, to an empty database.
-          pnpm --filter @irp/database prisma:migrate:deploy
-          # 2. The migrations must produce exactly the schema declared in schema.prisma (exit code 2 = drift).
-          pnpm exec prisma migrate diff \
-            --from-migrations packages/database/prisma/migrations \
-            --to-schema-datamodel packages/database/prisma/schema.prisma \
-            --shadow-database-url postgresql://irp:irp_ci_postgres_password@127.0.0.1:5432/irp_shadow \
-            --exit-code
+          admin=postgresql://irp:irp_ci_postgres_password@127.0.0.1:5432/postgres
+          psql "$admin" -X -q -v ON_ERROR_STOP=1 \
+            -c 'DROP DATABASE IF EXISTS irp_ci_source WITH (FORCE)' -c 'DROP DATABASE IF EXISTS irp_ci_target WITH (FORCE)' \
+            -c 'CREATE DATABASE irp_ci_source' -c 'CREATE DATABASE irp_ci_target' \
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='irp_runtime') THEN CREATE ROLE irp_runtime LOGIN CONNECTION LIMIT 20; END IF; END \$\$;" \
+            -c "ALTER ROLE irp_runtime WITH LOGIN PASSWORD '$IRP_CI_RUNTIME_PASSWORD'"
+          export SOURCE_DATABASE_URL="postgresql://irp:irp_ci_postgres_password@127.0.0.1:5432/irp_ci_source"
+          migration_count=$(find packages/database/prisma/migrations -mindepth 1 -maxdepth 1 -type d | wc -l)
+          DATABASE_URL="$SOURCE_DATABASE_URL" pnpm --filter @irp/database prisma:migrate:deploy >/dev/null
+          psql "$SOURCE_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -v irp_migrator_role=irp \
+            -f infra/postgres/runtime-grants.sql
+          psql "$SOURCE_DATABASE_URL" -X -q -v ON_ERROR_STOP=1 -f scripts/ops/fixtures/rehearsal-seed.sql
+          BACKUP_DATABASE_URL="$SOURCE_DATABASE_URL" BACKUP_DIR="$RUNNER_TEMP/irp-backups" \
+            IRP_ENVIRONMENT=ci RETENTION_DAYS=7 RETENTION_MIN_KEEP=3 bash scripts/ops/db-backup.sh
+          export TARGET_DATABASE_URL="postgresql://irp:irp_ci_postgres_password@127.0.0.1:5432/irp_ci_target"
+          # APPLY_GRANTS re-issues the application-role grants the dump deliberately excludes; without it a
+          # restored database is structurally correct but unreadable by the API.
+          APPLY_GRANTS=1 IRP_MIGRATOR_ROLE=irp MIGRATOR_DATABASE_URL="$TARGET_DATABASE_URL" \
+            RUNTIME_TARGET_DATABASE_URL="postgresql://irp_runtime:\$IRP_CI_RUNTIME_PASSWORD@127.0.0.1:5432/irp_ci_target" \
+            bash scripts/ops/db-restore-rehearsal.sh
+          # ci_rehearsal=1 skips only the TLS/role-provisioning checks (the service container does not
+          # enforce TLS); the schema, history and access-model assertions still run.
+          psql "$TARGET_DATABASE_URL" -X -v expected_migration_count="$migration_count" \
+            -v ci_rehearsal=1 -f infra/postgres/verify.sql
+          psql "$admin" -X -q -c 'DROP DATABASE irp_ci_source WITH (FORCE)' -c 'DROP DATABASE irp_ci_target WITH (FORCE)'
+
+      # Issue #411: readiness/pool/alert contracts that do not need a live hosted database.
+      - name: Test database operations guards
+        run: pnpm ops:test
+
+      - name: Validate Prometheus rules and alert unit tests
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/ops/observability:/etc/prometheus-src:ro" --entrypoint promtool \
+            prom/prometheus:v3.5.0 check rules \
+            /etc/prometheus-src/prometheus/irp-database-alerts.yml \
+            /etc/prometheus-src/prometheus/irp-database-backup-alerts.yml
+          docker run --rm -v "$PWD/ops/observability:/etc/prometheus-src:ro" --workdir /etc/prometheus-src \
+            --entrypoint promtool prom/prometheus:v3.5.0 test rules \
+            prometheus/tests/irp-database-alerts.test.yml
+          docker run --rm -v "$PWD/ops/observability:/etc/prometheus-src:ro" --workdir /etc/prometheus-src \
+            --entrypoint promtool prom/prometheus:v3.5.0 test rules \
+            prometheus/tests/irp-database-backup-alerts.test.yml
 
       - name: Validate repository integrity
         run: pnpm validate
