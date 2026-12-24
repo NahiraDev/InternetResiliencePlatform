@@ -1,0 +1,14 @@
+[Unit]
+Description=Hourly IRP PostgreSQL backup (issue #411)
+Documentation=file:infra/postgres/README.md
+Requires=irp-db-backup.service
+
+[Timer]
+Unit=irp-db-backup.service
+# Not on the hour: the managed provider's own maintenance window is usually top-of-hour.
+OnCalendar=*-*-* *:15:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

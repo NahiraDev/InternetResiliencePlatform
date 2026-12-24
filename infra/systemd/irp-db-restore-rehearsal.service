@@ -1,0 +1,27 @@
+[Unit]
+Description=IRP hosted API: isolated PostgreSQL restore rehearsal (issue #411)
+Documentation=file:infra/postgres/README.md
+Requires=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Separate identity from the backup timer: the rehearsal role can CREATE/DROP DATABASE, the backup role
+# cannot. Never point TARGET_DATABASE_URL at a populated environment - the script also refuses one.
+User=irp-rehearsal
+Group=irp-rehearsal
+EnvironmentFile=/etc/irp/db-rehearsal.env
+WorkingDirectory=/opt/irp
+ExecStart=/usr/bin/env bash -c 'cd /opt/irp && APPLY_GRANTS=1 scripts/ops/db-restore-rehearsal.sh >> /var/log/irp-db-restore-rehearsal.log 2>&1'
+ExecStartPre=/usr/bin/test -x /opt/irp/scripts/ops/db-restore-rehearsal.sh
+TimeoutStartSec=7200
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/log
+LogsDirectory=irp
+
+[Install]
+WantedBy=multi-user.target
