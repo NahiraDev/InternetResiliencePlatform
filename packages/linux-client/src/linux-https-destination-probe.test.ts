@@ -7,7 +7,6 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import { resolve4, resolve6 } from 'node:dns';
 import type { RuntimeContext } from '@irp/resilience-runtime';
 import {
   LinuxHttpsDestinationProbe,
@@ -17,28 +16,17 @@ import {
 } from './linux-https-destination-probe.js';
 
 // Mock DNS resolution for hostname tests so we control resolved addresses without network.
-vi.mock('node:dns', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:dns')>();
-  return {
-    ...actual,
-    resolve4: vi.fn((hostname: string, callback?: (err: NodeJS.ErrnoException | null, addresses: string[]) => void) => {
-      if (callback) {
-        callback(null, hostname === 'example.com' ? ['198.51.100.10'] : []);
-        return;
-      }
+vi.mock('node:dns/promises', () => ({
+  Resolver: class {
+    resolve4(hostname: string): Promise<string[]> {
       return Promise.resolve(hostname === 'example.com' ? ['198.51.100.10'] : []);
-    }),
-    resolve6: vi.fn((hostname: string, callback?: (err: NodeJS.ErrnoException | null, addresses: string[]) => void) => {
-      if (callback) {
-        callback(null, []);
-        return;
-      }
+    }
+    resolve6(): Promise<string[]> {
       return Promise.resolve([]);
-    }),
-  };
-});
-
-const context = {} as RuntimeContext;
+    }
+    cancel(): void {}
+  },
+}));
 
 class ScriptedRunner implements HttpsProbeCommandRunner {
   private scripts = new Map<string, ProbeCommandResult>();
@@ -51,7 +39,7 @@ class ScriptedRunner implements HttpsProbeCommandRunner {
   async run(
     file: string,
     args: readonly string[],
-    options: { timeoutMs: number },
+    options: { timeoutMs: number; signal?: AbortSignal },
   ): Promise<ProbeCommandResult> {
     this.calls.push({ file, args, timeoutMs: options.timeoutMs });
     const scripted = this.scripts.get(file);
@@ -154,6 +142,44 @@ describe('LinuxHttpsDestinationProbe', () => {
     expect(result.outcome).toBe('ok');
     expect(runner.lastArgs()).toContain('--noproxy');
     expect(runner.lastArgs()).toContain('*');
+  });
+
+
+  it('cancels candidate DNS without falling back to DoH or a shared in-flight lookup', async () => {
+    const controller = new AbortController();
+    const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
+    runner.run = async (file, args, options) => {
+      runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
+      expect(options.signal).toBe(controller.signal);
+      controller.abort();
+      return { stdout: '', stderr: 'aborted', exitCode: 1, timedOut: false, aborted: true };
+    };
+
+    const result = await probe.probe('example.com', 443, controller.signal);
+
+    expect(result).toMatchObject({ outcome: 'cancelled', code: 'PROBE_CANCELLED' });
+    expect(runner.calls.map((call) => call.file)).toEqual(['resolvectl']);
+  });
+
+  it('cancels the final candidate-bound HTTPS child and classifies it separately from timeout', async () => {
+    const controller = new AbortController();
+    const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
+    runner.setScript('resolvectl', {
+      stdout: 'example.com IN A 198.51.100.10\\n', stderr: '', exitCode: 0, timedOut: false,
+    });
+    runner.run = async (file, args, options) => {
+      runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
+      if (file === 'resolvectl') return {
+        stdout: 'example.com IN A 198.51.100.10\\n', stderr: '', exitCode: 0, timedOut: false,
+      };
+      expect(options.signal).toBe(controller.signal);
+      controller.abort();
+      return { stdout: '', stderr: 'aborted', exitCode: 1, timedOut: false, aborted: true };
+    };
+
+    const result = await probe.probe('example.com', 443, controller.signal);
+
+    expect(result).toMatchObject({ outcome: 'cancelled', code: 'PROBE_CANCELLED' });
   });
 
   it('accepts an IPv4 literal directly', async () => {
