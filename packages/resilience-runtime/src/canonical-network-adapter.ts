@@ -1,4 +1,5 @@
 import { ConnectivityManager, type ConnectivitySource } from '@irp/connectivity';
+import type { KillSwitch } from '@irp/tunnel';
 import type { GatewayProbeEvidence } from '@irp/gateway-registry';
 import type { GatewayUsageLedger } from './gateway/gateway-usage-metering.js';
 import type { TunnelConfiguration, TunnelProvider } from '@irp/tunnel';
@@ -110,6 +111,7 @@ export interface CanonicalTunnelControlPlane {
    * ownership cannot be proven.
    */
   readonly adopt?: (configuration?: TunnelConfiguration) => Promise<{ tunnelId: string }>;
+  getKillSwitch(): KillSwitch;
   readonly configured: boolean;
 }
 
