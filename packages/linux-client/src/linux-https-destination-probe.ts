@@ -373,32 +373,50 @@ async function resolveInterfaceDnsDomains(
     if (result.exitCode !== 0 || !result.stdout.trim()) {
       return { domains: [], failure: result.stderr || 'systemd-resolved did not expose per-link DNS domains' };
     }
+
     const domains = new Set<string>();
-    for (const line of result.stdout.split('\\n')) {
+    let linkRecordFound = false;
+    for (const line of result.stdout.split('\n')) {
       const separator = line.indexOf(':');
       if (separator < 0) continue;
+
       const header = line.slice(0, separator).trim();
-      const linkMatch = header.match(/^Link\\s+\\d+\\s+\\(([^)]+)\\)$/i);
-      // Never consume another interface or the resolver's global domain list as if it were
-      // the exact candidate link's routing/search scope.
-      if (linkMatch?.[1]?.toLowerCase() !== interfaceName.toLowerCase()) continue;
-      for (const token of line.slice(separator + 1).trim().split(/\\s+/)) {
-        const normalized = token.toLowerCase().replace(/^~/, '').replace(/\\.$/, '');
-        if (!normalized || normalized === '.') continue;
-        if (normalized.length <= 253 && normalized.split('.').every((label) =>
-          label.length > 0 && label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
-        )) domains.add(normalized);
+      const linkMatch = header.match(/^Link\s+\d+\s+\(([^)]+)\)$/i);
+      // Do not mistake a similarly named interface (eth1 vs eth10) or the global
+      // resolver row for the DNS scope of this candidate link.
+      if (!linkMatch || linkMatch[1] !== interfaceName) continue;
+      linkRecordFound = true;
+
+      for (const token of line.slice(separator + 1).trim().split(/\s+/)) {
+        if (!token) continue;
+        const rawDomain = token.startsWith('~') ? token.slice(1) : token;
+        const lowerDomain = rawDomain.toLowerCase();
+        // systemd-resolved's route-only root domain "~." means this link owns
+        // all DNS names. Public DoH must not bypass that per-link policy.
+        if (lowerDomain === '.') {
+          domains.add('*');
+          continue;
+        }
+
+        const normalized = lowerDomain.replace(/\.$/, '');
+        if (
+          normalized.length <= 253 &&
+          normalized.split('.').every((label) =>
+            label.length > 0 &&
+            label.length <= 63 &&
+            /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+          )
+        ) {
+          domains.add(normalized);
+        }
       }
     }
-    // A successful command with no Link row is ambiguous: do not infer that a public
-    // resolver is safe when this host cannot show the candidate link's routing domains.
-    if (![...result.stdout.split('\\n')].some((line) => {
-      const separator = line.indexOf(':');
-      if (separator < 0) return false;
-      const match = line.slice(0, separator).trim().match(/^Link\\s+\\d+\\s+\\(([^)]+)\\)$/i);
-      return match?.[1]?.toLowerCase() === interfaceName.toLowerCase();
-    })) {
-      return { domains: [], failure: 'systemd-resolved returned no per-link DNS domain record' };
+
+    if (!linkRecordFound) {
+      return {
+        domains: [],
+        failure: 'systemd-resolved returned no exact per-link DNS domain record',
+      };
     }
     return { domains: [...domains] };
   } catch (error) {
@@ -408,8 +426,10 @@ async function resolveInterfaceDnsDomains(
 }
 
 function matchesDnsDomain(host: string, domains: readonly string[]): boolean {
-  const name = host.toLowerCase().replace(/\\.$/, '');
-  return domains.some((domain) => name === domain || name.endsWith(`.${domain}`));
+  const name = host.toLowerCase().replace(/\.$/, '');
+  return domains.includes('*') || domains.some((domain) =>
+    name === domain || name.endsWith(\`.\${domain}\`),
+  );
 }
 /**
  * Resolves a hostname only through the candidate interface.
