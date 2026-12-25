@@ -440,7 +440,7 @@ jobs:
           # APPLY_GRANTS re-issues the application-role grants the dump deliberately excludes; without it a
           # restored database is structurally correct but unreadable by the API.
           APPLY_GRANTS=1 IRP_MIGRATOR_ROLE=irp MIGRATOR_DATABASE_URL="$TARGET_DATABASE_URL" \
-            RUNTIME_TARGET_DATABASE_URL="postgresql://irp_runtime:\$IRP_CI_RUNTIME_PASSWORD@127.0.0.1:5432/irp_ci_target" \
+            RUNTIME_TARGET_DATABASE_URL="postgresql://irp_runtime:$IRP_CI_RUNTIME_PASSWORD@127.0.0.1:5432/irp_ci_target" \
             bash scripts/ops/db-restore-rehearsal.sh
           # ci_rehearsal=1 skips only the TLS/role-provisioning checks (the service container does not
           # enforce TLS); the schema, history and access-model assertions still run.
@@ -450,7 +450,10 @@ jobs:
 
       # Issue #411: readiness/pool/alert contracts that do not need a live hosted database.
       - name: Test database operations guards
-        run: pnpm ops:test
+        run: |
+          set -euo pipefail
+          pnpm --filter @irp/database build
+          pnpm ops:test
 
       - name: Validate Prometheus rules and alert unit tests
         run: |
