@@ -23,7 +23,6 @@ export interface LinuxWireGuardObservationProviderOptions {
 
 export class LinuxWireGuardObservationProvider implements ObservationProvider {
   readonly id = 'linux-wireguard-runtime';
-  private initialConnectReported = false;
   private recoveryAttempts = 0;
   private readonly maxRecoveryAttempts: number;
 
@@ -42,10 +41,11 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
 
     const tunnelId = this.options.controlPlane.managedTunnel;
     if (tunnelId === undefined) {
-      if (!this.options.autoConnect || this.initialConnectReported) {
+      if (!this.options.autoConnect) {
         return { providerId: this.id, observations: [], collectedAt, errors: [] };
       }
-      this.initialConnectReported = true;
+      const recoveryExhausted = this.recoveryAttempts >= this.maxRecoveryAttempts;
+      if (!recoveryExhausted) this.recoveryAttempts += 1;
       return {
         providerId: this.id,
         collectedAt,
@@ -55,8 +55,12 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
             metric: 'wireguard_autoconnect',
             value: 0,
             status: 'degraded',
-            severity: 'warning',
-            metadata: { reconnect: false },
+            severity: recoveryExhausted ? 'critical' : 'warning',
+            metadata: {
+              reconnect: false,
+              recoveryAttempt: this.recoveryAttempts,
+              ...(recoveryExhausted ? { recoveryExhausted: true } : {}),
+            },
           }),
         ],
       };
@@ -72,7 +76,6 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
     }
 
     if (healthy) {
-      this.initialConnectReported = true;
       this.recoveryAttempts = 0;
       return {
         providerId: this.id,
