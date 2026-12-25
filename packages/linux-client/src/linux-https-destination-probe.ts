@@ -17,7 +17,9 @@
  * - Uses `execFile` with a fixed `curl` command and validated arguments, never a shell string.
  * - When a candidate interface is supplied, hostname resolution uses only that link's
  *   systemd-resolved query or interface-bound DoH recovery. It never falls back to the host's
- *   global Node resolver. Without a candidate interface, the system resolver is used.
+ *   global Node resolver. Candidate-bound HTTPS/DoH requests bypass proxy environment variables.
+ * - Concurrent candidate lookups are coalesced, but IRP does not invent a fixed DNS TTL;
+ *   resolver-managed positive/negative TTLs remain authoritative and cannot become stale in IRP.
  * - The resolved IP is passed to curl via `--resolve`, preserving the original hostname for SNI.
  * - Interface binding is mandatory: `curl --interface <iface>` uses `SO_BINDTODEVICE`. If the
  *   interface cannot be bound or curl is not installed, the result is `unknown`, never
@@ -94,10 +96,6 @@ export interface HttpsProbeResult {
    */
   readonly throughputBps?: number;
 }
-
-const DNS_CACHE_TTL_MS = 30_000;
-const DNS_NEGATIVE_CACHE_TTL_MS = 3_000;
-const DNS_CACHE_LIMIT = 128;
 
 interface ResolvedHostname {
   readonly addresses: string[];
@@ -345,6 +343,17 @@ async function resolveHostnameOnInterface(
     };
   }
 
+  // Do not bypass an authoritative negative answer or validation failure with another
+  // resolver. DoH is transport recovery, not an override for NXDOMAIN or DNSSEC failure.
+  if (primaryFailure.code === 'DNS_NXDOMAIN' || primaryFailure.code === 'DNS_VALIDATION_FAILED') {
+    return {
+      addresses: [],
+      source: 'resolvectl',
+      failureCode: primaryFailure.code,
+      detail: primaryFailure.detail,
+    };
+  }
+
   const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs, curlBinary);
   if (doh.addresses.length > 0) return doh;
 
@@ -447,7 +456,10 @@ export class LinuxHttpsDestinationProbe {
   private readonly timeoutMs: number;
   private readonly curlBinary: string;
   private readonly transferBytes: number;
-  private readonly dnsCache = new Map<string, { expiresAt: number; result: ResolvedHostname }>();
+  /**
+   * Coalesce concurrent lookups only. Positive and negative TTLs are owned by the resolver
+   * that answered; IRP does not invent a fixed TTL or retain stale candidate-path answers.
+   */
   private readonly dnsInFlight = new Map<string, Promise<ResolvedHostname>>();
 
   constructor(private readonly options: LinuxHttpsDestinationProbeOptions) {
@@ -476,10 +488,6 @@ export class LinuxHttpsDestinationProbe {
 
   private async resolveOnCandidate(host: string, interfaceName: string): Promise<ResolvedHostname> {
     const key = `${interfaceName.toLowerCase()}\0${host.toLowerCase()}`;
-    const now = Date.now();
-    const cached = this.dnsCache.get(key);
-    if (cached && cached.expiresAt > now) return cached.result;
-    if (cached) this.dnsCache.delete(key);
     const pending = this.dnsInFlight.get(key);
     if (pending) return pending;
     const query = resolveHostnameOnInterface(
@@ -491,13 +499,9 @@ export class LinuxHttpsDestinationProbe {
     );
     this.dnsInFlight.set(key, query);
     try {
-      const result = await query;
-      const ttl = result.addresses.length > 0 ? DNS_CACHE_TTL_MS : DNS_NEGATIVE_CACHE_TTL_MS;
-      this.dnsCache.set(key, { expiresAt: Date.now() + ttl, result });
-      while (this.dnsCache.size > DNS_CACHE_LIMIT) this.dnsCache.delete(this.dnsCache.keys().next().value!);
-      return result;
+      return await query;
     } finally {
-      this.dnsInFlight.delete(key);
+      if (this.dnsInFlight.get(key) === query) this.dnsInFlight.delete(key);
     }
   }
 
@@ -621,7 +625,11 @@ export class LinuxHttpsDestinationProbe {
       const started = Date.now();
       const curlArgs: string[] = [];
       if (bound !== undefined) curlArgs.push('--interface', bound);
-      if (this.options.ignoreEnvironmentProxy === true) curlArgs.push('--noproxy', '*');
+      // A proxy would move the destination connection off this candidate path. Always
+      // bypass inherited proxy environment for candidate-bound route evidence.
+      if (bound !== undefined || this.options.ignoreEnvironmentProxy === true) {
+        curlArgs.push('--noproxy', '*');
+      }
       // The selected candidate is already resolved. Do not let curl try another
       // address family (for example ambient ::1 for a candidate-link A record).
       curlArgs.push(isIP(probeIp) === 6 ? '--ipv6' : '--ipv4');
