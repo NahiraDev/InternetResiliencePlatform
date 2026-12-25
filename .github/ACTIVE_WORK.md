@@ -1,10 +1,10 @@
 # Active Work
 
-## Live repository status — 2026-12-24
+## Live repository status — 2026-12-25
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
-- **Main baseline:** `00b299b4516e2d809f8878453ff895566474f068` (merge of PR #710). Re-read live main before every implementation slice.
-- **Open PRs:** #711 (interface-bound DoH recovery for destination DNS, #701). Head `9a43068bdd05feab6078ff9fc4cb749f9a7a2a6c`.
+- **Main baseline:** `2859d119fc0649a57c8dad9284d9e61157c87d0a` (merge of PR #718: rotatable DoH endpoints). Re-read live main before every implementation slice.
+- **Open PRs:** none at the latest live query.
 - **Product status:** prerelease / developer-preview; not production-certified.
 - **North star:** after installation and required one-time OS authorization, the user turns on ordinary Wi-Fi/Ethernet. IRP autonomously discovers available links and authorized international capacity, evaluates destination-specific paths, establishes and verifies the best path, and recovers without asking the user to configure a separate VPN/proxy, rent/manage a VPS, select a country/gateway, or manually edit DNS/routes/tunnels.
 - **Subsystems retained:** Direct Mode, routing, DNS, tunnels, gateways, capacity acquisition, multi-uplink, intelligence, security, policy, transactions, verification, failover, recovery, telemetry, federation, simulation and learning remain integrated under the single canonical `@irp/resilience-runtime`. Do not delete/rewrite these as a replacement architecture and do not create a second control plane.

@@ -1,10 +1,8 @@
 # PROJECT_STATE — InternetResiliencePlatform
 
-## Live reconciliation — 2026-12-23
+## Live reconciliation — 2026-12-25
 
-
-
-**Authoritative main:** `74191f8364ce992b3687d10904d7614eabbcc508` (includes PR #709 outcome assertion corrections and PR #708 documentation reconciliation). No open PRs at the latest live query. The repository is prerelease / developer-preview and not production-certified.
+**Authoritative main:** `2859d119fc0649a57c8dad9284d9e61157c87d0a` (merge of PR #718: rotatable DoH endpoints for destination DNS recovery, advancing #701). No open PRs at the latest live query. The repository is prerelease / developer-preview and not production-certified.
 
 
 
