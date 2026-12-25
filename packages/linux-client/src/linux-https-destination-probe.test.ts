@@ -23,8 +23,8 @@ const resolverMocks = vi.hoisted(() => ({
 // Mock DNS resolution for hostname tests so we control resolved addresses without network.
 vi.mock('node:dns/promises', () => ({
   Resolver: class {
-    resolve4: resolverMocks.resolve4,
-    resolve6: resolverMocks.resolve6,
+    resolve4 = resolverMocks.resolve4;
+    resolve6 = resolverMocks.resolve6;
     cancel(): void {}
   },
 }));
