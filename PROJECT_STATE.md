@@ -1,32 +1,28 @@
 # PROJECT_STATE — InternetResiliencePlatform
 
-## Live reconciliation — 2026-12-23
+## Live reconciliation — 2026-12-26
 
+**Authoritative main:** `a95907857763473222cba392231cfe49f07660fa`.
 
+**Release coordination:** Linux-first release is tracked by parent issue [#730](https://github.com/NahiraDev/InternetResiliencePlatform/issues/730), with execution issues #731 (CI/package/host acceptance), #732 (candidate-bound DNS), #733 (managed alternative transport), and #734 (authorized real capacity/egress). #735 is deferred hosted API/PostgreSQL work and is not a gate for the standalone Linux-device release. Older trackers #272, #323, #411, #463, #701 and #702 were closed as superseded and their requirements transferred; their issue history is retained.
 
-**Authoritative main:** `74191f8364ce992b3687d10904d7614eabbcc508` (includes PR #709 outcome assertion corrections and PR #708 documentation reconciliation). No open PRs at the latest live query. The repository is prerelease / developer-preview and not production-certified.
+**Product status:** prerelease / developer-preview; not production-certified. All existing subsystems remain required under the single canonical `@irp/resilience-runtime`. No second controller, policy engine, safety engine, provider registry or transaction executor is permitted.
 
+**Exact-main CI on `a95907857763473222cba392231cfe49f07660fa` (last checked 2026-12-26):**
+- System Assurance: SUCCESS.
+- Runtime Lab: SUCCESS.
+- Code Quality: SUCCESS.
+- Main CI: PENDING (no jobs reported at last check).
+- Linux Daemon Package: IN PROGRESS; .deb build and clean Debian 13 systemd install jobs succeeded; packaged namespace soak remained in progress.
+- Docker Publish failed on predecessor SHA `4303f92986759d90531f340a0e841fb00558eb16`; inspect its failure and confirm exact-current-SHA eligibility before treating it as a release blocker. The CI contract requires successful main push CI for the exact current SHA before publish.
 
+**Current implementation branch:** `fix/issue-730-candidate-dns-fail-closed`, based on the exact main SHA above. The first DNS vertical slice removes the process-wide Node DNS fallback when a candidate interface has already been selected. Candidate resolution now uses interface-scoped `resolvectl`, then interface-bound DoH recovery for public names, and otherwise returns a classified DNS failure. The regression test now verifies that `resolve4`/`resolve6` are not called after candidate resolver and DoH failure. This is source/test work only until exact-head CI finishes; local tests have not been run in this tool session.
 
-**Product north star:** after installation and required one-time OS authorization, the user turns on ordinary Wi-Fi/Ethernet; IRP autonomously discovers and verifies usable international paths without requiring a separately configured VPN/proxy, user-owned VPS, country/gateway choice or manual DNS/route/tunnel edits. All existing subsystems remain; one canonical `@irp/resilience-runtime` owns orchestration and mutation. Software cannot invent bandwidth when every upstream route to every legitimate peer/provider is unreachable, so IRP must keep trying real reachable alternatives and never fake success.
+**Verified gaps still open:** full DNS TTL-aware A/AAAA and negative-cache behavior and real namespace/host evidence; production integration and supported packaging of managed community transport; signed bootstrap and a real authorized provider/partner/community source; durable live capacity provisioning and independent real egress/throughput evidence; physical Linux host/kernel acceptance and sustained host soak. No real provider-backed international egress or physical-host release certification is claimed. Namespace/QEMU/container results do not substitute for physical hardware or a real authorized provider.
 
+**External constraint:** IRP cannot generate upstream bandwidth or an independent route where none is physically/logically reachable. If no eligible authorized source exists, it must report that fact and never fabricate a connected state.
 
-
-**Merged implementation:** PR #700 (`0d9f2634`) added destination/interface HTTPS path scoring; PR #707 (`5b33e97d`) added a first candidate-interface `resolvectl query --interface` attempt with system-resolver fallback. PR #703 added an initial TorProvider scaffold, but it is not integrated or production-ready. PR #694 delivered the G8 one-click capacity API/panel and audit sink; PRs #684/#686 added bounded capacity-end replacement; PR #695 improved hosted API database pooling/readiness/alerts.
-
-
-
-**Exact-main CI:** On `74191f8364ce992b3687d10904d7614eabbcc508`, CI [51438410295](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410295) and Linux Daemon Package [51438410247](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410247) are in progress. Runtime Lab [51438410159](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410159) and System Assurance [51438410293](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51438410293) succeeded. The prior two Linux HTTPS outcome assertions were corrected by merged PR #709. Vercel deployment status remains separately tracked.
-
-**Current checkout follow-up for #701:** the working change extends candidate-link DNS caching/coalescing and failure classification, blocks global fallback for common split-DNS/private suffixes, verifies canonical resolver rollback/readback, and adds a namespace test that performs a real interface-bound HTTPS/TLS attempt after a scripted candidate-link answer. It does not yet demonstrate an independently bound encrypted DNS transport; namespace execution also depends on CAP_NET_ADMIN and is reported as skipped when unavailable.
-
-
-
-**Open delivery gates:** #272 master mission; #323 physical Linux acceptance and sustained soak; #411 deferred hosted database production readiness; #463 zero-touch trust/bootstrap and real authorized international egress; #701 complete destination-bound DNS/recovery (PR #707 is partial and CI currently fails two assertions); #702 harden/integrate managed community TCP transport (Tor scaffold only).
-
-
-
-**Current truth:** no real provider-backed international egress, end-to-end destination/throughput evidence or physical-host soak has been demonstrated. Do not call the finished one-touch international-access experience delivered. Namespace/QEMU/container evidence is not physical-device evidence. Keep historical narrative below as historical context only; it is not the current branch/CI status.
+Historical implementation narrative below is retained for context; older SHAs, issue states and PR snapshots in that narrative are not current status. The live reconciliation above is authoritative.
 
 > **Canonical current implementation and handoff record.** This file is updated only from the current `main` tree, exact-SHA CI, linked issues/PRs and reproducible runtime evidence. It is not a product roadmap and does not convert planned capabilities into implemented ones.
 
