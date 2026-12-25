@@ -1,8 +1,7 @@
 /**
- * Opt-in supervisor for the managed Tor (Snowflake) fallback: a loopback SOCKS5 port that
- * only applications configured to use it go through. The tunnel is owned by the canonical
- * TunnelRegistryControlPlane and advertised to the RoutingEngine. No route, DNS or
- * system proxy setting is changed.
+ * Legacy opt-in Tor (Snowflake) supervisor retained for API compatibility. The production
+ * Linux daemon now composes Tor into the shared canonical tunnel control plane and does not
+ * instantiate this supervisor. No route, DNS or system proxy setting is changed.
  */
 import { TunnelRegistryControlPlane } from '@irp/resilience-runtime';
 import type { RoutingEngine } from '@irp/routing';
@@ -120,7 +119,7 @@ export class LinuxTorFallback {
   }
 }
 
-function torTunnelConfiguration(port: number): TunnelConfiguration {
+export function torTunnelConfiguration(port: number): TunnelConfiguration {
   return {
     endpoint: {
       host: '127.0.0.1',
