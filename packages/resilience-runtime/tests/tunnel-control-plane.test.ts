@@ -228,9 +228,9 @@ describe('TunnelRegistryControlPlane', () => {
     const secondaryConfiguration: TunnelConfiguration = {
       ...config,
       endpoint: { ...endpoint, host: 'tor-bootstrap.example.net', port: 9250 },
-      routingMode: 'proxyOnly',
-      scope: 'application',
-      capabilities: ['tcp', 'proxyOnly'],
+      routingMode: 'fullTunnel',
+      scope: 'system',
+      capabilities: [...config.capabilities],
     };
 
     plane.registerProvider(secondary, secondaryConfiguration);
