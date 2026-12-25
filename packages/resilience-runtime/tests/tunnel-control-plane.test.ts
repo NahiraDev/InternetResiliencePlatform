@@ -110,6 +110,17 @@ class HealthyProviderB extends HealthyProvider {
   }
 }
 
+class FailingConnectProviderB extends HealthyProviderB {
+  override async connect(_tunnel: Tunnel): Promise<TunnelConnection> {
+    throw new Error('simulated provider connect failure');
+  }
+}
+
+class FailingCreateProviderB extends HealthyProviderB {
+  override async create(_configuration: TunnelConfiguration): Promise<Tunnel> {
+    throw new Error('simulated provider configure failure');
+  }
+}
 const buildPlane = (options?: {
   enabled?: boolean;
   providerId?: string;
@@ -247,6 +258,32 @@ describe('TunnelRegistryControlPlane', () => {
     await expect(plane.reconnect({ providerId: 'provider-a' })).rejects.toThrow(/does not own/);
   });
 
+  it('keeps the previous tunnel after candidate connect failure and duplicate runtime compensation', async () => {
+    const plane = buildPlane();
+    await plane.connect();
+    plane.registerProvider(new FailingConnectProviderB(), config);
+    await expect(plane.connect({ providerId: 'provider-b' })).rejects.toThrow(/simulated provider connect failure/);
+    expect(plane.managedTunnel).toBe('tun-a');
+    expect(plane.activeTunnel).toBe('tun-a');
+    // The adapter/runtime compensation invokes rollback after the control plane has already
+    // compensated the failed candidate internally. A second call must be a no-op.
+    await expect(plane.rollback()).resolves.toBe(true);
+    expect(plane.managedTunnel).toBe('tun-a');
+    expect(plane.activeTunnel).toBe('tun-a');
+    await expect(plane.verifyRollback()).resolves.toBe(true);
+    await expect(plane.verify('tun-a')).resolves.toBe(true);
+  });
+
+  it('does not release the active tunnel when candidate configuration fails before staging', async () => {
+    const plane = buildPlane();
+    await plane.connect();
+    plane.registerProvider(new FailingCreateProviderB(), config);
+    await expect(plane.connect({ providerId: 'provider-b' })).rejects.toThrow(/simulated provider configure failure/);
+    expect(plane.managedTunnel).toBe('tun-a');
+    await expect(plane.rollback()).resolves.toBe(true);
+    expect(plane.managedTunnel).toBe('tun-a');
+    await expect(plane.verifyRollback()).resolves.toBe(true);
+  });
   it('rolls back a failed cross-provider switch to the still-connected previous provider', async () => {
     const registry = new TunnelProviderRegistry();
     registry.register(new HealthyProvider());
