@@ -45,7 +45,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { Resolver } from 'node:dns/promises'
+import { Resolver } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type { CanonicalDestinationOutcome, RuntimeContext } from '@irp/resilience-runtime';
