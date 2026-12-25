@@ -32,7 +32,8 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   private activeTunnelId: string | undefined;
   readonly killSwitch: KillSwitch;
 
-  private readonly authorizedProviderIds: ReadonlySet<string>;
+  private readonly authorizedProviderIds: Set<string>;
+  private readonly providerConfigurations = new Map<string, TunnelConfiguration>();
   private readonly providerIdForGateway: ((gatewayId: string) => string | undefined) | undefined;
 
   constructor(
@@ -53,6 +54,9 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
         'Tunnel control plane primary provider is not in the authorized provider set',
       );
     this.authorizedProviderIds = new Set(authorized);
+    if (this.providerId && this.configuration) {
+      this.providerConfigurations.set(this.providerId, this.configuration);
+    }
     this.manager = new TunnelManager(registry, undefined, undefined, {
       maxTunnels: options.maxTunnels ?? 2,
       maxConcurrentConnects: 1,
@@ -70,6 +74,24 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
 
   getKillSwitch(): KillSwitch {
     return this.killSwitch;
+  }
+
+  /**
+   * Registers another explicitly authorized provider into this same manager and lifecycle.
+   * The provider is not usable until it is registered here with its own validated configuration;
+   * this never creates a second TunnelManager or mutation authority.
+   */
+  registerProvider(provider: TunnelProvider, configuration: TunnelConfiguration): void {
+    if (!this.enabled) throw new Error('Tunnel control plane is not configured');
+    if (!/^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(provider.id)) {
+      throw new Error('Tunnel provider id is invalid');
+    }
+    if (this.registry.get(provider.id) !== undefined) {
+      throw new Error(`Tunnel provider is already registered: ${provider.id}`);
+    }
+    this.registry.register(provider);
+    this.authorizedProviderIds.add(provider.id);
+    this.providerConfigurations.set(provider.id, configuration);
   }
 
   get configured(): boolean {
@@ -118,7 +140,8 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     if (this.managedTunnelId !== undefined) {
       throw new Error('A tunnel is already managed by this control plane; use reconnect instead');
     }
-    const configuration = request?.configuration ?? this.configuration!;
+    const configuration = request?.configuration ?? this.providerConfigurations.get(providerId) ?? this.configuration;
+    if (!configuration) throw new Error('No configuration is registered for the requested tunnel provider');
     const tunnel = await this.manager.configure(providerId, configuration);
     this.managedTunnelId = tunnel.id;
     try {
@@ -152,11 +175,13 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     connectionId: string;
   }> {
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
-    const providerId = request?.providerId ?? this.providerId!;
-    if (providerId !== this.providerId)
-      throw new Error('Requested tunnel provider is not authorized by this control plane');
     const tunnelId = this.managedTunnelId;
     if (tunnelId === undefined) throw new Error('No managed tunnel is available for reconnect');
+    const tunnel = this.manager.getTunnel(tunnelId);
+    if (!tunnel) throw new Error('No managed tunnel is available for reconnect');
+    const providerId = request?.providerId ?? tunnel.providerId;
+    if (providerId !== tunnel.providerId || !this.authorizedProviderIds.has(providerId))
+      throw new Error('Requested tunnel provider does not own the managed tunnel');
     if (request?.tunnelId !== undefined && request.tunnelId !== tunnelId) {
       throw new Error('Reconnect request does not match the managed tunnel');
     }
