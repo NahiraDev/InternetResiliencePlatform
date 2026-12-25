@@ -58,7 +58,7 @@ export class LinuxTorObservationProvider implements ObservationProvider {
 
     const tunnelId = this.options.controlPlane.managedTunnel;
     if (tunnelId === undefined) {
-      if (!primaryExhausted) {
+      if (!primaryExhausted || this.attempts > this.maxRecoveryAttempts) {
         return { providerId: this.id, observations: [], collectedAt, errors: [] };
       }
       return {
@@ -133,7 +133,7 @@ export class LinuxTorObservationProvider implements ObservationProvider {
 
     // Only switch away from a non-Tor primary once its read-only observer has exhausted its
     // own bounded retry budget. Never pre-empt a healthy/actively recovering primary tunnel.
-    if (!primaryExhausted) {
+    if (!primaryExhausted || this.attempts > this.maxRecoveryAttempts) {
       return { providerId: this.id, observations: [], collectedAt, errors: [] };
     }
     if (
