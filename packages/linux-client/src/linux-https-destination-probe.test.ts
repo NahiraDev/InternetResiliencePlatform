@@ -15,18 +15,21 @@ import {
   type ProbeCommandResult,
 } from './linux-https-destination-probe.js';
 
+const resolverMocks = vi.hoisted(() => ({
+  resolve4: vi.fn((hostname: string) => Promise.resolve(hostname === 'example.com' ? ['198.51.100.10'] : [])),
+  resolve6: vi.fn(() => Promise.resolve([] as string[])),
+}));
+
 // Mock DNS resolution for hostname tests so we control resolved addresses without network.
 vi.mock('node:dns/promises', () => ({
   Resolver: class {
-    resolve4(hostname: string): Promise<string[]> {
-      return Promise.resolve(hostname === 'example.com' ? ['198.51.100.10'] : []);
-    }
-    resolve6(): Promise<string[]> {
-      return Promise.resolve([]);
-    }
+    resolve4: resolverMocks.resolve4,
+    resolve6: resolverMocks.resolve6,
     cancel(): void {}
   },
 }));
+
+const context = {} as RuntimeContext;
 
 class ScriptedRunner implements HttpsProbeCommandRunner {
   private scripts = new Map<string, ProbeCommandResult>();
@@ -581,8 +584,8 @@ describe('interface-bound DNS resolution (#701)', () => {
       timedOut: false,
     });
     runner.setScript('curl', curlError(7, 'candidate-link DoH connection failed'));
-    vi.mocked(resolve4).mockClear();
-    vi.mocked(resolve6).mockClear();
+    resolverMocks.resolve4.mockClear();
+    resolverMocks.resolve6.mockClear();
 
     const result = await probe.probe('example.com');
 
@@ -591,8 +594,8 @@ describe('interface-bound DNS resolution (#701)', () => {
       code: 'DNS_TRANSPORT_FAILED',
       interface: 'wlan0',
     });
-    expect(resolve4).not.toHaveBeenCalled();
-    expect(resolve6).not.toHaveBeenCalled();
+    expect(resolverMocks.resolve4).not.toHaveBeenCalled();
+    expect(resolverMocks.resolve6).not.toHaveBeenCalled();
 
     const curlCalls = runner.calls.filter((call) => call.file === 'curl');
     expect(curlCalls).toHaveLength(3);
