@@ -943,7 +943,22 @@ export class RuntimeDaemonHost {
     const mayChangeHost = this.authorization.effectiveMode !== 'simulation';
     if (mayChangeHost) await this.restoreDns('startup-recovery');
     if (!this.linuxPlane) return;
-    try {
+    // Tor has its own managed child process and private data directories. Reconcile only
+    // directories carrying our authenticated runtime markers before the scheduler can
+    // nominate the provider; never run orphan cleanup when Tor was not explicitly enabled.
+    if (this.linuxPlane.torIntegration) {
+      try {
+        const removed = await this.linuxPlane.torIntegration.recover();
+        if (removed) await this.runtime.events.emit('daemon.tor-fallback-orphan-recovered', {});
+      } catch (error) {
+        this.startupWarnings.push(
+          `tor-recovery: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        await this.runtime.events.emit('daemon.tor-fallback-recovery-failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }    try {
       const recovery = await this.linuxPlane.recover({
         recoverRoutes: mayChangeHost,
         allowGatewayMutation: this.authorization.liveActive,
