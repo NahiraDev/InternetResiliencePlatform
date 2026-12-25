@@ -59,7 +59,7 @@ class ScriptedRunner implements HttpsProbeCommandRunner {
     const exactScript = this.scripts.get(`${file}:${args[0]}`);
     if (exactScript) return exactScript;
     if (file === 'resolvectl' && args[0] === 'domain') {
-      return { stdout: `Link 2 (${args[1]}): ~.\\n`, stderr: '', exitCode: 0, timedOut: false };
+      return { stdout: `Link 2 (${args[1]}):\n`, stderr: '', exitCode: 0, timedOut: false };
     }
     const scripted = this.scripts.get(file);
     if (scripted) return scripted;
@@ -674,7 +674,7 @@ describe('interface-bound DNS resolution (#701)', () => {
     const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
     runner.setScript('resolvectl:query', { stdout: '', stderr: 'SERVFAIL', exitCode: 1, timedOut: false });
     runner.setScript('resolvectl:domain', {
-      stdout: 'Link 2 (eth0): ~corp.example corp.example ~.\\n',
+      stdout: 'Link 2 (eth0): ~corp.example corp.example\n',
       stderr: '', exitCode: 0, timedOut: false,
     });
 
@@ -685,10 +685,30 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(runner.calls.some((call) => call.file === 'resolvectl' && call.args[0] === 'domain')).toBe(true);
   });
 
+  it('never sends public names to DoH when the candidate link routes the root DNS domain', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl:query', { stdout: '', stderr: 'SERVFAIL', exitCode: 1, timedOut: false });
+    runner.setScript('resolvectl:domain', {
+      stdout: 'Link 2 (eth0): ~.\n',
+      stderr: '',
+      exitCode: 0,
+      timedOut: false,
+    });
+
+    const result = await probe.probe('public.example.com');
+
+    expect(result).toMatchObject({
+      outcome: 'dns-transport-failed',
+      code: 'DNS_SPLIT_SCOPE',
+      interface: 'eth0',
+    });
+    expect(runner.calls.some((call) => call.args.includes('--doh-url'))).toBe(false);
+  });
+
   it('fails closed when per-link DNS scope cannot be inspected', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
     runner.setScript('resolvectl:query', { stdout: '', stderr: 'SERVFAIL', exitCode: 1, timedOut: false });
-    runner.setScript('resolvectl:domain', { stdout: 'Global: example.net\\n', stderr: '', exitCode: 0, timedOut: false });
+    runner.setScript('resolvectl:domain', { stdout: 'Global: example.net\n', stderr: '', exitCode: 0, timedOut: false });
 
     const result = await probe.probe('public.example.com');
 
