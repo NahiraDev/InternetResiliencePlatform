@@ -39,7 +39,7 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     | undefined;
   private lastRollback:
     | {
-        readonly removedTunnelId: string;
+        readonly removedTunnelId?: string;
         readonly restoredManagedTunnelId: string | undefined;
         readonly restoredActiveTunnelId: string | undefined;
       }
@@ -151,8 +151,15 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     connectionId: string;
     interfaceName?: string;
   }> {
-    if (!this.configured) throw new Error('Tunnel control plane is not configured');
     if (this.pendingProviderSwitch) throw new Error('A tunnel provider switch is already in progress');
+    // Record a no-op compensation snapshot before any validation/configuration side effect.
+    // Runtime compensation must not tear down the previous provider when a candidate is
+    // rejected before a tunnel is even configured.
+    this.lastRollback = {
+      restoredManagedTunnelId: this.managedTunnelId,
+      restoredActiveTunnelId: this.activeTunnelId,
+    };
+    if (!this.configured) throw new Error('Tunnel control plane is not configured');
     const providerId = request?.providerId ?? this.providerId ?? [...this.authorizedProviderIds][0];
     if (!providerId || !this.authorizedProviderIds.has(providerId))
       throw new Error('Requested tunnel provider is not authorized by this control plane');
@@ -176,7 +183,6 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
       previousActiveTunnelId,
       nextTunnelId: tunnel.id,
     };
-    this.lastRollback = undefined;
     try {
       const connection = await this.manager.connect(tunnel.id);
       this.managedTunnelId = tunnel.id;
@@ -348,7 +354,7 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
       previousRollback &&
       this.managedTunnelId === previousRollback.restoredManagedTunnelId &&
       this.activeTunnelId === previousRollback.restoredActiveTunnelId &&
-      this.manager.getTunnel(previousRollback.removedTunnelId) === undefined
+      (previousRollback.removedTunnelId === undefined || this.manager.getTunnel(previousRollback.removedTunnelId) === undefined)
     ) {
       return true;
     }
@@ -374,7 +380,7 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     if (!restored || this.pendingProviderSwitch) return false;
     if (this.managedTunnelId !== restored.restoredManagedTunnelId || this.activeTunnelId !== restored.restoredActiveTunnelId)
       return false;
-    if (this.manager.getTunnel(restored.removedTunnelId) !== undefined) return false;
+    if (restored.removedTunnelId !== undefined && this.manager.getTunnel(restored.removedTunnelId) !== undefined) return false;
     if (restored.restoredManagedTunnelId === undefined) return restored.restoredActiveTunnelId === undefined;
     if (this.manager.getTunnel(restored.restoredManagedTunnelId) === undefined) return false;
     return restored.restoredActiveTunnelId === undefined || this.verify(restored.restoredActiveTunnelId);
