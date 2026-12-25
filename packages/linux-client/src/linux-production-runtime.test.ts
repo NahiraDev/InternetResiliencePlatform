@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseDestination } from '@irp/routing';
 import { authorizeLinuxHost, CAP_NET_ADMIN } from './linux-host-authorization.js';
+import type { KillSwitch } from '@irp/tunnel';
 import {
   LinuxProductionRuntime,
   LinuxClientServer,
@@ -105,6 +106,7 @@ describe('LinuxProductionRuntime wiring', () => {
   it('composes existing DNS, tunnel, gateway and destination-verification ports into the canonical runtime', async () => {
     const tunnelPlane = {
       configured: true,
+      getKillSwitch: () => ({} as unknown as KillSwitch),
       connect: async () => ({
         tunnelId: 'tunnel-1',
         providerId: 'wireguard',
@@ -156,6 +158,7 @@ describe('LinuxProductionRuntime wiring', () => {
     let rollbackCalls = 0;
     const tunnelPlane = {
       configured: true,
+      getKillSwitch: () => ({} as unknown as KillSwitch),
       get activeTunnel() {
         return activeTunnel;
       },
@@ -195,6 +198,7 @@ describe('LinuxProductionRuntime wiring', () => {
   it('fails production runtime shutdown when an active tunnel cannot be rolled back', async () => {
     const tunnelPlane = {
       configured: true,
+      getKillSwitch: () => ({} as unknown as KillSwitch),
       activeTunnel: 'wg-unrecoverable',
       connect: async () => ({
         tunnelId: 'wg-unrecoverable',
@@ -244,6 +248,7 @@ describe('LinuxProductionRuntime wiring', () => {
     );
     const tunnelPlane = {
       configured: true,
+      getKillSwitch: () => ({} as unknown as KillSwitch),
       activeTunnel: undefined,
       managedTunnel: undefined,
       connect: async () => ({
