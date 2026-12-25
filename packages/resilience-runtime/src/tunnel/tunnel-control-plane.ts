@@ -340,6 +340,18 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
 
   async rollback(): Promise<boolean> {
     if (this.pendingProviderSwitch) return this.rollbackPendingProviderSwitch();
+    // Runtime compensation can call rollback again after connect() already compensated a
+    // failed provider candidate internally. Treat the second call as idempotent; never tear
+    // down the restored previous provider during duplicate compensation.
+    const previousRollback = this.lastRollback;
+    if (
+      previousRollback &&
+      this.managedTunnelId === previousRollback.restoredManagedTunnelId &&
+      this.activeTunnelId === previousRollback.restoredActiveTunnelId &&
+      this.manager.getTunnel(previousRollback.removedTunnelId) === undefined
+    ) {
+      return true;
+    }
     const tunnelId = this.managedTunnelId;
     if (tunnelId === undefined) return true;
     try {
