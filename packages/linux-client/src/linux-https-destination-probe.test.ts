@@ -56,11 +56,13 @@ class ScriptedRunner implements HttpsProbeCommandRunner {
       timeoutMs: options.timeoutMs,
       ...(options.env ? { env: options.env } : {}),
     });
-    const scripted = this.scripts.get(`${file}:${args[0]}`) ?? this.scripts.get(file);
-    if (scripted) return scripted;
+    const exactScript = this.scripts.get(`${file}:${args[0]}`);
+    if (exactScript) return exactScript;
     if (file === 'resolvectl' && args[0] === 'domain') {
       return { stdout: `Link 2 (${args[1]}): ~.\\n`, stderr: '', exitCode: 0, timedOut: false };
     }
+    const scripted = this.scripts.get(file);
+    if (scripted) return scripted;
     return { stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT', timedOut: false };
   }
 
