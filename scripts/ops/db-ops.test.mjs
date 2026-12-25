@@ -141,6 +141,16 @@ describe('issue #411 SQL and shell assets contain no committed secrets', () => {
     // it must still assert that a credential exists, without reading it
     expect(text).toMatch(/rolpassword IS NULL/);
   });
+
+  it('CI expands the restore rehearsal runtime password instead of passing a literal', () => {
+    const workflow = readFileSync(join(repo, '.github/workflows/ci.yml'), 'utf8');
+    expect(workflow).toContain(
+      'RUNTIME_TARGET_DATABASE_URL="postgresql://irp_runtime:$IRP_CI_RUNTIME_PASSWORD@127.0.0.1:5432/irp_ci_target"',
+    );
+    expect(workflow).not.toContain(
+      'RUNTIME_TARGET_DATABASE_URL="postgresql://irp_runtime:\\$IRP_CI_RUNTIME_PASSWORD',
+    );
+  });
 });
 
 describe('issue #411 alert rules match the metric surface the API exports', () => {
