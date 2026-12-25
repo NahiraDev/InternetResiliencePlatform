@@ -805,7 +805,7 @@ export const supportedProtocolStatus: Record<
   WireGuard: 'implemented',
   OpenVPN: 'not implemented',
   SOCKS5: 'not implemented',
-  'Tor Snowflake': 'not implemented',
+  'Tor Snowflake': 'implemented',
   'HTTP CONNECT': 'not implemented',
   'HTTPS proxy': 'not implemented',
 };

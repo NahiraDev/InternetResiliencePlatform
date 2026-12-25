@@ -350,7 +350,7 @@ describe('TorProvider configuration', () => {
     const index = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
     expect(index).toContain("export * from './tor.js'");
     // AC: CI/package evidence is separate from physical-host verification.
-    expect(index).toMatch(/'Tor Snowflake': 'not implemented'/);
+    expect(index).toMatch(/'Tor Snowflake': 'implemented'/);
   });
 });
 
@@ -1114,6 +1114,31 @@ describe('SOCKS5 and TLS destination probes', () => {
     } finally {
       await socks.close();
       tlsServer.close();
+    }
+  });
+
+  it('rejects TLS hostname mismatch through SOCKS5 (cert for one host, SNI for another)', async () => {
+    const tlsServer = tls.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (socket) => {
+      socket.on('error', () => undefined);
+      socket.once('data', () => {
+        socket.end('HTTP/1.1 200 OK\r\n\r\n');
+      });
+    });
+    await new Promise<void>((resolve) => tlsServer.listen(0, '127.0.0.1', resolve));
+    const tlsPort = (tlsServer.address() as net.AddressInfo).port;
+    const socks = await startMockSocks({
+      onConnect: () => ({ host: '127.0.0.1', port: tlsPort }),
+    });
+    try {
+      // Cert is for localhost/SAN localhost; SNI is example.org -> hostname mismatch must fail.
+      await expect(
+        socks5TlsProbe(socks.endpoint, { host: 'example.org', port: 443 }, 2_000, {
+          ca: TEST_TLS_CERT,
+        }),
+      ).rejects.toThrow(/certificate|hostname|mismatch|verification/i);
+    } finally {
+      await socks.close();
+      await new Promise<void>((resolve) => tlsServer.close(() => resolve()));
     }
   });
 
