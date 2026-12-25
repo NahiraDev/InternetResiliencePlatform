@@ -664,6 +664,10 @@ export function createLinuxNetworkControlPlane(
       provider: torIntegration.provider,
       controlPlane: torIntegration.controlPlane,
       autoConnect: true,
+      ...(wireGuard ? {
+        primaryProviderId: wireGuard.provider.id,
+        primaryAutoConnect: wireGuard.configuration.autoConnect,
+      } : {}),
       maxRecoveryAttempts: 2,
     }));
   }
