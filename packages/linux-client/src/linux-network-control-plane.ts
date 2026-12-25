@@ -282,6 +282,8 @@ const gatewayOwnedTunnel = (
     get managedTunnel() {
       return tunnel.managedTunnel;
     },
+    getKillSwitch: () => tunnel.getKillSwitch(),
+    providerIdForTunnel: (tunnelId) => tunnel.providerIdForTunnel?.(tunnelId),
     connect: refuse,
     reconnect: refuse,
     verify: (tunnelId) => tunnel.verify(tunnelId),
