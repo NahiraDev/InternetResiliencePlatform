@@ -118,7 +118,10 @@ function classifyDnsFailure(result: ProbeCommandResult): { code: string; detail:
   const text = detail.toLowerCase();
   if (result.timedOut || /timed out|timeout/.test(text)) return { code: 'DNS_TIMEOUT', detail };
   if (/nxdomain|name or service not known|no such name/.test(text)) return { code: 'DNS_NXDOMAIN', detail };
-  if (/servfail|dnssec|validation failure/.test(text)) return { code: 'DNS_VALIDATION_FAILED', detail };
+  // SERVFAIL is a generic resolver failure, not proof of DNSSEC validation failure.
+  // Keep the candidate-link recovery path available for generic SERVFAIL responses; only
+  // explicit DNSSEC/bogus/validation diagnostics are authoritative and must not be bypassed.
+  if (/dnssec|validation failure|\bbogus\b/.test(text)) return { code: 'DNS_VALIDATION_FAILED', detail };
   if (result.errorCode === 'ENOENT') return { code: 'DNS_RESOLVER_UNAVAILABLE', detail: 'resolvectl is not installed' };
   return { code: 'DNS_TRANSPORT_FAILED', detail: detail || 'candidate-link DNS query failed' };
 }
