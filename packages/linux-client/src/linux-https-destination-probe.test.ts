@@ -763,8 +763,6 @@ describe('interface-bound DNS resolution (#701)', () => {
           timeoutMs: options.timeoutMs,
           ...(options.env ? { env: options.env } : {}),
         });
-        const resolveIndex = args.indexOf('--resolve');
-        const bootstrapMapping = args[resolveIndex + 1];
         if (url.includes('cloudflare')) {
           return { stdout: '', stderr: 'first bootstrap address failed', exitCode: 1, timedOut: false };
         }
@@ -787,5 +785,7 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(dohCallsWithArgs[1]?.args).toContain('cloudflare-dns.com:443:1.0.0.1');
     expect(dohCallsWithArgs[2]?.args).toContain('dns.google:443:8.8.8.8');
     expect(dohCallsWithArgs.every((call) => call.env?.NO_PROXY === '*')).toBe(true);
+    expect(dohCallsWithArgs.every((call) => call.env?.no_proxy === '*')).toBe(true);
+    expect(dohCallsWithArgs.every((call) => call.args.includes('--interface') && call.args.includes('eth0'))).toBe(true);
   });
 });
