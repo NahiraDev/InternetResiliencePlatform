@@ -15,9 +15,17 @@ export class SubsystemDecisionAdapter implements DecisionProvider {
       const tunnelProviderId = i.metadata['tunnelProviderId'];
       const reconnect = i.metadata['reconnect'];
       const recoveryExhausted = i.metadata['recoveryExhausted'] === true;
+      const providerId =
+        typeof tunnelProviderId === 'string' && /^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(tunnelProviderId)
+          ? tunnelProviderId
+          : undefined;
+      const providerCausePrefix = providerId
+        ? `tunnel_${providerId.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_`
+        : undefined;
       if (
-        i.rootCause.startsWith('tunnel_wireguard_') &&
-        tunnelProviderId === 'wireguard' &&
+        providerCausePrefix !== undefined &&
+        i.rootCause.startsWith(providerCausePrefix) &&
+        i.affectedComponents.includes('tunnel') &&
         typeof reconnect === 'boolean' &&
         !recoveryExhausted
       ) {
@@ -29,7 +37,7 @@ export class SubsystemDecisionAdapter implements DecisionProvider {
           i.confidence,
           ['tunnel.write'],
           {
-            providerId: 'wireguard',
+            providerId,
             ...(typeof i.metadata['tunnelId'] === 'string' ? { tunnelId: i.metadata['tunnelId'] } : {}),
             reconnect,
           },
