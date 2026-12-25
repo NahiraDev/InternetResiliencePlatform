@@ -24,6 +24,7 @@ export interface LinuxWireGuardObservationProviderOptions {
 export class LinuxWireGuardObservationProvider implements ObservationProvider {
   readonly id = 'linux-wireguard-runtime';
   private recoveryAttempts = 0;
+  private initialConnectExhaustedReported = false;
   private readonly maxRecoveryAttempts: number;
 
   constructor(private readonly options: LinuxWireGuardObservationProviderOptions) {
@@ -52,7 +53,11 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
         return { providerId: this.id, observations: [], collectedAt, errors: [] };
       }
       const recoveryExhausted = this.recoveryAttempts >= this.maxRecoveryAttempts;
+      if (recoveryExhausted && this.initialConnectExhaustedReported) {
+        return { providerId: this.id, observations: [], collectedAt, errors: [] };
+      }
       if (!recoveryExhausted) this.recoveryAttempts += 1;
+      if (recoveryExhausted) this.initialConnectExhaustedReported = true;
       return {
         providerId: this.id,
         collectedAt,
@@ -84,6 +89,7 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
 
     if (healthy) {
       this.recoveryAttempts = 0;
+      this.initialConnectExhaustedReported = false;
       return {
         providerId: this.id,
         collectedAt,
