@@ -352,7 +352,7 @@ jobs:
       # Real PostgreSQL for the identity/auth integration tests (apps/api). CI=true makes a missing
       # IRP_TEST_DATABASE_URL a hard failure, so these tests can never be silently skipped.
       postgres:
-        image: postgres:16
+        image: postgres:17.12
         env:
           POSTGRES_USER: irp
           POSTGRES_PASSWORD: irp_ci_postgres_password
