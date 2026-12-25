@@ -134,21 +134,29 @@ export interface ProbeCommandResult {
   readonly aborted?: boolean;
 }
 
+/** Safe options for one child command; environment overrides are merged with the host environment. */
+export interface ProbeCommandRunOptions {
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
 /** Pluggable runner so the mapping logic can be unit tested without spawning processes. */
 export interface HttpsProbeCommandRunner {
-  run(file: string, args: readonly string[], options: { timeoutMs: number; signal?: AbortSignal }): Promise<ProbeCommandResult>;
+  run(file: string, args: readonly string[], options: ProbeCommandRunOptions): Promise<ProbeCommandResult>;
 }
 
 export class ExecFileProbeCommandRunner implements HttpsProbeCommandRunner {
   async run(
     file: string,
     args: readonly string[],
-    options: { timeoutMs: number; signal?: AbortSignal },
+    options: ProbeCommandRunOptions,
   ): Promise<ProbeCommandResult> {
     try {
       const result = await execFileAsync(file, [...args], {
         timeout: options.timeoutMs,
         ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
         maxBuffer: 64 * 1024,
         windowsHide: true,
       });
@@ -242,18 +250,35 @@ async function resolveHostname(host: string, signal?: AbortSignal): Promise<stri
   }
 }
 
+/**
+ * Provider hostnames are pinned to their documented anycast bootstrap IPs with curl --resolve.
+ * This prevents curl from using the machine's default resolver to bootstrap the DoH server.
+ * Keep at least two addresses per provider so a single anycast/IP failure can rotate safely.
+ */
 const DOH_ENDPOINTS = [
-  'https://cloudflare-dns.com/dns-query',
-  'https://dns.google/dns-query',
-  'https://doh.opendns.com/dns-query',
+  {
+    url: 'https://cloudflare-dns.com/dns-query',
+    hostname: 'cloudflare-dns.com',
+    bootstrapAddresses: ['1.1.1.1', '1.0.0.1'],
+  },
+  {
+    url: 'https://dns.google/dns-query',
+    hostname: 'dns.google',
+    bootstrapAddresses: ['8.8.8.8', '8.8.4.4'],
+  },
+  {
+    url: 'https://dns.opendns.com/dns-query',
+    hostname: 'dns.opendns.com',
+    bootstrapAddresses: ['208.67.222.222', '208.67.220.220'],
+  },
 ] as const;
 
 /**
- * Attempts interface-bound DNS-over-HTTPS resolution using curl.
- * Uses trusted public DoH endpoints and binds the transport to the candidate interface
- * so the resolver path itself is scoped to the underlay under test. This is a recovery
- * path when the host resolver or resolvectl cannot provide an answer. Private/split-DNS
- * names are never sent to public DoH. Endpoints are tried in order until one succeeds.
+ * Attempts DNS-over-HTTPS recovery without allowing a hidden global resolver or proxy path.
+ * Each DoH hostname is bootstrapped with a documented IP via --resolve, the transport is
+ * bound to the candidate interface, and proxy environment variables are cleared for this
+ * child process. TLS still validates the endpoint hostname. Private/split-DNS names are
+ * never sent to public DoH. Providers and bootstrap IPs are tried in order until one succeeds.
  */
 async function resolveHostnameViaDoh(
   host: string,
@@ -268,36 +293,63 @@ async function resolveHostnameViaDoh(
     return { addresses: [], source: 'system', failureCode: 'DNS_SPLIT_SCOPE', detail: 'private name not sent to public DoH' };
   }
   let lastDetail = 'DoH query returned no address';
-  for (const dohUrl of DOH_ENDPOINTS) {
-    try {
-      const result = await runner.run(
-        curlBinary,
-        [
-          '--silent',
-          '--show-error',
-          '--interface',
-          interfaceName,
-          '--noproxy',
-          '*',
-          '--doh-url',
-          dohUrl,
-          '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
-          '--max-time', String(Math.min(timeoutMs / 1000, 5)),
-          '-o', '/dev/null',
-          '-w', '%{remote_ip}',
-          `https://${host}/`,
-        ],
-        { timeoutMs: Math.min(timeoutMs, 6_000), ...(signal ? { signal } : {}) },
-      );
-      if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
-        const ip = result.stdout.trim();
-        return { addresses: [ip], source: 'doh' };
+  const proxyIsolatedEnvironment: NodeJS.ProcessEnv = {
+    NO_PROXY: '*',
+    no_proxy: '*',
+    HTTP_PROXY: '',
+    HTTPS_PROXY: '',
+    ALL_PROXY: '',
+    http_proxy: '',
+    https_proxy: '',
+    all_proxy: '',
+  };
+  for (const endpoint of DOH_ENDPOINTS) {
+    for (const bootstrapAddress of endpoint.bootstrapAddresses) {
+      if (signal?.aborted) {
+        return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
       }
-      if (result.aborted || signal?.aborted) return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
-      lastDetail = result.stderr || `DoH endpoint ${dohUrl} returned no address`;
-    } catch (error) {
-      if (signal?.aborted) return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
-      lastDetail = error instanceof Error ? error.message : String(error);
+      const bootstrap = `${endpoint.hostname}:443:${bootstrapAddress}`;
+      try {
+        const result = await runner.run(
+          curlBinary,
+          [
+            '--silent',
+            '--show-error',
+            '--interface',
+            interfaceName,
+            '--noproxy',
+            '*',
+            '--resolve',
+            bootstrap,
+            '--doh-url',
+            endpoint.url,
+            '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
+            '--max-time', String(Math.min(timeoutMs / 1000, 5)),
+            '-o', '/dev/null',
+            '-w', '%{remote_ip}',
+            `https://${host}/`,
+          ],
+          {
+            timeoutMs: Math.min(timeoutMs, 6_000),
+            env: proxyIsolatedEnvironment,
+            ...(signal ? { signal } : {}),
+          },
+        );
+        if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
+          const ip = result.stdout.trim();
+          return { addresses: [ip], source: 'doh' };
+        }
+        if (result.aborted || signal?.aborted) {
+          return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+        }
+        lastDetail = result.stderr ||
+          `DoH endpoint ${endpoint.url} at bootstrap ${bootstrapAddress} returned no address`;
+      } catch (error) {
+        if (signal?.aborted) {
+          return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+        }
+        lastDetail = error instanceof Error ? error.message : String(error);
+      }
     }
   }
   return { addresses: [], source: 'doh', failureCode: 'DNS_TRANSPORT_FAILED', detail: lastDetail };
