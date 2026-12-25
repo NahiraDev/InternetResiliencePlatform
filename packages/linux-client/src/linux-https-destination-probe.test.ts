@@ -716,6 +716,22 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(result.code).toBe('DNS_SCOPE_UNVERIFIED');
     expect(runner.calls.some((call) => call.args.includes('--doh-url'))).toBe(false);
   });
+  it('preserves explicit DNSSEC validation failures instead of bypassing them with public DoH', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl:query', {
+      stdout: '', stderr: 'DNSSEC validation failed: DNSKEY is bogus', exitCode: 1, timedOut: false,
+    });
+
+    const result = await probe.probe('signed.example.com');
+
+    expect(result).toMatchObject({
+      outcome: 'dns-transport-failed',
+      code: 'DNS_VALIDATION_FAILED',
+      interface: 'eth0',
+    });
+    expect(runner.calls.some((call) => call.args.includes('--doh-url'))).toBe(false);
+  });
+
   it('preserves NXDOMAIN instead of bypassing it with public DoH', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
     runner.setScript('resolvectl', {
