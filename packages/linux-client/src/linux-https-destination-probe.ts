@@ -45,7 +45,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { resolve4, resolve6 } from 'node:dns';
+import { Resolver } from 'node:dns/promises'
 import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type { CanonicalDestinationOutcome, RuntimeContext } from '@irp/resilience-runtime';
@@ -74,6 +74,7 @@ export type HttpsProbeOutcome =
   | 'tls-failed'
   | 'http-failed'
   | 'timeout'
+  | 'cancelled'
   | 'unreachable'
   | 'error'
   | 'unavailable';
@@ -130,22 +131,24 @@ export interface ProbeCommandResult {
   /** Spawn-level error code such as `ENOENT` when the binary could not be started. */
   readonly errorCode?: string;
   readonly timedOut: boolean;
+  readonly aborted?: boolean;
 }
 
 /** Pluggable runner so the mapping logic can be unit tested without spawning processes. */
 export interface HttpsProbeCommandRunner {
-  run(file: string, args: readonly string[], options: { timeoutMs: number }): Promise<ProbeCommandResult>;
+  run(file: string, args: readonly string[], options: { timeoutMs: number; signal?: AbortSignal }): Promise<ProbeCommandResult>;
 }
 
 export class ExecFileProbeCommandRunner implements HttpsProbeCommandRunner {
   async run(
     file: string,
     args: readonly string[],
-    options: { timeoutMs: number },
+    options: { timeoutMs: number; signal?: AbortSignal },
   ): Promise<ProbeCommandResult> {
     try {
       const result = await execFileAsync(file, [...args], {
         timeout: options.timeoutMs,
+        ...(options.signal ? { signal: options.signal } : {}),
         maxBuffer: 64 * 1024,
         windowsHide: true,
       });
@@ -157,13 +160,16 @@ export class ExecFileProbeCommandRunner implements HttpsProbeCommandRunner {
         code?: number | string;
         killed?: boolean;
         signal?: string;
+        name?: string;
       };
+      const aborted = failure.name === 'AbortError' || failure.code === 'ABORT_ERR';
       return {
         stdout: failure.stdout ?? '',
         stderr: failure.stderr ?? failure.message ?? 'command failed',
         exitCode: typeof failure.code === 'number' ? failure.code : 1,
         ...(typeof failure.code === 'string' ? { errorCode: failure.code } : {}),
-        timedOut: failure.killed === true || failure.signal === 'SIGTERM',
+        timedOut: !aborted && (failure.killed === true || failure.signal === 'SIGTERM'),
+        ...(aborted ? { aborted: true } : {}),
       };
     }
   }
@@ -213,20 +219,27 @@ function clampTimeout(timeoutMs: number | undefined): number {
   return Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(MIN_PROBE_TIMEOUT_MS, Math.trunc(requested)));
 }
 
-/** Resolves a hostname to IPv4 and IPv6 addresses using the system resolver. */
-async function resolveHostname(host: string): Promise<string[]> {
-  const v4 = await promisify(resolve4)(host).catch(() => [] as string[]);
-  const v6 = await promisify(resolve6)(host).catch(() => [] as string[]);
-  // Deduplicate while preserving order: IPv4 first, then IPv6.
-  const seen = new Set<string>();
-  const addresses: string[] = [];
-  for (const addr of [...v4, ...v6]) {
-    if (!seen.has(addr)) {
-      seen.add(addr);
-      addresses.push(addr);
+/** Resolves both address families with a private resolver that can be cancelled. */
+async function resolveHostname(host: string, signal?: AbortSignal): Promise<string[]> {
+  const resolver = new Resolver();
+  const cancel = () => resolver.cancel();
+  if (signal?.aborted) throw Object.assign(new Error('DNS lookup cancelled'), { code: 'ABORT_ERR' });
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const [v4, v6] = await Promise.all([
+      resolver.resolve4(host).catch(() => [] as string[]),
+      resolver.resolve6(host).catch(() => [] as string[]),
+    ]);
+    if (signal?.aborted) throw Object.assign(new Error('DNS lookup cancelled'), { code: 'ABORT_ERR' });
+    const seen = new Set<string>();
+    const addresses: string[] = [];
+    for (const addr of [...v4, ...v6]) {
+      if (!seen.has(addr)) { seen.add(addr); addresses.push(addr); }
     }
+    return addresses;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
-  return addresses;
 }
 
 const DOH_ENDPOINTS = [
@@ -248,7 +261,9 @@ async function resolveHostnameViaDoh(
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
   curlBinary: string,
+  signal?: AbortSignal,
 ): Promise<ResolvedHostname> {
+  if (signal?.aborted) return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
   if (isSplitDnsName(host)) {
     return { addresses: [], source: 'system', failureCode: 'DNS_SPLIT_SCOPE', detail: 'private name not sent to public DoH' };
   }
@@ -272,14 +287,16 @@ async function resolveHostnameViaDoh(
           '-w', '%{remote_ip}',
           `https://${host}/`,
         ],
-        { timeoutMs: Math.min(timeoutMs, 6_000) },
+        { timeoutMs: Math.min(timeoutMs, 6_000), ...(signal ? { signal } : {}) },
       );
       if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
         const ip = result.stdout.trim();
         return { addresses: [ip], source: 'doh' };
       }
+      if (result.aborted || signal?.aborted) return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
       lastDetail = result.stderr || `DoH endpoint ${dohUrl} returned no address`;
     } catch (error) {
+      if (signal?.aborted) return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
       lastDetail = error instanceof Error ? error.message : String(error);
     }
   }
@@ -301,16 +318,19 @@ async function resolveHostnameOnInterface(
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
   curlBinary: string,
+  signal?: AbortSignal,
 ): Promise<ResolvedHostname> {
+  if (signal?.aborted) return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
   let primaryFailure: { code: string; detail: string };
 
   try {
     const result = await runner.run(
       'resolvectl',
       ['query', `--interface=${interfaceName}`, host],
-      { timeoutMs: Math.min(timeoutMs, 3_000) },
+      { timeoutMs: Math.min(timeoutMs, 3_000), ...(signal ? { signal } : {}) },
     );
 
+    if (result.aborted || signal?.aborted) return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
     if (result.exitCode === 0 && result.stdout) {
       const addresses: string[] = [];
       const seen = new Set<string>();
@@ -329,12 +349,15 @@ async function resolveHostnameOnInterface(
       primaryFailure = classifyDnsFailure(result);
     }
   } catch (error) {
+    if (signal?.aborted) return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
     const detail = error instanceof Error ? error.message : String(error);
     primaryFailure = {
       code: /timeout/i.test(detail) ? 'DNS_TIMEOUT' : 'DNS_TRANSPORT_FAILED',
       detail,
     };
   }
+
+  if (signal?.aborted || primaryFailure.code === 'DNS_CANCELLED') return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
 
   if (isSplitDnsName(host)) {
     return {
@@ -356,7 +379,7 @@ async function resolveHostnameOnInterface(
     };
   }
 
-  const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs, curlBinary);
+  const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs, curlBinary, signal);
   if (doh.addresses.length > 0) return doh;
 
   return {
