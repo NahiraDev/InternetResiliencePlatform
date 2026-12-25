@@ -26,7 +26,7 @@ const decide = (engine: RoutingEngine, destination: RoutingDestination) =>
   engine.decide({ destination });
 
 describe('managed Tor path in the canonical RoutingEngine', () => {
-  const external = parseDestination('203.0.114.10');
+  const external = { ...parseDestination('203.0.114.10'), protocol: 'tcp' };
 
   it('is selected and committed without a kernel once egress re-verifies', async () => {
     const { engine } = setup({ ready: true, healthy: true });
@@ -52,6 +52,8 @@ describe('managed Tor path in the canonical RoutingEngine', () => {
     ['private address', parseDestination('192.168.1.10')],
     ['UDP', { ...external, protocol: 'udp' }],
     ['QUIC', { ...external, protocol: 'quic' }],
+    ['unknown protocol', { ...external, protocol: 'gre' }],
+    ['missing protocol', { ...external, protocol: undefined }],
   ])('is never offered for %s', async (_name, destination) => {
     const { engine } = setup({ ready: true, healthy: true });
     expect((await decide(engine, destination)).selected).toBeUndefined();
