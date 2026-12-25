@@ -247,6 +247,7 @@ async function resolveHostnameViaDoh(
   interfaceName: string,
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
+  curlBinary: string,
 ): Promise<ResolvedHostname> {
   if (isSplitDnsName(host)) {
     return { addresses: [], source: 'system', failureCode: 'DNS_SPLIT_SCOPE', detail: 'private name not sent to public DoH' };
@@ -255,12 +256,16 @@ async function resolveHostnameViaDoh(
   for (const dohUrl of DOH_ENDPOINTS) {
     try {
       const result = await runner.run(
-        'curl',
+        curlBinary,
         [
           '--silent',
           '--show-error',
-          '--interface', interfaceName,
-          '--doh-url', dohUrl,
+          '--interface',
+          interfaceName,
+          '--noproxy',
+          '*',
+          '--doh-url',
+          dohUrl,
           '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
           '--max-time', String(Math.min(timeoutMs / 1000, 5)),
           '-o', '/dev/null',
@@ -295,6 +300,7 @@ async function resolveHostnameOnInterface(
   interfaceName: string,
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
+  curlBinary: string,
 ): Promise<ResolvedHostname> {
   let primaryFailure: { code: string; detail: string };
 
@@ -339,7 +345,7 @@ async function resolveHostnameOnInterface(
     };
   }
 
-  const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
+  const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs, curlBinary);
   if (doh.addresses.length > 0) return doh;
 
   return {
@@ -476,7 +482,13 @@ export class LinuxHttpsDestinationProbe {
     if (cached) this.dnsCache.delete(key);
     const pending = this.dnsInFlight.get(key);
     if (pending) return pending;
-    const query = resolveHostnameOnInterface(host, interfaceName, this.runner, this.timeoutMs);
+    const query = resolveHostnameOnInterface(
+      host,
+      interfaceName,
+      this.runner,
+      this.timeoutMs,
+      this.curlBinary,
+    );
     this.dnsInFlight.set(key, query);
     try {
       const result = await query;
