@@ -63,6 +63,8 @@ export interface CanonicalTunnelControlPlane {
   readonly activeTunnel?: string | undefined;
   /** Managed tunnel ID remains available for recovery when its last connect failed. */
   readonly managedTunnel?: string | undefined;
+  /** Read-only provider ownership for the currently managed tunnel. */
+  providerIdForTunnel?(tunnelId: string): string | undefined;
   /** Read-only ownership of the configured interface name. */
   inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
   /**
