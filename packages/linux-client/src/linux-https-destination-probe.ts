@@ -376,7 +376,7 @@ function formatUrlHost(host: string): string {
 /** Whether a string is an IP literal (IPv4 or IPv6). Brackets are stripped before checking. */
 function isIpLiteral(value: string): boolean {
   const clean = value.replaceAll('[', '').replaceAll(']', '');
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || /^[0-9a-fA-F:]+$/.test(clean);
+  return isIP(clean) !== 0;
 }
 
 /** Increments an IPv4 address by one. Returns undefined on overflow. */
