@@ -27,7 +27,6 @@ import {
 } from '@irp/routing';
 import {
   createLinuxNetworkControlPlane,
-  LinuxTorFallback,
   LinuxObservationProvider,
   readLinuxNetworkingEnvironment,
   diagnoseLinuxProvisioning,
@@ -186,6 +185,12 @@ export class RuntimeDaemonHost {
           registerStarlink: process.env.IRP_STARLINK_ENABLED === '1',
           ...(this.stateDirectory ? { stateDirectory: this.stateDirectory } : {}),
           ...(this.networking.wireGuard ? { wireGuard: this.networking.wireGuard } : {}),
+          ...(this.networking.torFallback
+            ? { torFallback: {
+                socksPort: this.networking.torFallback.socksPort,
+                dataDirectoryRoot: join(this.stateDirectory ?? '/var/lib/irp', 'tor'),
+              } }
+            : {}),
           ...(this.networking.gatewaySelection
             ? { gatewaySelection: this.networking.gatewaySelection }
             : {}),
@@ -233,7 +238,9 @@ export class RuntimeDaemonHost {
   };
   /** The configured tunnel; absent when none is configured. */
   readonly tunnelPlane =
-    this.linuxPlane?.wireGuard?.controlPlane ?? this.linuxPlane?.enrolledGateways?.controlPlane;
+    this.linuxPlane?.wireGuard?.controlPlane ??
+    this.linuxPlane?.enrolledGateways?.controlPlane ??
+    this.linuxPlane?.torIntegration?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
   /**
    * Canonical gateway registry — no second inventory is maintained.
@@ -969,25 +976,6 @@ export class RuntimeDaemonHost {
     await this.plugins.start();
     this.lifecycle = 'running';
     this.scheduler.start();
-    this.startTorFallback();
-  }
-  private torFallback: LinuxTorFallback | undefined;
-  /** Set by the process entrypoint so fallback state reaches the service log. */
-  torFallbackLog: ((status: string, detail: Record<string, unknown>) => void) | undefined;
-
-  private startTorFallback(): void {
-    const settings = this.networking.torFallback;
-    if (!settings || !this.linuxPlane || this.torFallback) return;
-    this.torFallback = new LinuxTorFallback({
-      socksPort: settings.socksPort,
-      dataDirectoryRoot: join(this.stateDirectory ?? '/var/lib/irp', 'tor'),
-      routing: this.linuxPlane.routing,
-      onStatus: (status, detail) => {
-        this.torFallbackLog?.(status, detail);
-        void this.runtime.events.emit(`daemon.tor-fallback-${status}`, detail);
-      },
-    });
-    this.torFallback.start();
   }
 
   /** Starts the control socket when a path is configured (owner-only unless configured otherwise). */
@@ -1643,8 +1631,6 @@ export class RuntimeDaemonHost {
     this.linuxPlane?.uplinkFailover?.stopProbing();
     this.linuxPlane?.uplinkFailoverIPv6?.stopProbing();
     this.scheduler.stop();
-    await this.torFallback?.stop();
-    this.torFallback = undefined;
     // Stop taking new requests, then let any cycle already running reach verification or its own
     // rollback. Exiting mid-mutation would leave an unverified change for the next start to undo.
     await this.controlServer?.stop();
@@ -1655,6 +1641,15 @@ export class RuntimeDaemonHost {
       await this.runtime.events.emit('daemon.shutdown-with-active-cycle', {
         waitedMs: SHUTDOWN_DRAIN_MS,
       });
+    // Tor is an application-scoped managed process. Once cycles drain, release it through the
+    // same canonical tunnel plane, then terminate the provider's child-process supervisor.
+    try {
+      await this.linuxPlane?.torIntegration?.stop();
+    } catch (error) {
+      await this.runtime.events.emit('daemon.tor-fallback-stop-failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     // A committed gateway deliberately survives a service restart; the next start re-adopts it.
     if (this.authorization.effectiveMode !== 'simulation') await this.restoreDns('shutdown');
     await this.plugins.stop();
@@ -1931,8 +1926,6 @@ if (process.argv[1]?.endsWith('index.js')) {
   // degraded network is exactly when the operator needs `irp status` to answer (lifecycle is
   // reported as it progresses; cycles are refused with 409 until the daemon is running).
   const controlSocket = await host.startControl();
-  host.torFallbackLog = (status, detail) =>
-    daemon.logger.info(`tor fallback ${status}`, detail);
   await host.start();
   await daemon.start();
   daemon.logger.info('daemon ready', {
