@@ -927,6 +927,7 @@ export class LinuxHttpsDestinationProbe {
       case 'dns-timeout':
       case 'dns-unavailable':
       case 'dns-transport-failed':
+      case 'cancelled':
         return {
           status: 'unknown',
           service: target,
