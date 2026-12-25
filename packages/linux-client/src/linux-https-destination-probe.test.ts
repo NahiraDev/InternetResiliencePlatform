@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
+import { resolve4, resolve6 } from 'node:dns';
 import type { RuntimeContext } from '@irp/resilience-runtime';
 import {
   LinuxHttpsDestinationProbe,
@@ -540,7 +541,7 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(curlCall?.args).toContain('--noproxy');
   });
 
-  it('falls back to system resolver when resolvectl returns no addresses', async () => {
+  it('fails closed instead of using the global resolver when candidate-link DNS and DoH fail', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'wlan0' });
     runner.setScript('resolvectl', {
       stdout: '',
@@ -548,12 +549,24 @@ describe('interface-bound DNS resolution (#701)', () => {
       exitCode: 1,
       timedOut: false,
     });
-    runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
+    runner.setScript('curl', curlError(7, 'candidate-link DoH connection failed'));
+    vi.mocked(resolve4).mockClear();
+    vi.mocked(resolve6).mockClear();
 
     const result = await probe.probe('example.com');
-    expect(result.outcome).toBe('ok');
-    expect(result.ip).toBe('198.51.100.10'); // from mocked system DNS
-    expect(runner.calls.some((c) => c.file === 'resolvectl')).toBe(true);
+
+    expect(result).toMatchObject({
+      outcome: 'dns-transport-failed',
+      code: 'DNS_TRANSPORT_FAILED',
+      interface: 'wlan0',
+    });
+    expect(resolve4).not.toHaveBeenCalled();
+    expect(resolve6).not.toHaveBeenCalled();
+
+    const curlCalls = runner.calls.filter((call) => call.file === 'curl');
+    expect(curlCalls).toHaveLength(3);
+    expect(curlCalls.every((call) => call.args.includes('--doh-url'))).toBe(true);
+    expect(curlCalls.every((call) => call.args.includes('wlan0'))).toBe(true);
   });
 
   it('caches candidate-link answers and coalesces repeated destination probes', async () => {
