@@ -22,18 +22,16 @@
 ## Exact-main CI — SHA `a95907857763473222cba392231cfe49f07660fa`
 
 Last checked 2026-12-26:
-- System Assurance: success.
-- Runtime Lab: success.
-- Code Quality: success.
-- Main CI: pending; no jobs exposed at the last query.
-- Linux Daemon Package: in progress; package build and clean Debian 13 systemd install passed, packaged namespace soak still running.
-- Docker Publish failed on predecessor SHA `4303f92986759d90531f340a0e841fb00558eb16`; inspect logs and verify exact-SHA eligibility against the CI contract before deciding whether it blocks Linux distribution.
+- System Assurance, Runtime Lab and Code Quality: success.
+- Linux Daemon Package on exact main SHA: success — `.deb` build, clean Debian 13 systemd install and packaged namespace soak all passed. Physical-host acceptance remains separate.
+- Main CI: pending at last poll; run [51853693543](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51853693543).
+- Docker Publish on predecessor SHA stopped at the stale commit ancestry guard (`0f816251...` not an ancestor of main); Trivy had zero findings before the guard. Do not bypass or publish stale SHA.
 
 ## Current implementation ownership
 
 **Branch:** `fix/issue-730-candidate-dns-fail-closed`  
 **Base:** `a95907857763473222cba392231cfe49f07660fa`  
-**Current slice:** remove global Node DNS fallback once a candidate interface is selected. Candidate resolution is restricted to that link's `resolvectl` lookup and interface-bound DoH recovery for public names; failure remains a classified DNS failure. The regression test proves `resolve4`/`resolve6` are not invoked on that candidate failure path. Exact-head test/CI evidence is still required; local tests have not been run in this session.
+**Current slice:** candidate DNS fails closed instead of borrowing process-wide Node DNS after the bound `resolvectl` and DoH paths fail. DoH uses the configured curl binary, binds to the candidate interface, pins resolver hostnames to documented anycast bootstrap IPs using `--resolve`, and clears upper/lower-case proxy environment variables (`NO_PROXY=*`, `HTTPS_PROXY/ALL_PROXY` and HTTP variants empty). Tests cover no global DNS fallback, resolver bootstrap/failover mappings, DoH proxy isolation, candidate interface binding, custom curl binary and SNI fixture. In-flight lookups are coalesced; actual response TTL propagation and authenticated/rotatable bootstrap policy remain open. Exact-head CI is required; local tests have not been run in this session.
 
 ## Remaining priority order
 
