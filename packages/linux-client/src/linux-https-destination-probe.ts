@@ -511,7 +511,9 @@ export class LinuxHttpsDestinationProbe {
     this.transferBytes = options.transferBytes ?? 0;
   }
 
-  private async resolveOnCandidate(host: string, interfaceName: string): Promise<ResolvedHostname> {
+  private async resolveOnCandidate(host: string, interfaceName: string, signal?: AbortSignal): Promise<ResolvedHostname> {
+    // Do not share caller-cancellable work: one abort must not cancel another probe's lookup.
+    if (signal) return resolveHostnameOnInterface(host, interfaceName, this.runner, this.timeoutMs, this.curlBinary, signal);
     const key = `${interfaceName.toLowerCase()}\0${host.toLowerCase()}`;
     const pending = this.dnsInFlight.get(key);
     if (pending) return pending;
@@ -539,8 +541,12 @@ export class LinuxHttpsDestinationProbe {
    * unintended resolver, and (c) curl connects to the address we chose. `curl --interface` binds
    * the socket to the named interface via `SO_BINDTODEVICE`.
    */
-  async probe(host: string, port: number = this.options.port): Promise<HttpsProbeResult> {
+  async probe(host: string, port: number = this.options.port, signal?: AbortSignal): Promise<HttpsProbeResult> {
     const base = { host, port };
+    const cancelled = (): HttpsProbeResult => ({ ...base, outcome: 'cancelled', ip: undefined,
+      interface: this.options.interfaceName, latencyMs: 0, code: 'PROBE_CANCELLED',
+      detail: 'the destination probe was cancelled by its caller' });
+    if (signal?.aborted) return cancelled();
     if (!Number.isInteger(port) || port < 1 || port > 65_535) {
       return {
         ...base,
@@ -589,13 +595,14 @@ export class LinuxHttpsDestinationProbe {
       let resolution: ResolvedHostname;
       try {
         if (bound !== undefined) {
-          resolution = await this.resolveOnCandidate(host, bound);
+          resolution = await this.resolveOnCandidate(host, bound, signal);
           resolved = resolution.addresses;
         } else {
-          resolved = await resolveHostname(host);
+          resolved = await resolveHostname(host, signal);
           resolution = { addresses: resolved, source: 'system' };
         }
       } catch (error) {
+        if (signal?.aborted || (error && typeof error === 'object' && 'code' in error && error.code === 'ABORT_ERR')) return cancelled();
         return {
           ...base,
           outcome: 'unavailable',
@@ -610,7 +617,7 @@ export class LinuxHttpsDestinationProbe {
         const code = resolution.failureCode ?? 'DNS_NO_RESULTS';
         return {
           ...base,
-          outcome: code === 'DNS_NXDOMAIN' ? 'dns-nxdomain' : code === 'DNS_TIMEOUT' ? 'dns-timeout' :
+          outcome: code === 'DNS_CANCELLED' ? 'cancelled' : code === 'DNS_NXDOMAIN' ? 'dns-nxdomain' : code === 'DNS_TIMEOUT' ? 'dns-timeout' :
             code === 'DNS_RESOLVER_UNAVAILABLE' ? 'dns-unavailable' : 'dns-transport-failed',
           ip: undefined,
           interface: bound,
@@ -647,6 +654,7 @@ export class LinuxHttpsDestinationProbe {
     // tls-failed) stop iteration. The selected address is recorded in the result.
     let lastResult: HttpsProbeResult | undefined;
     for (const probeIp of probeAddresses) {
+      if (signal?.aborted) return cancelled();
       const started = Date.now();
       const curlArgs: string[] = [];
       if (bound !== undefined) curlArgs.push('--interface', bound);
@@ -696,9 +704,11 @@ export class LinuxHttpsDestinationProbe {
         // Let curl return its own timeout/TLS exit code before the outer process
         // deadline kills it. maxTimeMs is also passed to curl's --max-time above.
         timeoutMs: maxTimeMs + PROBE_PROCESS_SLACK_MS,
+        ...(signal ? { signal } : {}),
       });
       const elapsedMs = Date.now() - started;
 
+      if (result.aborted || signal?.aborted) return cancelled();
       if (result.errorCode === 'ENOENT') {
         return {
           ...base,
