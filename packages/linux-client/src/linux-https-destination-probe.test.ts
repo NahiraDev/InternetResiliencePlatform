@@ -781,8 +781,11 @@ describe('interface-bound DNS resolution (#701)', () => {
     const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
     runner.setScript('resolvectl', { stdout: '', stderr: 'unavailable', exitCode: 1, timedOut: false });
     runner.run = async (file, args, options) => {
+      if (file === 'resolvectl' && args[0] === 'domain') {
+        return { stdout: `Link 2 (${args[1]}):\\n`, stderr: '', exitCode: 0, timedOut: false };
+      }
       if (file === 'curl' && args.includes('--doh-url')) {
-        runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
+        runner.calls.push({ file, args, timeoutMs: options.timeoutMs, ...(options.env ? { env: options.env } : {}) });
         return { stdout: '999.999.999.999', stderr: '', exitCode: 0, timedOut: false };
       }
       return { stdout: '', stderr: 'failed', exitCode: 7, timedOut: false };
