@@ -125,6 +125,12 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     return this.managedTunnelId;
   }
 
+  providerIdForTunnel(tunnelId: string): string | undefined {
+    const tunnel = this.manager.getTunnel(tunnelId);
+    if (!tunnel || !this.authorizedProviderIds.has(tunnel.providerId)) return undefined;
+    return tunnel.providerId;
+  }
+
   async connect(request?: { providerId?: string; configuration?: TunnelConfiguration }): Promise<{
     tunnelId: string;
     providerId: string;
