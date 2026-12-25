@@ -610,4 +610,37 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(dohCall?.args).toContain('--interface');
     expect(dohCall?.args).toContain('eth0');
   });
+
+  it('falls back to a second DoH endpoint when the first fails', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl', {
+      stdout: '',
+      stderr: 'no result',
+      exitCode: 1,
+      timedOut: false,
+    });
+    const dohCalls: string[] = [];
+    const originalRun = runner.run.bind(runner);
+    runner.run = async (file, args, options) => {
+      if (file === 'curl' && args.includes('--doh-url')) {
+        const urlIndex = args.indexOf('--doh-url');
+        const url = args[urlIndex + 1] as string;
+        dohCalls.push(url);
+        runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
+        if (url.includes('cloudflare')) {
+          return { stdout: '', stderr: 'first failed', exitCode: 1, timedOut: false };
+        }
+        return { stdout: '203.0.113.61', stderr: '', exitCode: 0, timedOut: false };
+      }
+      return originalRun(file, args, options);
+    };
+    runner.setScript('curl', curlSuccess('200', '192.168.1.10', '203.0.113.61'));
+
+    const result = await probe.probe('example.com');
+    expect(result.outcome).toBe('ok');
+    expect(result.ip).toBe('203.0.113.61');
+    expect(dohCalls.length).toBeGreaterThanOrEqual(2);
+    expect(dohCalls[0]).toContain('cloudflare');
+    expect(dohCalls[1]).toContain('google');
+  });
 });

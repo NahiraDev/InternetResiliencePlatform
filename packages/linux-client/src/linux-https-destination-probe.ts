@@ -228,12 +228,18 @@ async function resolveHostname(host: string): Promise<string[]> {
   return addresses;
 }
 
+const DOH_ENDPOINTS = [
+  'https://cloudflare-dns.com/dns-query',
+  'https://dns.google/dns-query',
+  'https://doh.opendns.com/dns-query',
+] as const;
+
 /**
  * Attempts interface-bound DNS-over-HTTPS resolution using curl.
- * Uses a trusted public DoH endpoint and binds the transport to the candidate interface
+ * Uses trusted public DoH endpoints and binds the transport to the candidate interface
  * so the resolver path itself is scoped to the underlay under test. This is a recovery
  * path when the host resolver or resolvectl cannot provide an answer. Private/split-DNS
- * names are never sent to public DoH.
+ * names are never sent to public DoH. Endpoints are tried in order until one succeeds.
  */
 async function resolveHostnameViaDoh(
   host: string,
@@ -244,31 +250,34 @@ async function resolveHostnameViaDoh(
   if (isSplitDnsName(host)) {
     return { addresses: [], source: 'system', failureCode: 'DNS_SPLIT_SCOPE', detail: 'private name not sent to public DoH' };
   }
-  try {
-    const result = await runner.run(
-      'curl',
-      [
-        '--silent',
-        '--show-error',
-        '--interface', interfaceName,
-        '--doh-url', 'https://cloudflare-dns.com/dns-query',
-        '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
-        '--max-time', String(Math.min(timeoutMs / 1000, 5)),
-        '-o', '/dev/null',
-        '-w', '%{remote_ip}',
-        `https://${host}/`,
-      ],
-      { timeoutMs: Math.min(timeoutMs, 6_000) },
-    );
-    if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
-      const ip = result.stdout.trim();
-      return { addresses: [ip], source: 'doh' };
+  let lastDetail = 'DoH query returned no address';
+  for (const dohUrl of DOH_ENDPOINTS) {
+    try {
+      const result = await runner.run(
+        'curl',
+        [
+          '--silent',
+          '--show-error',
+          '--interface', interfaceName,
+          '--doh-url', dohUrl,
+          '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
+          '--max-time', String(Math.min(timeoutMs / 1000, 5)),
+          '-o', '/dev/null',
+          '-w', '%{remote_ip}',
+          `https://${host}/`,
+        ],
+        { timeoutMs: Math.min(timeoutMs, 6_000) },
+      );
+      if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
+        const ip = result.stdout.trim();
+        return { addresses: [ip], source: 'doh' };
+      }
+      lastDetail = result.stderr || `DoH endpoint ${dohUrl} returned no address`;
+    } catch (error) {
+      lastDetail = error instanceof Error ? error.message : String(error);
     }
-    return { addresses: [], source: 'system', failureCode: 'DNS_TRANSPORT_FAILED', detail: result.stderr || 'DoH query returned no address' };
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return { addresses: [], source: 'system', failureCode: 'DNS_TRANSPORT_FAILED', detail };
   }
+  return { addresses: [], source: 'system', failureCode: 'DNS_TRANSPORT_FAILED', detail: lastDetail };
 }
 
 /**
