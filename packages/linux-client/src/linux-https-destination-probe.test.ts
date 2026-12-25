@@ -656,6 +656,22 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(dohCall?.args).toContain('*');
   });
 
+  it('rejects malformed IP literals returned by interface-bound DoH', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl', { stdout: '', stderr: 'unavailable', exitCode: 1, timedOut: false });
+    runner.run = async (file, args, options) => {
+      if (file === 'curl' && args.includes('--doh-url')) {
+        runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
+        return { stdout: '999.999.999.999', stderr: '', exitCode: 0, timedOut: false };
+      }
+      return { stdout: '', stderr: 'failed', exitCode: 7, timedOut: false };
+    };
+
+    const result = await probe.probe('example.com');
+
+    expect(result.outcome).toBe('dns-transport-failed');
+    expect(result.code).toBe('DNS_TRANSPORT_FAILED');
+  });
   it('falls back to a second DoH endpoint when the first fails', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
     runner.setScript('resolvectl', {
