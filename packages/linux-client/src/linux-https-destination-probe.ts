@@ -18,8 +18,9 @@
  * - When a candidate interface is supplied, hostname resolution uses only that link's
  *   systemd-resolved query or interface-bound DoH recovery. It never falls back to the host's
  *   global Node resolver. Candidate-bound HTTPS/DoH requests bypass proxy environment variables.
- * - Concurrent candidate lookups are coalesced, but IRP does not invent a fixed DNS TTL;
- *   resolver-managed positive/negative TTLs remain authoritative and cannot become stale in IRP.
+ * - Concurrent candidate lookups are coalesced and bounded. The current candidate DNS cache
+ *   still uses fixed positive (30s) and negative (3s) TTLs; per-answer DNS TTL propagation is
+ *   not implemented yet and remains an open item in #732.
  * - The resolved IP is passed to curl via `--resolve`, preserving the original hostname for SNI.
  * - Interface binding is mandatory: `curl --interface <iface>` uses `SO_BINDTODEVICE`. If the
  *   interface cannot be bound or curl is not installed, the result is `unknown`, never
