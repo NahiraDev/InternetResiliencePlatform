@@ -355,6 +355,59 @@ async function resolveHostnameViaDoh(
   return { addresses: [], source: 'doh', failureCode: 'DNS_TRANSPORT_FAILED', detail: lastDetail };
 }
 
+/** Reads per-link search and route-only DNS domains from systemd-resolved. */
+async function resolveInterfaceDnsDomains(
+  interfaceName: string,
+  runner: HttpsProbeCommandRunner,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ domains: string[]; failure?: string; cancelled?: boolean }> {
+  if (signal?.aborted) return { domains: [], cancelled: true };
+  try {
+    const result = await runner.run(
+      'resolvectl',
+      ['domain', interfaceName],
+      { timeoutMs: Math.min(timeoutMs, 2_000), ...(signal ? { signal } : {}) },
+    );
+    if (result.aborted || signal?.aborted) return { domains: [], cancelled: true };
+    if (result.exitCode !== 0 || !result.stdout.trim()) {
+      return { domains: [], failure: result.stderr || 'systemd-resolved did not expose per-link DNS domains' };
+    }
+    const domains = new Set<string>();
+    for (const line of result.stdout.split('\\n')) {
+      const separator = line.indexOf(':');
+      if (separator < 0) continue;
+      const header = line.slice(0, separator).trim().toLowerCase();
+      // Never consume the resolver's global domain list as if it were link-scoped.
+      if (!header.startsWith('link ') || !header.includes(interfaceName.toLowerCase())) continue;
+      for (const token of line.slice(separator + 1).trim().split(/\\s+/)) {
+        const normalized = token.toLowerCase().replace(/^~/, '').replace(/\\.$/, '');
+        if (!normalized || normalized === '.') continue;
+        if (normalized.length <= 253 && normalized.split('.').every((label) =>
+          label.length > 0 && label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+        )) domains.add(normalized);
+      }
+    }
+    // A successful command with no Link row is ambiguous: do not infer that a public
+    // resolver is safe when this host cannot show the candidate link's routing domains.
+    if (![...result.stdout.split('\\n')].some((line) => {
+      const separator = line.indexOf(':');
+      return separator >= 0 && line.slice(0, separator).trim().toLowerCase().startsWith('link ') &&
+        line.slice(0, separator).toLowerCase().includes(interfaceName.toLowerCase());
+    })) {
+      return { domains: [], failure: 'systemd-resolved returned no per-link DNS domain record' };
+    }
+    return { domains: [...domains] };
+  } catch (error) {
+    if (signal?.aborted) return { domains: [], cancelled: true };
+    return { domains: [], failure: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function matchesDnsDomain(host: string, domains: readonly string[]): boolean {
+  const name = host.toLowerCase().replace(/\\.$/, '');
+  return domains.some((domain) => name === domain || name.endsWith(`.${domain}`));
+}
 /**
  * Resolves a hostname only through the candidate interface.
  *
@@ -429,6 +482,21 @@ async function resolveHostnameOnInterface(
       failureCode: primaryFailure.code,
       detail: primaryFailure.detail,
     };
+  }
+
+  // Static local names are only a small subset of split DNS. Also inspect the actual
+  // per-link search/routing domains so arbitrary corp.example zones never leak to public DoH.
+  const scope = await resolveInterfaceDnsDomains(interfaceName, runner, timeoutMs, signal);
+  if (scope.cancelled || signal?.aborted) {
+    return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+  }
+  if (scope.failure) {
+    return { addresses: [], source: 'resolvectl', failureCode: 'DNS_SCOPE_UNVERIFIED',
+      detail: `refusing public DoH because candidate DNS scope is unknown: ${scope.failure}` };
+  }
+  if (matchesDnsDomain(host, scope.domains)) {
+    return { addresses: [], source: 'resolvectl', failureCode: 'DNS_SPLIT_SCOPE',
+      detail: 'name matches a search or routing domain configured on the candidate interface; public DoH is prohibited' };
   }
 
   const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs, curlBinary, signal);
