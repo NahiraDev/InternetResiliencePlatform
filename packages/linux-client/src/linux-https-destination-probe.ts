@@ -428,7 +428,7 @@ async function resolveInterfaceDnsDomains(
 function matchesDnsDomain(host: string, domains: readonly string[]): boolean {
   const name = host.toLowerCase().replace(/\.$/, '');
   return domains.includes('*') || domains.some((domain) =>
-    name === domain || name.endsWith(\`.\${domain}\`),
+    name === domain || name.endsWith('.' + domain),
   );
 }
 /**
