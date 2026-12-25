@@ -40,11 +40,9 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
     }
 
     const tunnelId = this.options.controlPlane.managedTunnel;
-    if (
-      tunnelId !== undefined &&
-      this.options.controlPlane.providerIdForTunnel?.(tunnelId) !== undefined &&
-      this.options.controlPlane.providerIdForTunnel(tunnelId) !== 'wireguard'
-    ) {
+    const managedProviderId =
+      tunnelId === undefined ? undefined : this.options.controlPlane.providerIdForTunnel?.(tunnelId);
+    if (tunnelId !== undefined && managedProviderId !== undefined && managedProviderId !== 'wireguard') {
       // A shared manager may now own Tor or another registered provider. Never report that
       // provider's health as a WireGuard handshake or trigger a duplicate recovery action.
       return { providerId: this.id, observations: [], collectedAt, errors: [] };
