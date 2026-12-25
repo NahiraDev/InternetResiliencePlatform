@@ -103,6 +103,56 @@ describe('Linux gateway composition', () => {
   });
 });
 
+describe('managed Tor provider composition', () => {
+  it('creates Tor as an explicitly opt-in application-only provider in one canonical plane', () => {
+    const stateDirectory = temp();
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      stateDirectory,
+      torFallback: { socksPort: 9250, dataDirectoryRoot: join(stateDirectory, 'tor') },
+    });
+    expect(composed.torIntegration).toBeDefined();
+    expect(composed.controlPlane.tunnel).toBe(composed.torIntegration?.controlPlane);
+    expect(composed.observationProviders.map((provider) => provider.id)).toContain('linux-tor-runtime');
+    expect(composed.torIntegration?.provider.id).toBe('tor');
+    expect(composed.torIntegration?.controlPlane.configured).toBe(true);
+  });
+
+  it('registers Tor into the already configured WireGuard control plane instead of creating a second manager', () => {
+    const stateDirectory = temp();
+    const networking = readLinuxNetworkingEnvironment({
+      ...tunnelEnvironment(),
+      IRP_TOR_FALLBACK_ENABLED: '1',
+    });
+    expect(networking.errors).toEqual([]);
+    const wireGuardPlane = networking.wireGuard!.controlPlane;
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      stateDirectory,
+      wireGuard: networking.wireGuard!,
+      torFallback: { socksPort: 9250, dataDirectoryRoot: join(stateDirectory, 'tor') },
+    });
+    expect(composed.torIntegration?.controlPlane).toBe(wireGuardPlane);
+    expect(composed.controlPlane.tunnel).toBe(wireGuardPlane);
+    expect(composed.observationProviders.map((provider) => provider.id)).toContain('linux-wireguard-runtime');
+    expect(composed.observationProviders.map((provider) => provider.id)).toContain('linux-tor-runtime');
+  });
+
+  it('refuses to create a parallel Tor tunnel plane beside gateway-owned routing', () => {
+    const stateDirectory = temp();
+    const networking = readLinuxNetworkingEnvironment({
+      ...tunnelEnvironment(),
+      ...selectionEnvironment,
+    });
+    expect(() => createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      stateDirectory,
+      wireGuard: networking.wireGuard!,
+      gatewaySelection: networking.gatewaySelection!,
+      torFallback: { socksPort: 9250, dataDirectoryRoot: join(stateDirectory, 'tor') },
+    })).toThrow(/cannot be composed beside gateway selection/);
+  });
+});
 describe('gateway transaction record', () => {
   const value = {
     schemaVersion: 1 as const,
