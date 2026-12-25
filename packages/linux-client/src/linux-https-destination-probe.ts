@@ -615,6 +615,7 @@ export class LinuxHttpsDestinationProbe {
       }
       if (resolved.length === 0) {
         const code = resolution.failureCode ?? 'DNS_NO_RESULTS';
+        if (code === 'DNS_CANCELLED' || signal?.aborted) return cancelled();
         return {
           ...base,
           outcome: code === 'DNS_CANCELLED' ? 'cancelled' : code === 'DNS_NXDOMAIN' ? 'dns-nxdomain' : code === 'DNS_TIMEOUT' ? 'dns-timeout' :
