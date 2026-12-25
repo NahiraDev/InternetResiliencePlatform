@@ -138,16 +138,15 @@ describe('LinuxHttpsDestinationProbe', () => {
     const args = runner.lastArgs()!;
     expect(args).toContain('--interface');
     expect(args).toContain('wg0');
+    expect(args).toContain('--noproxy');
+    expect(args).toContain('*');
     // --resolve preserves the hostname for SNI while connecting to our resolved IP
     expect(args.some((a) => a.startsWith('example.com:443:198.51.100.10'))).toBe(true);
     expect(args).toContain('https://example.com/');
   });
 
-  it('can ignore environment proxies for interface-specific route evidence', async () => {
-    const { probe, runner } = makeProbe({
-      interfaceName: 'wg0',
-      ignoreEnvironmentProxy: true,
-    });
+  it('always bypasses environment proxies for interface-specific route evidence', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
     runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
 
     const result = await probe.probe('198.51.100.10', 443);
@@ -577,7 +576,7 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(curlCalls.every((call) => call.args.includes('*'))).toBe(true);
   });
 
-  it('caches candidate-link answers and coalesces repeated destination probes', async () => {
+  it('coalesces concurrent candidate DNS lookups without inventing a fixed TTL cache', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
     runner.setScript('resolvectl', {
       stdout: 'example.com IN A 203.0.113.51\nexample.com IN AAAA 2001:db8::51\n',
@@ -588,6 +587,12 @@ describe('interface-bound DNS resolution (#701)', () => {
     await Promise.all([probe.probe('example.com'), probe.probe('example.com')]);
     expect(runner.calls.filter((call) => call.file === 'resolvectl')).toHaveLength(1);
     expect(runner.calls.filter((call) => call.file === 'curl')).toHaveLength(2);
+
+    // Sequential probes ask the authoritative resolver again, so its real positive and
+    // negative TTLs govern freshness instead of an arbitrary process-local 30-second TTL.
+    await probe.probe('example.com');
+    expect(runner.calls.filter((call) => call.file === 'resolvectl')).toHaveLength(2);
+    expect(runner.calls.filter((call) => call.file === 'curl')).toHaveLength(3);
   });
 
   it('classifies resolver timeouts and never leaks split-DNS names to the system resolver', async () => {
@@ -602,6 +607,21 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(runner.calls.filter((call) => call.file === 'resolvectl')).toHaveLength(1);
   });
 
+  it('preserves NXDOMAIN instead of bypassing it with public DoH', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl', {
+      stdout: '', stderr: 'Name does not exist (NXDOMAIN)', exitCode: 1, timedOut: false,
+    });
+
+    const result = await probe.probe('missing.example.com');
+
+    expect(result).toMatchObject({
+      outcome: 'dns-nxdomain',
+      code: 'DNS_NXDOMAIN',
+      interface: 'eth0',
+    });
+    expect(runner.calls.filter((call) => call.file === 'curl' && call.args.includes('--doh-url'))).toHaveLength(0);
+  });
   it('recovers via interface-bound DoH when resolvectl fails for a public name', async () => {
     const curlBinary = '/usr/bin/curl-custom';
     const { probe, runner } = makeProbe({ interfaceName: 'eth0', curlBinary });
