@@ -377,9 +377,11 @@ async function resolveInterfaceDnsDomains(
     for (const line of result.stdout.split('\\n')) {
       const separator = line.indexOf(':');
       if (separator < 0) continue;
-      const header = line.slice(0, separator).trim().toLowerCase();
-      // Never consume the resolver's global domain list as if it were link-scoped.
-      if (!header.startsWith('link ') || !header.includes(interfaceName.toLowerCase())) continue;
+      const header = line.slice(0, separator).trim();
+      const linkMatch = header.match(/^Link\\s+\\d+\\s+\\(([^)]+)\\)$/i);
+      // Never consume another interface or the resolver's global domain list as if it were
+      // the exact candidate link's routing/search scope.
+      if (linkMatch?.[1]?.toLowerCase() !== interfaceName.toLowerCase()) continue;
       for (const token of line.slice(separator + 1).trim().split(/\\s+/)) {
         const normalized = token.toLowerCase().replace(/^~/, '').replace(/\\.$/, '');
         if (!normalized || normalized === '.') continue;
@@ -392,8 +394,9 @@ async function resolveInterfaceDnsDomains(
     // resolver is safe when this host cannot show the candidate link's routing domains.
     if (![...result.stdout.split('\\n')].some((line) => {
       const separator = line.indexOf(':');
-      return separator >= 0 && line.slice(0, separator).trim().toLowerCase().startsWith('link ') &&
-        line.slice(0, separator).toLowerCase().includes(interfaceName.toLowerCase());
+      if (separator < 0) return false;
+      const match = line.slice(0, separator).trim().match(/^Link\\s+\\d+\\s+\\(([^)]+)\\)$/i);
+      return match?.[1]?.toLowerCase() === interfaceName.toLowerCase();
     })) {
       return { domains: [], failure: 'systemd-resolved returned no per-link DNS domain record' };
     }
