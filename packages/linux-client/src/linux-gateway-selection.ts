@@ -18,6 +18,7 @@
  * discovered.
  */
 
+import { DEFAULT_TOR_FALLBACK_SOCKS_PORT } from './linux-tor-fallback.js';
 import {
   DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS,
   DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
@@ -638,6 +639,8 @@ export interface LinuxNetworkingEnvironment {
     /** Authenticated community-gateway feed, when configured (see linux-gateway-feed). */
     readonly gatewayFeed?: GatewayFeedConfig;
   };
+  /** Opt-in managed Tor fallback (see linux-tor-fallback). */
+  readonly torFallback?: { readonly socksPort: number };
   /** The operator asked for gateway selection, whether or not it could be configured. */
   readonly gatewaySelectionRequested?: boolean;
   /** Present only when uplink failover was enabled and every input it needs is valid. */
@@ -773,7 +776,15 @@ export function readLinuxNetworkingEnvironment(
   if (failbackIPv6Requested && !uplinkFailoverIPv6Requested) {
     errors.push('IPv6 uplink failback: requires IRP_UPLINK_FAILOVER_IPV6_ENABLED=1');
   }
+  let torFallback: LinuxNetworkingEnvironment['torFallback'];
+  if (TRUE_VALUES.has((env.IRP_TOR_FALLBACK_ENABLED ?? '').trim().toLowerCase())) {
+    const socksPort = Number(env.IRP_TOR_SOCKS_PORT?.trim() || DEFAULT_TOR_FALLBACK_SOCKS_PORT);
+    if (Number.isInteger(socksPort) && socksPort >= 1024 && socksPort <= 65_535)
+      torFallback = { socksPort };
+    else errors.push('tor fallback: IRP_TOR_SOCKS_PORT must be between 1024 and 65535');
+  }
   return {
+    ...(torFallback ? { torFallback } : {}),
     ...(wireGuard ? { wireGuard } : {}),
     ...(gatewaySelection ? { gatewaySelection } : {}),
     ...(uplinkFailover ? { uplinkFailover } : {}),

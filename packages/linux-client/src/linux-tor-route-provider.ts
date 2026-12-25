@@ -17,7 +17,7 @@ export class LinuxTorRouteProvider implements RouteDiscoveryProvider {
 
   constructor(
     private readonly tor: Pick<TorProvider, 'getRuntimeStatus' | 'healthCheck'>,
-    private readonly tunnel: Tunnel,
+    private readonly tunnelId: () => string | undefined,
   ) {}
 
   async discoverRoutes(context: RoutingDecisionContext): Promise<DiscoveredRoute[]> {
@@ -25,14 +25,16 @@ export class LinuxTorRouteProvider implements RouteDiscoveryProvider {
     const protocol = destination.protocol?.toLowerCase() ?? '';
     if (applicationProxyDestinationBlocked(destination)) return [];
     if (protocol.includes('udp') || protocol.includes('quic')) return [];
-    const status = this.tor.getRuntimeStatus(this.tunnel.id);
+    const id = this.tunnelId();
+    if (id === undefined) return [];
+    const status = this.tor.getRuntimeStatus(id);
     const egress = status?.['egress'] as { verified?: boolean } | undefined;
     if (status?.['ready'] !== true || egress?.verified !== true) return [];
     return [
       {
-        id: `tor:${this.tunnel.id}`,
+        id: `tor:${id}`,
         destination: destination.value ?? '',
-        source: `${this.id}:${this.tunnel.id}`,
+        source: `${this.id}:${id}`,
         // Ranks behind direct and tunnel paths with the usual metrics: this is a fallback.
         metric: 900,
         metadata: {
@@ -49,7 +51,9 @@ export class LinuxTorRouteProvider implements RouteDiscoveryProvider {
 
   /** Re-proves external egress; healthCheck probes through the SOCKS listener. */
   async verify(_plan: RoutePlan): Promise<boolean> {
-    const health = await this.tor.healthCheck(this.tunnel);
+    const id = this.tunnelId();
+    if (id === undefined) return false;
+    const health = await this.tor.healthCheck({ id } as Tunnel);
     return health.status === 'healthy';
   }
 }
