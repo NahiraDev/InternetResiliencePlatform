@@ -56,8 +56,11 @@ class ScriptedRunner implements HttpsProbeCommandRunner {
       timeoutMs: options.timeoutMs,
       ...(options.env ? { env: options.env } : {}),
     });
-    const scripted = this.scripts.get(file);
+    const scripted = this.scripts.get(`${file}:${args[0]}`) ?? this.scripts.get(file);
     if (scripted) return scripted;
+    if (file === 'resolvectl' && args[0] === 'domain') {
+      return { stdout: `Link 2 (${args[1]}): ~.\\n`, stderr: '', exitCode: 0, timedOut: false };
+    }
     return { stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT', timedOut: false };
   }
 
@@ -665,6 +668,32 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(runner.calls.filter((call) => call.file === 'resolvectl')).toHaveLength(1);
   });
 
+  it('never sends arbitrary per-link split DNS zones to public DoH', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl:query', { stdout: '', stderr: 'SERVFAIL', exitCode: 1, timedOut: false });
+    runner.setScript('resolvectl:domain', {
+      stdout: 'Link 2 (eth0): ~corp.example corp.example ~.\\n',
+      stderr: '', exitCode: 0, timedOut: false,
+    });
+
+    const result = await probe.probe('api.corp.example');
+
+    expect(result).toMatchObject({ outcome: 'dns-transport-failed', code: 'DNS_SPLIT_SCOPE' });
+    expect(runner.calls.some((call) => call.args.includes('--doh-url'))).toBe(false);
+    expect(runner.calls.some((call) => call.file === 'resolvectl' && call.args[0] === 'domain')).toBe(true);
+  });
+
+  it('fails closed when per-link DNS scope cannot be inspected', async () => {
+    const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
+    runner.setScript('resolvectl:query', { stdout: '', stderr: 'SERVFAIL', exitCode: 1, timedOut: false });
+    runner.setScript('resolvectl:domain', { stdout: 'Global: example.net\\n', stderr: '', exitCode: 0, timedOut: false });
+
+    const result = await probe.probe('public.example.com');
+
+    expect(result.outcome).toBe('dns-transport-failed');
+    expect(result.code).toBe('DNS_SCOPE_UNVERIFIED');
+    expect(runner.calls.some((call) => call.args.includes('--doh-url'))).toBe(false);
+  });
   it('preserves NXDOMAIN instead of bypassing it with public DoH', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'eth0' });
     runner.setScript('resolvectl', {
