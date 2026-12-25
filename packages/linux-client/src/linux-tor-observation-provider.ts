@@ -30,7 +30,6 @@ export interface LinuxTorObservationProviderOptions {
 export class LinuxTorObservationProvider implements ObservationProvider {
   readonly id = 'linux-tor-runtime';
   private attempts = 0;
-  private exhaustedReported = false;
   private readonly maxRecoveryAttempts: number;
 
   constructor(private readonly options: LinuxTorObservationProviderOptions) {
@@ -80,10 +79,9 @@ export class LinuxTorObservationProvider implements ObservationProvider {
       const runtime = this.options.provider.getRuntimeStatus(tunnelId);
       const restartExhausted = runtime?.['restartExhausted'] === true;
       if (restartExhausted) {
-        if (this.exhaustedReported) {
+        if (this.attempts > this.maxRecoveryAttempts) {
           return { providerId: this.id, observations: [], collectedAt, errors: [] };
         }
-        this.exhaustedReported = true;
         this.attempts += 1;
         const recoveryExhausted = this.attempts > this.maxRecoveryAttempts;
         return {
@@ -112,7 +110,6 @@ export class LinuxTorObservationProvider implements ObservationProvider {
         (await this.options.controlPlane.verify(tunnelId).catch(() => false));
       if (healthy) {
         this.attempts = 0;
-        this.exhaustedReported = false;
         return {
           providerId: this.id,
           collectedAt,
