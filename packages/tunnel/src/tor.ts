@@ -859,6 +859,7 @@ export class TorProvider implements TunnelProvider {
   private readonly validatedBridgeLines: string[];
   private readonly runtime = new Map<string, TorRuntime>();
   private activeSocksEndpoint: Endpoint | undefined;
+  private closed = false;
 
   constructor(options: TorProviderOptions = {}) {
     if (options.transport !== undefined && !isTorTransport(options.transport))
@@ -1053,6 +1054,7 @@ export class TorProvider implements TunnelProvider {
       await writePrivateFile(torrcPath, torrc);
       // An injected spawner owns process execution, so there is no binary to preflight.
       if (!this.options.spawnProcess) await this.preflight(torrcPath);
+      if (this.closed) throw tunnelErrors.state('Tor provider is shut down');
       runtime = {
         connectionId: `tor-conn-${randomUUID()}`,
         startedAt: new Date().toISOString(),
@@ -1176,6 +1178,14 @@ export class TorProvider implements TunnelProvider {
       const directory = join(this.options.dataDirectoryRoot, tunnel.id);
       await this.removeTunnelDataDirectory(directory).catch(() => undefined);
     }
+  }
+
+  /** Stops every managed process, including one still bootstrapping. Terminal. */
+  async shutdown(): Promise<void> {
+    this.closed = true;
+    await Promise.all(
+      [...this.runtime.values()].map((runtime) => this.stopRuntime(runtime, true)),
+    );
   }
 
   /** Removes verified stale managed data directories/processes from a previous run. */

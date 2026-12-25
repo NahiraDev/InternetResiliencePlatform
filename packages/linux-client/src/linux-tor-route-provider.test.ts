@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseDestination, RoutingEngine, type RoutingDestination } from '@irp/routing';
-import type { Tunnel } from '@irp/tunnel';
 import { LinuxTorRouteProvider } from './linux-tor-route-provider.js';
-
-const tunnel = { id: 'tor-1' } as Tunnel;
 
 function setup(state: { ready: boolean; healthy: boolean }) {
   const provider = new LinuxTorRouteProvider(
@@ -18,7 +15,7 @@ function setup(state: { ready: boolean; healthy: boolean }) {
         checkedAt: new Date().toISOString(),
       }),
     },
-    tunnel,
+    () => 'tor-1',
   );
   const engine = new RoutingEngine();
   engine.registerProvider(provider);

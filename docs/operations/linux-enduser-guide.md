@@ -231,3 +231,26 @@ These are listed so an operator is not surprised:
 - Full production certification / Phase 150 evidence is open.
 
 This package is a **prerelease / developer-preview only**. Final release approval, tagging, and publish remain with the repository owner.
+
+## Optional Tor (Snowflake) fallback
+
+Off by default. It uses volunteer capacity, so it needs no server of your own.
+
+```bash
+sudo apt install tor snowflake-client
+# in /etc/irp/irp.env
+IRP_TOR_FALLBACK_ENABLED=1
+sudo systemctl restart irp-daemon
+```
+
+Point an application at `socks5h://127.0.0.1:9250` (`h` resolves names through Tor):
+
+```bash
+curl --proxy socks5h://127.0.0.1:9250 https://check.torproject.org/api/ip
+```
+
+- Only applications you configure use it. Routes, DNS and system proxy settings are unchanged.
+- TCP only. UDP and QUIC do not go through it.
+- Any user on this machine can connect to the port.
+- The first connection can take minutes and may fail. The daemon retries with a growing delay.
+- Using Tor can be restricted or risky in some places. Check before enabling it.

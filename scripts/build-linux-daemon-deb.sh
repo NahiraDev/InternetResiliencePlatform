@@ -84,6 +84,7 @@ Priority: optional
 Architecture: $ARCH
 Depends: nodejs (>= 24.0.0), iproute2, iputils-ping, wireguard-tools, systemd (>= 254), polkitd
 Recommends: systemd-resolved
+Suggests: tor, snowflake-client
 Maintainer: Internet Resilience Platform contributors
 Description: Internet Resilience Platform daemon (Linux prerelease)
  Observes network health, records decisions, and (only when explicitly
