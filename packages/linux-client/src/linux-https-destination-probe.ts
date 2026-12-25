@@ -15,9 +15,10 @@
  * Safety properties:
  *
  * - Uses `execFile` with a fixed `curl` command and validated arguments, never a shell string.
- * - Resolves hostnames through a controlled DNS lookup (Node `dns` module); the resolved IP is
- *   passed to curl via `--resolve`, so DNS queries do not leak to an unintended resolver path
- *   and SNI preserves the original hostname.
+ * - When a candidate interface is supplied, hostname resolution uses only that link's
+ *   systemd-resolved query or interface-bound DoH recovery. It never falls back to the host's
+ *   global Node resolver. Without a candidate interface, the system resolver is used.
+ * - The resolved IP is passed to curl via `--resolve`, preserving the original hostname for SNI.
  * - Interface binding is mandatory: `curl --interface <iface>` uses `SO_BINDTODEVICE`. If the
  *   interface cannot be bound or curl is not installed, the result is `unknown`, never
  *   `reachable`. There is no silent fallback to an unbound connection.
@@ -277,16 +278,17 @@ async function resolveHostnameViaDoh(
       lastDetail = error instanceof Error ? error.message : String(error);
     }
   }
-  return { addresses: [], source: 'system', failureCode: 'DNS_TRANSPORT_FAILED', detail: lastDetail };
+  return { addresses: [], source: 'doh', failureCode: 'DNS_TRANSPORT_FAILED', detail: lastDetail };
 }
 
 /**
- * Attempts interface-bound DNS resolution via systemd-resolved.
- * Uses `resolvectl query --interface=<iface>` so the query is scoped to the candidate link
- * and does not silently use the global host resolver. Falls back to system resolution
- * when resolvectl is unavailable or returns no usable addresses.
+ * Resolves a hostname only through the candidate interface.
  *
- * This keeps candidate evaluation read-only and does not mutate host DNS configuration.
+ * The scoped systemd-resolved query is preferred. Public names may recover through
+ * interface-bound DoH, but a failed candidate resolver must never fall back to Node's
+ * process-wide resolver: that could report a destination reachable through a different
+ * underlay and corrupt candidate scoring. Private/split-DNS names are never sent to public
+ * DoH. Candidate evaluation remains read-only and does not mutate host DNS configuration.
  */
 async function resolveHostnameOnInterface(
   host: string,
@@ -294,29 +296,19 @@ async function resolveHostnameOnInterface(
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
 ): Promise<ResolvedHostname> {
+  let primaryFailure: { code: string; detail: string };
+
   try {
     const result = await runner.run(
       'resolvectl',
       ['query', `--interface=${interfaceName}`, host],
       { timeoutMs: Math.min(timeoutMs, 3_000) },
     );
-    if (result.exitCode !== 0 || !result.stdout) {
-      const failure = classifyDnsFailure(result);
-      // Private and split-DNS names must not be sent to a different global resolver.
-      if (isSplitDnsName(host)) return {
-        addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
-      };
-      const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
-      if (doh.addresses.length > 0) return doh;
-      const fallback = await resolveHostname(host);
-      return fallback.length > 0
-        ? { addresses: fallback, source: 'system' }
-        : { addresses: [], source: 'system', failureCode: failure.code, detail: failure.detail };
-    }
+
     if (result.exitCode === 0 && result.stdout) {
       const addresses: string[] = [];
       const seen = new Set<string>();
-      // Parse lines like "foo.example IN A 1.2.3.4" or "1.2.3.4"
+      // Parse lines like "foo.example IN A 1.2.3.4" or "1.2.3.4".
       for (const line of result.stdout.split('\n')) {
         const match = line.match(/\b(?:IN\s+)?(?:A|AAAA)\s+([0-9a-fA-F:.]+)\b/) ??
           line.match(/^\s*([0-9.]+|[0-9a-fA-F:]+)\s*$/);
@@ -325,37 +317,38 @@ async function resolveHostnameOnInterface(
           addresses.push(match[1]);
         }
       }
-      if (addresses.length > 0) {
-        return { addresses, source: 'resolvectl' };
-      }
-      const failure = classifyDnsFailure(result);
-      // Private and split-DNS names must not be sent to a different global resolver.
-      if (isSplitDnsName(host)) return {
-        addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
-      };
-      const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
-      if (doh.addresses.length > 0) return doh;
-      const fallback = await resolveHostname(host);
-      return fallback.length > 0
-        ? { addresses: fallback, source: 'system' }
-        : { addresses: [], source: 'system', failureCode: failure.code, detail: failure.detail };
+      if (addresses.length > 0) return { addresses, source: 'resolvectl' };
+      primaryFailure = classifyDnsFailure(result);
+    } else {
+      primaryFailure = classifyDnsFailure(result);
     }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    const failureCode = /timeout/i.test(detail) ? 'DNS_TIMEOUT' : 'DNS_TRANSPORT_FAILED';
-    if (isSplitDnsName(host)) return { addresses: [], source: 'resolvectl', failureCode, detail };
-    const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
-    if (doh.addresses.length > 0) return doh;
-    const fallback = await resolveHostname(host);
-    return fallback.length > 0
-      ? { addresses: fallback, source: 'system' }
-      : { addresses: [], source: 'system', failureCode, detail };
+    primaryFailure = {
+      code: /timeout/i.test(detail) ? 'DNS_TIMEOUT' : 'DNS_TRANSPORT_FAILED',
+      detail,
+    };
   }
-  // Try interface-bound DoH recovery before unrestricted system resolver.
+
+  if (isSplitDnsName(host)) {
+    return {
+      addresses: [],
+      source: 'resolvectl',
+      failureCode: primaryFailure.code,
+      detail: primaryFailure.detail,
+    };
+  }
+
   const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
   if (doh.addresses.length > 0) return doh;
-  const fallback = await resolveHostname(host);
-  return { addresses: fallback, source: 'system' };
+
+  return {
+    addresses: [],
+    source: 'doh',
+    failureCode: doh.failureCode ?? primaryFailure.code,
+    detail: [primaryFailure.detail, doh.detail].filter(Boolean).join('; ') ||
+      'candidate-interface DNS resolution failed',
+  };
 }
 
 /** Formats a host for use in a URL: wraps IPv6 literals in brackets. Strips existing brackets first. */
@@ -549,9 +542,8 @@ export class LinuxHttpsDestinationProbe {
       urlHost = formatUrlHost(host);
       // Connect directly to the IP literal; no --resolve needed.
     } else if (HOSTNAME_PATTERN.test(host)) {
-      // Hostname: prefer interface-scoped resolution when a candidate interface is known
-      // so the query cannot silently use a different global resolver path. Falls back to
-      // the system resolver when resolvectl is unavailable.
+      // Hostnames on a candidate path are resolved only through that interface.
+      // Without a candidate interface, the system resolver is used below.
       let resolved: string[];
       let resolution: ResolvedHostname;
       try {
