@@ -15,7 +15,7 @@ import type {
 export interface LinuxWireGuardObservationProviderOptions {
   readonly controlPlane: Pick<
     CanonicalTunnelControlPlane,
-    'configured' | 'activeTunnel' | 'managedTunnel' | 'verify'
+    'configured' | 'activeTunnel' | 'managedTunnel' | 'verify' | 'providerIdForTunnel'
   >;
   readonly autoConnect: boolean;
   readonly maxRecoveryAttempts?: number;
@@ -40,6 +40,15 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
     }
 
     const tunnelId = this.options.controlPlane.managedTunnel;
+    if (
+      tunnelId !== undefined &&
+      this.options.controlPlane.providerIdForTunnel?.(tunnelId) !== undefined &&
+      this.options.controlPlane.providerIdForTunnel(tunnelId) !== 'wireguard'
+    ) {
+      // A shared manager may now own Tor or another registered provider. Never report that
+      // provider's health as a WireGuard handshake or trigger a duplicate recovery action.
+      return { providerId: this.id, observations: [], collectedAt, errors: [] };
+    }
     if (tunnelId === undefined) {
       if (!this.options.autoConnect) {
         return { providerId: this.id, observations: [], collectedAt, errors: [] };
