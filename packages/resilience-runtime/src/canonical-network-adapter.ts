@@ -98,6 +98,12 @@ export interface CanonicalTunnelControlPlane {
   }>;
   readonly verify: (tunnelId: string) => Promise<boolean>;
   readonly rollback: () => Promise<boolean>;
+  /** Complete a verified cross-provider switch, releasing the previous tunnel only after commit. */
+  readonly commit?: () => Promise<void>;
+  /** Prove that rollback restored the previous managed tunnel state. */
+  readonly verifyRollback?: () => Promise<boolean>;
+  /** Register an explicitly authorized provider into this same manager and transaction boundary. */
+  readonly registerProvider?: (provider: TunnelProvider, configuration: TunnelConfiguration) => void;
   /**
    * Resumes the host's existing managed tunnel after a restart, without creating a second
    * tunnel object. Optional because not every provider can adopt; recovery fails closed when
