@@ -95,7 +95,9 @@ class HealthyProvider implements TunnelProvider {
 
 class HealthyProviderB extends HealthyProvider {
   override readonly id = 'provider-b';
+  readonly createdConfigurations: TunnelConfiguration[] = [];
   override async create(c: TunnelConfiguration): Promise<Tunnel> {
+    this.createdConfigurations.push(c);
     const tunnel = await super.create(c);
     return { ...tunnel, id: 'tun-b', providerId: this.id };
   }
@@ -214,6 +216,40 @@ describe('TunnelRegistryControlPlane', () => {
     await expect(adopted.connect({ providerId: 'provider-c' })).rejects.toThrow(/not authorized/);
   });
 
+  it('registers additional providers with per-provider configuration and reconnects only the managed provider', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      configuration: config,
+    });
+    const secondary = new HealthyProviderB();
+    const secondaryConfiguration: TunnelConfiguration = {
+      ...config,
+      endpoint: { ...endpoint, host: 'tor-bootstrap.example.net', port: 9250 },
+      routingMode: 'proxyOnly',
+      scope: 'application',
+      capabilities: ['tcp', 'proxyOnly'],
+    };
+
+    plane.registerProvider(secondary, secondaryConfiguration);
+    const connection = await plane.connect({ providerId: 'provider-b' });
+
+    expect(connection).toMatchObject({ tunnelId: 'tun-b', providerId: 'provider-b' });
+    expect(secondary.createdConfigurations).toEqual([secondaryConfiguration]);
+    await expect(plane.verify('tun-b')).resolves.toBe(true);
+    await expect(plane.reconnect({ providerId: 'provider-b', tunnelId: 'tun-b' })).resolves.toMatchObject({
+      tunnelId: 'tun-b',
+      providerId: 'provider-b',
+    });
+    await expect(plane.reconnect({ providerId: 'provider-a' })).rejects.toThrow(/does not own/);
+  });
+
+  it('refuses duplicate provider registration instead of silently replacing the registry owner', () => {
+    const plane = buildPlane();
+    expect(() => plane.registerProvider(new HealthyProvider(), config)).toThrow(/already registered/);
+  });
   it('is not configured while an authorized provider is missing from the registry', () => {
     const registry = new TunnelProviderRegistry();
     registry.register(new HealthyProvider());
