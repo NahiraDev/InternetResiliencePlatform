@@ -239,6 +239,7 @@ describe('TunnelRegistryControlPlane', () => {
     expect(connection).toMatchObject({ tunnelId: 'tun-b', providerId: 'provider-b' });
     expect(secondary.createdConfigurations).toEqual([secondaryConfiguration]);
     await expect(plane.verify('tun-b')).resolves.toBe(true);
+    await plane.commit();
     await expect(plane.reconnect({ providerId: 'provider-b', tunnelId: 'tun-b' })).resolves.toMatchObject({
       tunnelId: 'tun-b',
       providerId: 'provider-b',
@@ -246,6 +247,38 @@ describe('TunnelRegistryControlPlane', () => {
     await expect(plane.reconnect({ providerId: 'provider-a' })).rejects.toThrow(/does not own/);
   });
 
+  it('rolls back a failed cross-provider switch to the still-connected previous provider', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    const plane = new TunnelRegistryControlPlane(registry, { enabled: true, providerId: 'provider-a', configuration: config });
+    const secondary = new HealthyProviderB();
+    plane.registerProvider(secondary, { ...config, endpoint: { ...endpoint, host: 'tor-bootstrap.example.net', port: 9250 } });
+    await plane.connect();
+    const switched = await plane.connect({ providerId: 'provider-b' });
+    expect(switched.tunnelId).toBe('tun-b');
+    expect(plane.managedTunnel).toBe('tun-b');
+    await expect(plane.rollback()).resolves.toBe(true);
+    expect(plane.managedTunnel).toBe('tun-a');
+    expect(plane.activeTunnel).toBe('tun-a');
+    await expect(plane.verifyRollback()).resolves.toBe(true);
+    await expect(plane.verify('tun-a')).resolves.toBe(true);
+    expect(plane.providerIdForTunnel('tun-b')).toBeUndefined();
+  });
+
+  it('keeps the candidate and releases the previous provider only in the verified commit phase', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    const plane = new TunnelRegistryControlPlane(registry, { enabled: true, providerId: 'provider-a', configuration: config });
+    const secondary = new HealthyProviderB();
+    plane.registerProvider(secondary, { ...config, endpoint: { ...endpoint, host: 'tor-bootstrap.example.net', port: 9250 } });
+    await plane.connect();
+    await plane.connect({ providerId: 'provider-b' });
+    await expect(plane.verify('tun-b')).resolves.toBe(true);
+    await plane.commit();
+    expect(plane.managedTunnel).toBe('tun-b');
+    expect(plane.providerIdForTunnel('tun-a')).toBeUndefined();
+    await expect(plane.verify('tun-b')).resolves.toBe(true);
+  });
   it('refuses duplicate provider registration instead of silently replacing the registry owner', () => {
     const plane = buildPlane();
     expect(() => plane.registerProvider(new HealthyProvider(), config)).toThrow(/already registered/);
