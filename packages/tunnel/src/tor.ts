@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readFile, readdir, rm, unlink } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, open, readFile, readdir, rm, unlink } from 'node:fs/promises';
 import { connect, createServer, isIP, type Socket } from 'node:net';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { join, isAbsolute } from 'node:path';
 import tls from 'node:tls';
 import type {
@@ -29,6 +29,8 @@ const DEFAULT_RESTART_BACKOFF_MS = 500;
 const DEFAULT_MAX_RESTART_BACKOFF_MS = 30_000;
 const DEFAULT_CONTROL_SIGNAL_TIMEOUT_MS = 5_000;
 const MAX_STDERR_TAIL_LINES = 20;
+const CONFIG_CHECK_TIMEOUT_MS = 10_000;
+const MAX_HTTP_STATUS_BYTES = 1024;
 const MAX_BRIDGE_LINES = 8;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const SAFE_ABSOLUTE_PATH_PATTERN = /^\/[^\s\r\n\0"\\]+$/;
@@ -592,14 +594,16 @@ export async function socks5ConnectProbe(
 }
 
 /**
- * Opens a SOCKS5 tunnel and completes a certificate- and hostname-verified TLS
- * handshake to an external destination. SNI is sent only for DNS names; the
+ * Opens a SOCKS5 tunnel, completes a certificate- and hostname-verified TLS
+ * handshake and requires an HTTP status from the external destination. SNI is sent only for DNS names; the
  * certificate identity is always verified against the requested host.
  */
 export async function socks5TlsProbe(
   endpoint: Endpoint,
   destination: { host: string; port: number },
   timeoutMs: number,
+  /** Extra trust anchor; verification stays on. */
+  trust: { ca?: string } = {},
 ): Promise<{ latencyMs: number }> {
   const started = Date.now();
   const socket = await openSocks5Tunnel(endpoint, destination, timeoutMs);
@@ -610,13 +614,14 @@ export async function socks5TlsProbe(
       const tlsSocket = tls.connect({
         socket,
         rejectUnauthorized: true,
+        ...trust,
         ...(hostIsIp ? { host: destination.host } : { servername: destination.host }),
       });
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         tlsSocket.destroy();
-        reject(new Error('SOCKS5 TLS handshake timed out'));
+        reject(new Error('SOCKS5 TLS/HTTP verification timed out'));
       }, timeoutMs);
       timer.unref?.();
       const finish = (error?: Error): void => {
@@ -631,7 +636,22 @@ export async function socks5TlsProbe(
           resolve();
         }
       };
-      tlsSocket.once('secureConnect', () => finish());
+      let response = '';
+      tlsSocket.once('secureConnect', () => {
+        const hostHeader = isIP(destination.host) === 6 ? `[${destination.host}]` : destination.host;
+        tlsSocket.write(`HEAD / HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: close\r\n\r\n`);
+      });
+      tlsSocket.on('data', (chunk: Buffer) => {
+        response += chunk.toString('latin1');
+        const end = response.indexOf('\r\n');
+        if (end < 0 && response.length <= MAX_HTTP_STATUS_BYTES) return;
+        // Any well-formed status proves an HTTP exchange; 5xx can come from a failing gateway.
+        finish(
+          /^HTTP\/1\.[01] [1-4]\d\d[ \r]/.test(response)
+            ? undefined
+            : new Error('Destination did not return a usable HTTP response'),
+        );
+      });
       tlsSocket.once('error', (error: Error) => finish(error));
       tlsSocket.once('close', () => {
         if (!settled) finish(new Error('TLS connection closed before secure connect'));
@@ -1031,6 +1051,8 @@ export class TorProvider implements TunnelProvider {
       const runtimeStatePath = join(dataDirectory, 'runtime.json');
       const torrc = this.buildTorrc(socksPort, controlPort, dataDirectory, cookieAuthFile);
       await writePrivateFile(torrcPath, torrc);
+      // An injected spawner owns process execution, so there is no binary to preflight.
+      if (!this.options.spawnProcess) await this.preflight(torrcPath);
       runtime = {
         connectionId: `tor-conn-${randomUUID()}`,
         startedAt: new Date().toISOString(),
@@ -1394,6 +1416,36 @@ export class TorProvider implements TunnelProvider {
         lines.push(`Bridge ${validateBridgeLine(bridgeLine, this.options.transport)}`);
     }
     return `${lines.join('\n')}\n`;
+  }
+
+  /** Fails fast, before any long bootstrap wait, on a missing transport or rejected torrc. */
+  private async preflight(torrcPath: string): Promise<void> {
+    await access(this.transportExecutable, fsConstants.X_OK).catch(() => {
+      throw new TunnelError(
+        `Tor transport executable is missing or not executable: ${this.transportExecutable}`,
+        'TorTransportMissing',
+        'dependencyFailure',
+        false,
+      );
+    });
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        this.options.torPath,
+        ['--verify-config', '-f', torrcPath],
+        { timeout: CONFIG_CHECK_TIMEOUT_MS },
+        (error) =>
+          error
+            ? reject(
+                new TunnelError(
+                  'Tor rejected the managed configuration or could not be run',
+                  'TorConfigurationRejected',
+                  'dependencyFailure',
+                  false,
+                ),
+              )
+            : resolve(),
+      );
+    });
   }
 
   private async launch(tunnel: Tunnel, runtime: TorRuntime): Promise<void> {
