@@ -450,7 +450,10 @@ jobs:
 
       # Issue #411: readiness/pool/alert contracts that do not need a live hosted database.
       - name: Test database operations guards
-        run: pnpm ops:test
+        run: |
+          set -euo pipefail
+          pnpm --filter @irp/database build
+          pnpm ops:test
 
       - name: Validate Prometheus rules and alert unit tests
         run: |
