@@ -1088,6 +1088,35 @@ describe('SOCKS5 and TLS destination probes', () => {
     }
   });
 
+  it.each([
+    ['accepts an HTTP status', 'HTTP/1.1 200 OK\r\n\r\n', undefined],
+    ['rejects a gateway error', 'HTTP/1.1 502 Bad Gateway\r\n\r\n', /usable HTTP response/],
+    ['rejects a non-HTTP reply', 'SSH-2.0-server\r\n', /usable HTTP response/],
+    ['rejects a silent destination', '', /timed out/],
+  ])('over verified TLS %s', async (_name, reply, failure) => {
+    const tlsServer = tls.createServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (socket) => {
+      socket.on('error', () => undefined);
+      socket.once('data', () => {
+        if (reply) socket.end(reply);
+      });
+    });
+    await new Promise<void>((resolve) => tlsServer.listen(0, '127.0.0.1', resolve));
+    const tlsPort = (tlsServer.address() as net.AddressInfo).port;
+    const socks = await startMockSocks({
+      onConnect: () => ({ host: '127.0.0.1', port: tlsPort }),
+    });
+    try {
+      const probe = socks5TlsProbe(socks.endpoint, { host: 'localhost', port: 443 }, 800, {
+        ca: TEST_TLS_CERT,
+      });
+      if (failure) await expect(probe).rejects.toThrow(failure);
+      else await expect(probe).resolves.toHaveProperty('latencyMs');
+    } finally {
+      await socks.close();
+      tlsServer.close();
+    }
+  });
+
   it('verifyDestinationThroughSocks5 refuses private non-TLS destinations', async () => {
     await expect(
       verifyDestinationThroughSocks5(socksEndpoint(), { host: '127.0.0.1', port: 80 }, 1_000),

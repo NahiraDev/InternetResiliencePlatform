@@ -816,3 +816,4 @@ export * from './linux-host-authorization.js';
 export * from './gateway-transaction-store.js';
 export * from './linux-gateway-probe.js';
 export * from './linux-gateway-egress-observation-provider.js';
+export * from './linux-tor-route-provider.js';
