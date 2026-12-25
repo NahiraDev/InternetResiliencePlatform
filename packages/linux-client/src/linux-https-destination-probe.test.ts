@@ -123,6 +123,12 @@ describe('LinuxHttpsDestinationProbe', () => {
 
   it('resolves a hostname and passes --resolve to curl with the original hostname for SNI', async () => {
     const { probe, runner } = makeProbe({ interfaceName: 'wg0' });
+    runner.setScript('resolvectl', {
+      stdout: 'example.com IN A 198.51.100.10\\n',
+      stderr: '',
+      exitCode: 0,
+      timedOut: false,
+    });
     runner.setScript('curl', curlSuccess('200', '10.0.0.2', '198.51.100.10'));
 
     const result = await probe.probe('example.com', 443);
