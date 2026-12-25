@@ -958,7 +958,8 @@ export class RuntimeDaemonHost {
           error: error instanceof Error ? error.message : String(error),
         });
       }
-    }    try {
+    }
+    try {
       const recovery = await this.linuxPlane.recover({
         recoverRoutes: mayChangeHost,
         allowGatewayMutation: this.authorization.liveActive,
