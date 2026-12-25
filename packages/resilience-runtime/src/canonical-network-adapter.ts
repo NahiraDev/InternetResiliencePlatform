@@ -1,7 +1,7 @@
 import { ConnectivityManager, type ConnectivitySource } from '@irp/connectivity';
 import type { GatewayProbeEvidence } from '@irp/gateway-registry';
 import type { GatewayUsageLedger } from './gateway/gateway-usage-metering.js';
-import type { TunnelConfiguration } from '@irp/tunnel';
+import type { TunnelConfiguration, TunnelProvider } from '@irp/tunnel';
 import {
   RoutingEngine,
   parseDestination,
