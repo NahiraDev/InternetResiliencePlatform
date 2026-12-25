@@ -13,6 +13,7 @@ import {
   type HttpsProbeCommandRunner,
   type LinuxHttpsDestinationProbeOptions,
   type ProbeCommandResult,
+  type ProbeCommandRunOptions,
 } from './linux-https-destination-probe.js';
 
 const resolverMocks = vi.hoisted(() => ({
@@ -33,7 +34,12 @@ const context = {} as RuntimeContext;
 
 class ScriptedRunner implements HttpsProbeCommandRunner {
   private scripts = new Map<string, ProbeCommandResult>();
-  public calls: Array<{ file: string; args: readonly string[]; timeoutMs: number }> = [];
+  public calls: Array<{
+    file: string;
+    args: readonly string[];
+    timeoutMs: number;
+    env?: NodeJS.ProcessEnv;
+  }> = [];
 
   setScript(file: string, result: ProbeCommandResult): void {
     this.scripts.set(file, result);
@@ -42,9 +48,14 @@ class ScriptedRunner implements HttpsProbeCommandRunner {
   async run(
     file: string,
     args: readonly string[],
-    options: { timeoutMs: number; signal?: AbortSignal },
+    options: ProbeCommandRunOptions,
   ): Promise<ProbeCommandResult> {
-    this.calls.push({ file, args, timeoutMs: options.timeoutMs });
+    this.calls.push({
+      file,
+      args,
+      timeoutMs: options.timeoutMs,
+      ...(options.env ? { env: options.env } : {}),
+    });
     const scripted = this.scripts.get(file);
     if (scripted) return scripted;
     return { stdout: '', stderr: '', exitCode: 1, errorCode: 'ENOENT', timedOut: false };
@@ -598,11 +609,29 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(resolverMocks.resolve6).not.toHaveBeenCalled();
 
     const curlCalls = runner.calls.filter((call) => call.file === 'curl');
-    expect(curlCalls).toHaveLength(3);
+    expect(curlCalls).toHaveLength(6);
     expect(curlCalls.every((call) => call.args.includes('--doh-url'))).toBe(true);
     expect(curlCalls.every((call) => call.args.includes('wlan0'))).toBe(true);
     expect(curlCalls.every((call) => call.args.includes('--noproxy'))).toBe(true);
     expect(curlCalls.every((call) => call.args.includes('*'))).toBe(true);
+    expect(curlCalls.every((call) => call.args.includes('--resolve'))).toBe(true);
+    expect(curlCalls.every((call) => call.env?.NO_PROXY === '*')).toBe(true);
+    expect(curlCalls.every((call) => call.env?.no_proxy === '*')).toBe(true);
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      expect(curlCalls.every((call) => call.env?.[key] === '')).toBe(true);
+    }
+    const bootstrapMappings = curlCalls.map((call) => {
+      const index = call.args.indexOf('--resolve');
+      return call.args[index + 1];
+    });
+    expect(bootstrapMappings).toEqual([
+      'cloudflare-dns.com:443:1.1.1.1',
+      'cloudflare-dns.com:443:1.0.0.1',
+      'dns.google:443:8.8.8.8',
+      'dns.google:443:8.8.4.4',
+      'dns.opendns.com:443:208.67.222.222',
+      'dns.opendns.com:443:208.67.220.220',
+    ]);
   });
 
   it('coalesces concurrent candidate DNS lookups without inventing a fixed TTL cache', async () => {
@@ -665,7 +694,14 @@ describe('interface-bound DNS resolution (#701)', () => {
     runner.run = async (file, args, options) => {
       if (file === curlBinary && args.includes('--doh-url')) {
         dohCalled = true;
-        runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
+        runner.calls.push({
+          file,
+          args,
+          timeoutMs: options.timeoutMs,
+          ...(options.env ? { env: options.env } : {}),
+        });
+        expect(options.env?.NO_PROXY).toBe('*');
+        expect(options.env?.HTTPS_PROXY).toBe('');
         return { stdout: '203.0.113.60', stderr: '', exitCode: 0, timedOut: false };
       }
       return originalRun(file, args, options);
@@ -683,6 +719,11 @@ describe('interface-bound DNS resolution (#701)', () => {
     expect(dohCall?.args).toContain('eth0');
     expect(dohCall?.args).toContain('--noproxy');
     expect(dohCall?.args).toContain('*');
+    expect(dohCall?.args).toContain('--resolve');
+    const resolveIndex = dohCall?.args.indexOf('--resolve') ?? -1;
+    expect(dohCall?.args[resolveIndex + 1]).toBe('cloudflare-dns.com:443:1.1.1.1');
+    expect(dohCall?.env?.NO_PROXY).toBe('*');
+    expect(dohCall?.env?.HTTPS_PROXY).toBe('');
   });
 
   it('rejects malformed IP literals returned by interface-bound DoH', async () => {
@@ -716,9 +757,16 @@ describe('interface-bound DNS resolution (#701)', () => {
         const urlIndex = args.indexOf('--doh-url');
         const url = args[urlIndex + 1] as string;
         dohCalls.push(url);
-        runner.calls.push({ file, args, timeoutMs: options.timeoutMs });
+        runner.calls.push({
+          file,
+          args,
+          timeoutMs: options.timeoutMs,
+          ...(options.env ? { env: options.env } : {}),
+        });
+        const resolveIndex = args.indexOf('--resolve');
+        const bootstrapMapping = args[resolveIndex + 1];
         if (url.includes('cloudflare')) {
-          return { stdout: '', stderr: 'first failed', exitCode: 1, timedOut: false };
+          return { stdout: '', stderr: 'first bootstrap address failed', exitCode: 1, timedOut: false };
         }
         return { stdout: '203.0.113.61', stderr: '', exitCode: 0, timedOut: false };
       }
@@ -729,8 +777,15 @@ describe('interface-bound DNS resolution (#701)', () => {
     const result = await probe.probe('example.com');
     expect(result.outcome).toBe('ok');
     expect(result.ip).toBe('203.0.113.61');
-    expect(dohCalls.length).toBeGreaterThanOrEqual(2);
-    expect(dohCalls[0]).toContain('cloudflare');
-    expect(dohCalls[1]).toContain('google');
+    expect(dohCalls).toEqual([
+      'https://cloudflare-dns.com/dns-query',
+      'https://cloudflare-dns.com/dns-query',
+      'https://dns.google/dns-query',
+    ]);
+    const dohCallsWithArgs = runner.calls.filter((call) => call.args.includes('--doh-url'));
+    expect(dohCallsWithArgs[0]?.args).toContain('cloudflare-dns.com:443:1.1.1.1');
+    expect(dohCallsWithArgs[1]?.args).toContain('cloudflare-dns.com:443:1.0.0.1');
+    expect(dohCallsWithArgs[2]?.args).toContain('dns.google:443:8.8.8.8');
+    expect(dohCallsWithArgs.every((call) => call.env?.NO_PROXY === '*')).toBe(true);
   });
 });
