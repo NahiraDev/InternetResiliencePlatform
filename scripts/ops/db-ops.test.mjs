@@ -4,10 +4,12 @@
  * prove the scripts fail closed on missing input and, most importantly, that a malformed or rejected
  * connection string can never echo a credential into stdout, stderr, an evidence file or a CI log.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -56,6 +58,30 @@ describe('issue #411 database operation scripts never disclose credentials', () 
       IRP_PREFLIGHT_ALLOW_LOOPBACK: '1',
     });
     expect(leaked(result)).toBe(false);
+  });
+
+  it.each([
+    [503, 'fail'],
+    [200, 'pass'],
+  ])('db-connection-load-test.mjs: every response %i is a %s', async (code, verdict) => {
+    const server = createServer((_request, response) => response.writeHead(code).end());
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [fileURLToPath(new URL('./db-connection-load-test.mjs', import.meta.url))],
+      {
+        env: {
+          ...process.env,
+          TARGET_BASE_URL: `http://127.0.0.1:${server.address().port}`,
+          ENDPOINT: '/api/v1/ready',
+          CONCURRENCY: '2',
+          REQUESTS: '4',
+          OBSERVE_DATABASE_URL: '',
+        },
+      },
+    ).catch((error) => error);
+    server.close();
+    expect(JSON.parse(stdout.trim().split('\n').at(-1)).status).toBe(verdict);
   });
 
   it('db-connection-load-test.mjs fails without a target and never echoes it', () => {
