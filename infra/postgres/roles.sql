@@ -84,11 +84,26 @@ SELECT format('CREATE ROLE irp_runtime LOGIN PASSWORD %L CONNECTION LIMIT %s',
  WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'irp_runtime') \gexec
 
 -- 2. Re-assert the properties on every apply (rotation + privilege floor).
-SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L CONNECTION LIMIT %s NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
+SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L CONNECTION LIMIT %s NOCREATEDB NOCREATEROLE',
               :'irp_migrator_role', :'irp_migrator_password', :irp_migrator_connection_limit) \gexec
 SELECT format('ALTER ROLE %I SET statement_timeout = %L', :'irp_migrator_role', :'irp_runtime_statement_timeout') \gexec
 
-ALTER ROLE irp_runtime WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+ALTER ROLE irp_runtime WITH NOCREATEDB NOCREATEROLE NOINHERIT;
+
+-- SUPERUSER, REPLICATION and BYPASSRLS can only be changed by a superuser, which a managed
+-- provider's admin is not: naming them in ALTER ROLE aborts there even when nothing changes.
+-- New roles do not have them; assert that instead and fail closed.
+DO $$
+DECLARE bad text;
+BEGIN
+  SELECT string_agg(rolname, ', ') INTO bad
+    FROM pg_roles
+   WHERE rolname IN ('irp_runtime', current_setting('irp.migrator_role'))
+     AND (rolsuper OR rolreplication OR rolbypassrls);
+  IF bad IS NOT NULL THEN
+    RAISE EXCEPTION 'role(s) % have SUPERUSER, REPLICATION or BYPASSRLS; remove it with a superuser', bad;
+  END IF;
+END $$;
 ALTER ROLE irp_runtime WITH CONNECTION LIMIT :irp_runtime_connection_limit;
 
 -- The runtime role must fail fast instead of holding a pooled connection through a lock or an idle
@@ -98,6 +113,16 @@ ALTER ROLE irp_runtime SET statement_timeout = :'irp_runtime_statement_timeout';
 ALTER ROLE irp_runtime SET idle_in_transaction_session_timeout = :'irp_runtime_idle_timeout';
 ALTER ROLE irp_runtime SET lock_timeout = '5s';
 ALTER ROLE irp_runtime SET application_name = 'irp-api';
+
+-- A managed provider's admin is not a superuser. From PostgreSQL 16 creating a role gives it only
+-- ADMIN on that role, so verify.sql could neither read the migrator-owned migration history nor
+-- SET ROLE irp_runtime for the DDL probe. Grant exactly those two abilities.
+SELECT format('GRANT %I TO CURRENT_USER WITH INHERIT TRUE, SET FALSE', :'irp_migrator_role')
+ WHERE current_setting('server_version_num')::int >= 160000
+   AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) \gexec
+SELECT 'GRANT irp_runtime TO CURRENT_USER WITH INHERIT FALSE, SET TRUE'
+ WHERE current_setting('server_version_num')::int >= 160000
+   AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) \gexec
 
 -- 3. Schema lockdown: the migrator owns DDL, the runtime role gets USAGE only (granted again, and
 --    documented, in runtime-grants.sql so the order of operations stays safe after a restore).

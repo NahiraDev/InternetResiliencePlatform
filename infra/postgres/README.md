@@ -21,6 +21,14 @@ secret store and are never committed, echoed, logged or pasted into an issue.
 - Timeouts are set **on the role**, not per session, because a transaction-mode pooler (Supabase port 6543,
   PgBouncer) resets session state between requests.
 
+## Managed providers (non-superuser admin)
+
+From PostgreSQL 16 an admin that creates a role gets only `ADMIN` on it. `roles.sql` therefore grants a
+non-superuser admin `INHERIT` on `irp_migrator` (so `verify.sql` can read the migration history) and
+`SET` on `irp_runtime` (so it can prove DDL is refused). `verify.sql` fails if it cannot assume the
+runtime role. `scripts/ops/verify-managed-provisioning.sh` runs this whole path on a disposable
+cluster; CI runs it on every change.
+
 ## Per environment
 
 Staging and production must use **different** projects/databases, different role passwords and different

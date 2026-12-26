@@ -643,3 +643,24 @@ reuse the same variable names, and `IRP_ENVIRONMENT` already labels backup metri
 production alerts stay separable. To create it: provision the project, run the three SQL files once each
 with **distinct** passwords, deploy with `DATABASE_URL`/`DATABASE_CA_CERT` pointing at it, then run
 `verify.sql`, `db-preflight.mjs` and `db-connection-load-test.mjs` before production.
+
+## Non-superuser rehearsal (issue #735, 2026-12-26)
+
+Run on a local PostgreSQL 17.12 with TLS (private CA) and a `CREATEROLE CREATEDB` non-superuser admin.
+This is a production-shaped local server, **not** the hosted environment.
+
+Defects found and fixed. The earlier evidence in this document did not exercise a non-superuser admin:
+
+- `roles.sql` aborted with `Only roles with the SUPERUSER attribute may change the SUPERUSER attribute`.
+- `verify.sql` could not read `_prisma_migrations`.
+- `verify.sql` reported `PASS: irp_runtime is denied DDL` although the admin could not `SET ROLE` at all.
+- The restore rehearsal failed with `must be owner of schema public`.
+
+After the fixes: all five `verify.sql` checks passed on the source and the restored database; restore
+verified 36 tables, 294 seeded rows and 12 migrations with a matching schema digest; preflight passed
+with `IRP_DB_POOL_MAX=3`; 1000 readiness requests at concurrency 50 all returned 200 with at most 3
+server connections; readiness returned 503 with the database stopped or the password wrong and 200
+after recovery.
+
+Migrations were applied with `psql` in that run because the Prisma schema engine could not be
+downloaded. CI applies them with `prisma migrate deploy`.

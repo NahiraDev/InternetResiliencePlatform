@@ -14,6 +14,14 @@
 
 \set ON_ERROR_STOP on
 
+-- -v ci_no_tls=1 skips ONLY the TLS check, for a disposable CI server without TLS. The role, access-model
+-- and DDL checks still run. Never use it against production or staging.
+\if :{?ci_no_tls}
+  SELECT set_config('irp.skip_tls_check', 'true', false) \gset _
+\else
+  SELECT set_config('irp.skip_tls_check', 'false', false) \gset _
+\endif
+
 -- psql does not interpolate variables inside dollar-quoted bodies, so the expected migration count is
 -- handed to the PL/pgSQL blocks through a custom GUC instead.
 \if :{?expected_migration_count}
@@ -38,6 +46,10 @@ DECLARE rec record;
 BEGIN
   IF current_setting('irp.skip_environment_checks', true) = 'true' THEN
     RAISE NOTICE 'SKIP: TLS check (ci_rehearsal=1; never use this flag against production or staging)';
+    RETURN;
+  END IF;
+  IF current_setting('irp.skip_tls_check', true) = 'true' THEN
+    RAISE NOTICE 'SKIP: TLS check (ci_no_tls=1; never use this flag against production or staging)';
     RETURN;
   END IF;
   SELECT * INTO rec FROM pg_stat_ssl WHERE pid = pg_backend_pid();
@@ -160,13 +172,17 @@ BEGIN
     RAISE NOTICE 'SKIP: DDL refusal probe (ci_rehearsal=1)';
     RETURN;
   END IF;
-  SELECT (current_user = 'irp_runtime') OR pg_has_role('irp_runtime', 'MEMBER') INTO can_assume;
+  -- 'MEMBER' is also true for an ADMIN-only grant, which cannot SET ROLE; PostgreSQL 16 added 'SET'.
+  SELECT (current_user = 'irp_runtime')
+         OR pg_has_role('irp_runtime',
+              CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END)
+    INTO can_assume;
   IF NOT can_assume THEN
-    RAISE WARNING 'WARN: cannot assume irp_runtime from %; skipping the DDL probe', current_user;
-    RETURN;
+    RAISE EXCEPTION 'FAIL: cannot SET ROLE irp_runtime from %, so DDL refusal is unproven; re-apply infra/postgres/roles.sql', current_user;
   END IF;
+  -- Outside the handler below: a failed SET ROLE must never count as a refused CREATE TABLE.
+  EXECUTE 'SET LOCAL ROLE irp_runtime';
   BEGIN
-    EXECUTE 'SET LOCAL ROLE irp_runtime';
     EXECUTE 'CREATE TABLE public.irp_privilege_probe (id integer)';
     created := true;
   EXCEPTION WHEN insufficient_privilege THEN

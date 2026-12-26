@@ -61,8 +61,9 @@ done < <(q "$SOURCE_DATABASE_URL" "select extname from pg_extension where extnam
 t0="$(now)"
 pg_dump "$SOURCE_DATABASE_URL" --format=custom --no-owner --no-privileges --schema=public --file="$dump"
 t1="$(now)"
-# The target already has an (empty) public schema, so skip the dump's CREATE SCHEMA entry.
-pg_restore --list "$dump" | grep -v -E '^[0-9]+; [0-9]+ [0-9]+ SCHEMA - public ' > "$list"
+# The target already has an (empty) public schema, so skip the dump's CREATE SCHEMA entry and its
+# comment: only the schema's owner may COMMENT on it, and a non-superuser migrator is not the owner.
+pg_restore --list "$dump" | grep -v -E '^[0-9]+; [0-9]+ [0-9]+ (SCHEMA - public|COMMENT - SCHEMA public) ' > "$list"
 pg_restore --dbname="$TARGET_DATABASE_URL" --no-owner --no-privileges --exit-on-error --use-list="$list" "$dump"
 t2="$(now)"
 
