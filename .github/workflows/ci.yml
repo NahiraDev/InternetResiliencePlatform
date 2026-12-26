@@ -448,6 +448,15 @@ jobs:
             -v ci_rehearsal=1 -f infra/postgres/verify.sql
           psql "$admin" -X -q -c 'DROP DATABASE irp_ci_source WITH (FORCE)' -c 'DROP DATABASE irp_ci_target WITH (FORCE)'
 
+      # Issue #735: a managed provider's admin is not a superuser, which the steps above are.
+      - name: Verify provisioning and restore with a non-superuser admin
+        env:
+          SUPERUSER_DATABASE_URL: postgresql://irp:irp_ci_postgres_password@127.0.0.1:5432/postgres
+          IRP_DISPOSABLE_CLUSTER: '1'
+        run: |
+          set -euo pipefail
+          bash scripts/ops/verify-managed-provisioning.sh
+
       # Issue #411: readiness/pool/alert contracts that do not need a live hosted database.
       - name: Test database operations guards
         run: |
