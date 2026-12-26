@@ -151,7 +151,12 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     connectionId: string;
     interfaceName?: string;
   }> {
-    if (this.pendingProviderSwitch) throw new Error('A tunnel provider switch is already in progress');
+    // Only a switch away from an existing tunnel has something to protect until commit().
+    if (this.pendingProviderSwitch?.previousManagedTunnelId !== undefined)
+      throw new Error('A tunnel provider switch is already in progress');
+    // An uncommitted first connection is accepted by asking for a switch. Keeping its record
+    // would make rollback() of a rejected candidate tear that working tunnel down.
+    this.pendingProviderSwitch = undefined;
     // Record a no-op compensation snapshot before any validation/configuration side effect.
     // Runtime compensation must not tear down the previous provider when a candidate is
     // rejected before a tunnel is even configured.
