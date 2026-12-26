@@ -29,6 +29,15 @@ non-superuser admin `INHERIT` on `irp_migrator` (so `verify.sql` can read the mi
 runtime role. `scripts/ops/verify-managed-provisioning.sh` runs this whole path on a disposable
 cluster; CI runs it on every change.
 
+## Transaction-mode poolers
+
+The API sends `statement_timeout` as a connection startup parameter. PgBouncer in transaction mode
+rejects it (`unsupported startup parameter`), so every query fails and `/api/v1/ready` returns 503.
+Set `IRP_DB_STATEMENT_TIMEOUT_MS=0` on such a deployment; `roles.sql` already sets the same 15s limit
+on `irp_runtime`. `db-preflight.mjs` checks the connection with the API's parameters; run it through
+the pooler with the deployment's environment. Whether a given hosted pooler rejects the parameter must
+be confirmed there.
+
 ## Per environment
 
 Staging and production must use **different** projects/databases, different role passwords and different

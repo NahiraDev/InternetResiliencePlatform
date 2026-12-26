@@ -21,6 +21,7 @@
  *   DATABASE_CA_CERT             optional PEM text, exactly as the API uses it (verify-full)
  *   IRP_EXPECTED_DB_ROLE         default irp_runtime
  *   IRP_DB_POOL_MAX              default 5 (the API's per-instance bound)
+ *   IRP_DB_STATEMENT_TIMEOUT_MS  default 15000, as in the API; 0 sends no startup parameter
  *   IRP_WARM_INSTANCE_ASSUMPTION default 6 (instances assumed warm when sizing the budget)
  *   IRP_MIN_TLS_PROTOCOL         default 1.2
  *   IRP_PREFLIGHT_ALLOW_LOOPBACK set to 1 only for a local harness
@@ -119,6 +120,28 @@ try {
 }
 const connectMs = Date.now() - started;
 add('authenticated_connection', true, { latency_ms: connectMs });
+
+// --- the API also sends statement_timeout as a startup parameter --------------------------------
+// Transaction-mode poolers may reject it, which fails every API query although the probe above passes.
+const appTimeout = Number(process.env.IRP_DB_STATEMENT_TIMEOUT_MS ?? 15_000);
+if (Number.isFinite(appTimeout) && appTimeout > 0) {
+  const appPool = new Pool({
+    ...connection,
+    max: 1,
+    connectionTimeoutMillis: 10_000,
+    statement_timeout: appTimeout,
+  });
+  try {
+    await appPool.query('select 1');
+    add('api_connection_parameters_accepted', true, { statement_timeout_parameter_ms: appTimeout });
+  } catch (error) {
+    add('api_connection_parameters_accepted', false, {
+      sqlstate: error.code ?? 'unknown',
+      hint: 'if the pooler rejects statement_timeout, set IRP_DB_STATEMENT_TIMEOUT_MS=0 (the role still enforces it)',
+    });
+  }
+  await appPool.end().catch(() => undefined);
+}
 
 // --- assertions on the live session -------------------------------------------------------------
 add('tls_active', Boolean(probe.tls_version), { tls_version: probe.tls_version ?? null });

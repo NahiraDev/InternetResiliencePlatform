@@ -154,6 +154,9 @@ const problems = [];
 if (timeouts) problems.push(`${timeouts} request(s) timed out (unbounded queueing)`);
 if (nonBounded) problems.push(`${nonBounded} request(s) exceeded MAX_LATENCY_MS`);
 if (transportErrors) problems.push(`${transportErrors} transport error(s)`);
+// 503 is an acceptable way to shed load, but a run in which nothing succeeded proves nothing.
+if (!Object.keys(statuses).some((code) => /^2\d\d$/.test(code)))
+  problems.push('no request succeeded');
 if (responseBudgetViolations) problems.push(`${responseBudgetViolations} response(s) with an unexpected 5xx class`);
 if (expectedPoolMax !== null && sample.poolMax !== null && sample.poolMax > expectedPoolMax)
   problems.push(`reported pool max ${sample.poolMax} exceeds EXPECTED_POOL_MAX ${expectedPoolMax}`);
