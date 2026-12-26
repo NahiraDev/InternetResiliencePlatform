@@ -1,7 +1,8 @@
 import { ConnectivityManager, type ConnectivitySource } from '@irp/connectivity';
+import type { KillSwitch } from '@irp/tunnel';
 import type { GatewayProbeEvidence } from '@irp/gateway-registry';
 import type { GatewayUsageLedger } from './gateway/gateway-usage-metering.js';
-import type { TunnelConfiguration } from '@irp/tunnel';
+import type { TunnelConfiguration, TunnelProvider } from '@irp/tunnel';
 import {
   RoutingEngine,
   parseDestination,
@@ -63,6 +64,8 @@ export interface CanonicalTunnelControlPlane {
   readonly activeTunnel?: string | undefined;
   /** Managed tunnel ID remains available for recovery when its last connect failed. */
   readonly managedTunnel?: string | undefined;
+  /** Read-only provider ownership for the currently managed tunnel. */
+  providerIdForTunnel?(tunnelId: string): string | undefined;
   /** Read-only ownership of the configured interface name. */
   inspectInterface?(): Promise<'absent' | 'owned' | 'foreign'>;
   /**
@@ -96,12 +99,19 @@ export interface CanonicalTunnelControlPlane {
   }>;
   readonly verify: (tunnelId: string) => Promise<boolean>;
   readonly rollback: () => Promise<boolean>;
+  /** Complete a verified cross-provider switch, releasing the previous tunnel only after commit. */
+  readonly commit?: () => Promise<void>;
+  /** Prove that rollback restored the previous managed tunnel state. */
+  readonly verifyRollback?: () => Promise<boolean>;
+  /** Register an explicitly authorized provider into this same manager and transaction boundary. */
+  readonly registerProvider?: (provider: TunnelProvider, configuration: TunnelConfiguration) => void;
   /**
    * Resumes the host's existing managed tunnel after a restart, without creating a second
    * tunnel object. Optional because not every provider can adopt; recovery fails closed when
    * ownership cannot be proven.
    */
   readonly adopt?: (configuration?: TunnelConfiguration) => Promise<{ tunnelId: string }>;
+  getKillSwitch(): KillSwitch;
   readonly configured: boolean;
 }
 

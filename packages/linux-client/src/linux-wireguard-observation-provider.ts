@@ -15,7 +15,7 @@ import type {
 export interface LinuxWireGuardObservationProviderOptions {
   readonly controlPlane: Pick<
     CanonicalTunnelControlPlane,
-    'configured' | 'activeTunnel' | 'managedTunnel' | 'verify'
+    'configured' | 'activeTunnel' | 'managedTunnel' | 'verify' | 'providerIdForTunnel'
   >;
   readonly autoConnect: boolean;
   readonly maxRecoveryAttempts?: number;
@@ -23,8 +23,8 @@ export interface LinuxWireGuardObservationProviderOptions {
 
 export class LinuxWireGuardObservationProvider implements ObservationProvider {
   readonly id = 'linux-wireguard-runtime';
-  private initialConnectReported = false;
   private recoveryAttempts = 0;
+  private initialConnectExhaustedReported = false;
   private readonly maxRecoveryAttempts: number;
 
   constructor(private readonly options: LinuxWireGuardObservationProviderOptions) {
@@ -41,11 +41,23 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
     }
 
     const tunnelId = this.options.controlPlane.managedTunnel;
+    const managedProviderId =
+      tunnelId === undefined ? undefined : this.options.controlPlane.providerIdForTunnel?.(tunnelId);
+    if (tunnelId !== undefined && managedProviderId !== undefined && managedProviderId !== 'wireguard') {
+      // A shared manager may now own Tor or another registered provider. Never report that
+      // provider's health as a WireGuard handshake or trigger a duplicate recovery action.
+      return { providerId: this.id, observations: [], collectedAt, errors: [] };
+    }
     if (tunnelId === undefined) {
-      if (!this.options.autoConnect || this.initialConnectReported) {
+      if (!this.options.autoConnect) {
         return { providerId: this.id, observations: [], collectedAt, errors: [] };
       }
-      this.initialConnectReported = true;
+      const recoveryExhausted = this.recoveryAttempts >= this.maxRecoveryAttempts;
+      if (recoveryExhausted && this.initialConnectExhaustedReported) {
+        return { providerId: this.id, observations: [], collectedAt, errors: [] };
+      }
+      if (!recoveryExhausted) this.recoveryAttempts += 1;
+      if (recoveryExhausted) this.initialConnectExhaustedReported = true;
       return {
         providerId: this.id,
         collectedAt,
@@ -55,8 +67,12 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
             metric: 'wireguard_autoconnect',
             value: 0,
             status: 'degraded',
-            severity: 'warning',
-            metadata: { reconnect: false },
+            severity: recoveryExhausted ? 'critical' : 'warning',
+            metadata: {
+              reconnect: false,
+              recoveryAttempt: this.recoveryAttempts,
+              ...(recoveryExhausted ? { recoveryExhausted: true } : {}),
+            },
           }),
         ],
       };
@@ -72,8 +88,8 @@ export class LinuxWireGuardObservationProvider implements ObservationProvider {
     }
 
     if (healthy) {
-      this.initialConnectReported = true;
       this.recoveryAttempts = 0;
+      this.initialConnectExhaustedReported = false;
       return {
         providerId: this.id,
         collectedAt,

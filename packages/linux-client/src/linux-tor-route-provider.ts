@@ -22,9 +22,11 @@ export class LinuxTorRouteProvider implements RouteDiscoveryProvider {
 
   async discoverRoutes(context: RoutingDecisionContext): Promise<DiscoveredRoute[]> {
     const { destination } = context;
-    const protocol = destination.protocol?.toLowerCase() ?? '';
+    const protocol = destination.protocol?.trim().toLowerCase();
+    // SOCKS5 TCP CONNECT is the only supported transport. Unknown/missing protocols fail
+    // closed; do not infer TCP merely because UDP/QUIC was not explicitly named.
+    if (protocol !== 'tcp') return [];
     if (applicationProxyDestinationBlocked(destination)) return [];
-    if (protocol.includes('udp') || protocol.includes('quic')) return [];
     const id = this.tunnelId();
     if (id === undefined) return [];
     const status = this.tor.getRuntimeStatus(id);

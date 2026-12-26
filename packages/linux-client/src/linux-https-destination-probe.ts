@@ -15,9 +15,14 @@
  * Safety properties:
  *
  * - Uses `execFile` with a fixed `curl` command and validated arguments, never a shell string.
- * - Resolves hostnames through a controlled DNS lookup (Node `dns` module); the resolved IP is
- *   passed to curl via `--resolve`, so DNS queries do not leak to an unintended resolver path
- *   and SNI preserves the original hostname.
+ * - When a candidate interface is supplied, hostname resolution uses only that link's
+ *   systemd-resolved query or interface-bound DoH recovery. It never falls back to the host's
+ *   global Node resolver. Candidate-bound HTTPS/DoH requests bypass proxy environment variables.
+ * - Concurrent candidate lookups are coalesced in-flight only; this probe does not retain
+ *   DNS answers or invent positive/negative TTLs. Resolver TTL behavior and the separate
+ *   short-lived route-evidence decision cache are distinct; per-answer TTL propagation and
+ *   resolver bootstrap policy remain open items in #732.
+ * - The resolved IP is passed to curl via `--resolve`, preserving the original hostname for SNI.
  * - Interface binding is mandatory: `curl --interface <iface>` uses `SO_BINDTODEVICE`. If the
  *   interface cannot be bound or curl is not installed, the result is `unknown`, never
  *   `reachable`. There is no silent fallback to an unbound connection.
@@ -40,7 +45,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { resolve4, resolve6 } from 'node:dns';
+import { Resolver } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import type { CanonicalDestinationOutcome, RuntimeContext } from '@irp/resilience-runtime';
@@ -69,6 +74,7 @@ export type HttpsProbeOutcome =
   | 'tls-failed'
   | 'http-failed'
   | 'timeout'
+  | 'cancelled'
   | 'unreachable'
   | 'error'
   | 'unavailable';
@@ -94,10 +100,6 @@ export interface HttpsProbeResult {
   readonly throughputBps?: number;
 }
 
-const DNS_CACHE_TTL_MS = 30_000;
-const DNS_NEGATIVE_CACHE_TTL_MS = 3_000;
-const DNS_CACHE_LIMIT = 128;
-
 interface ResolvedHostname {
   readonly addresses: string[];
   readonly source: 'resolvectl' | 'system' | 'doh';
@@ -116,7 +118,10 @@ function classifyDnsFailure(result: ProbeCommandResult): { code: string; detail:
   const text = detail.toLowerCase();
   if (result.timedOut || /timed out|timeout/.test(text)) return { code: 'DNS_TIMEOUT', detail };
   if (/nxdomain|name or service not known|no such name/.test(text)) return { code: 'DNS_NXDOMAIN', detail };
-  if (/servfail|dnssec|validation failure/.test(text)) return { code: 'DNS_VALIDATION_FAILED', detail };
+  // SERVFAIL is a generic resolver failure, not proof of DNSSEC validation failure.
+  // Keep the candidate-link recovery path available for generic SERVFAIL responses; only
+  // explicit DNSSEC/bogus/validation diagnostics are authoritative and must not be bypassed.
+  if (/dnssec|validation failure|\bbogus\b/.test(text)) return { code: 'DNS_VALIDATION_FAILED', detail };
   if (result.errorCode === 'ENOENT') return { code: 'DNS_RESOLVER_UNAVAILABLE', detail: 'resolvectl is not installed' };
   return { code: 'DNS_TRANSPORT_FAILED', detail: detail || 'candidate-link DNS query failed' };
 }
@@ -129,22 +134,32 @@ export interface ProbeCommandResult {
   /** Spawn-level error code such as `ENOENT` when the binary could not be started. */
   readonly errorCode?: string;
   readonly timedOut: boolean;
+  readonly aborted?: boolean;
+}
+
+/** Safe options for one child command; environment overrides are merged with the host environment. */
+export interface ProbeCommandRunOptions {
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 /** Pluggable runner so the mapping logic can be unit tested without spawning processes. */
 export interface HttpsProbeCommandRunner {
-  run(file: string, args: readonly string[], options: { timeoutMs: number }): Promise<ProbeCommandResult>;
+  run(file: string, args: readonly string[], options: ProbeCommandRunOptions): Promise<ProbeCommandResult>;
 }
 
 export class ExecFileProbeCommandRunner implements HttpsProbeCommandRunner {
   async run(
     file: string,
     args: readonly string[],
-    options: { timeoutMs: number },
+    options: ProbeCommandRunOptions,
   ): Promise<ProbeCommandResult> {
     try {
       const result = await execFileAsync(file, [...args], {
         timeout: options.timeoutMs,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
         maxBuffer: 64 * 1024,
         windowsHide: true,
       });
@@ -156,13 +171,16 @@ export class ExecFileProbeCommandRunner implements HttpsProbeCommandRunner {
         code?: number | string;
         killed?: boolean;
         signal?: string;
+        name?: string;
       };
+      const aborted = failure.name === 'AbortError' || failure.code === 'ABORT_ERR';
       return {
         stdout: failure.stdout ?? '',
         stderr: failure.stderr ?? failure.message ?? 'command failed',
         exitCode: typeof failure.code === 'number' ? failure.code : 1,
         ...(typeof failure.code === 'string' ? { errorCode: failure.code } : {}),
-        timedOut: failure.killed === true || failure.signal === 'SIGTERM',
+        timedOut: !aborted && (failure.killed === true || failure.signal === 'SIGTERM'),
+        ...(aborted ? { aborted: true } : {}),
       };
     }
   }
@@ -212,111 +230,242 @@ function clampTimeout(timeoutMs: number | undefined): number {
   return Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(MIN_PROBE_TIMEOUT_MS, Math.trunc(requested)));
 }
 
-/** Resolves a hostname to IPv4 and IPv6 addresses using the system resolver. */
-async function resolveHostname(host: string): Promise<string[]> {
-  const v4 = await promisify(resolve4)(host).catch(() => [] as string[]);
-  const v6 = await promisify(resolve6)(host).catch(() => [] as string[]);
-  // Deduplicate while preserving order: IPv4 first, then IPv6.
-  const seen = new Set<string>();
-  const addresses: string[] = [];
-  for (const addr of [...v4, ...v6]) {
-    if (!seen.has(addr)) {
-      seen.add(addr);
-      addresses.push(addr);
+/** Resolves both address families with a private resolver that can be cancelled. */
+async function resolveHostname(host: string, signal?: AbortSignal): Promise<string[]> {
+  const resolver = new Resolver();
+  const cancel = () => resolver.cancel();
+  if (signal?.aborted) throw Object.assign(new Error('DNS lookup cancelled'), { code: 'ABORT_ERR' });
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    const [v4, v6] = await Promise.all([
+      resolver.resolve4(host).catch(() => [] as string[]),
+      resolver.resolve6(host).catch(() => [] as string[]),
+    ]);
+    if (signal?.aborted) throw Object.assign(new Error('DNS lookup cancelled'), { code: 'ABORT_ERR' });
+    const seen = new Set<string>();
+    const addresses: string[] = [];
+    for (const addr of [...v4, ...v6]) {
+      if (!seen.has(addr)) { seen.add(addr); addresses.push(addr); }
     }
+    return addresses;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
   }
-  return addresses;
 }
 
+/**
+ * Provider hostnames are pinned to their documented anycast bootstrap IPs with curl --resolve.
+ * This prevents curl from using the machine's default resolver to bootstrap the DoH server.
+ * Keep at least two addresses per provider so a single anycast/IP failure can rotate safely.
+ */
 const DOH_ENDPOINTS = [
-  'https://cloudflare-dns.com/dns-query',
-  'https://dns.google/dns-query',
-  'https://doh.opendns.com/dns-query',
+  {
+    url: 'https://cloudflare-dns.com/dns-query',
+    hostname: 'cloudflare-dns.com',
+    bootstrapAddresses: ['1.1.1.1', '1.0.0.1'],
+  },
+  {
+    url: 'https://dns.google/dns-query',
+    hostname: 'dns.google',
+    bootstrapAddresses: ['8.8.8.8', '8.8.4.4'],
+  },
+  {
+    url: 'https://dns.opendns.com/dns-query',
+    hostname: 'dns.opendns.com',
+    bootstrapAddresses: ['208.67.222.222', '208.67.220.220'],
+  },
 ] as const;
 
 /**
- * Attempts interface-bound DNS-over-HTTPS resolution using curl.
- * Uses trusted public DoH endpoints and binds the transport to the candidate interface
- * so the resolver path itself is scoped to the underlay under test. This is a recovery
- * path when the host resolver or resolvectl cannot provide an answer. Private/split-DNS
- * names are never sent to public DoH. Endpoints are tried in order until one succeeds.
+ * Attempts DNS-over-HTTPS recovery without allowing a hidden global resolver or proxy path.
+ * Each DoH hostname is bootstrapped with a documented IP via --resolve, the transport is
+ * bound to the candidate interface, and proxy environment variables are cleared for this
+ * child process. TLS still validates the endpoint hostname. Private/split-DNS names are
+ * never sent to public DoH. Providers and bootstrap IPs are tried in order until one succeeds.
  */
 async function resolveHostnameViaDoh(
   host: string,
   interfaceName: string,
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
+  curlBinary: string,
+  signal?: AbortSignal,
 ): Promise<ResolvedHostname> {
+  if (signal?.aborted) return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
   if (isSplitDnsName(host)) {
     return { addresses: [], source: 'system', failureCode: 'DNS_SPLIT_SCOPE', detail: 'private name not sent to public DoH' };
   }
   let lastDetail = 'DoH query returned no address';
-  for (const dohUrl of DOH_ENDPOINTS) {
-    try {
-      const result = await runner.run(
-        'curl',
-        [
-          '--silent',
-          '--show-error',
-          '--interface', interfaceName,
-          '--doh-url', dohUrl,
-          '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
-          '--max-time', String(Math.min(timeoutMs / 1000, 5)),
-          '-o', '/dev/null',
-          '-w', '%{remote_ip}',
-          `https://${host}/`,
-        ],
-        { timeoutMs: Math.min(timeoutMs, 6_000) },
-      );
-      if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
-        const ip = result.stdout.trim();
-        return { addresses: [ip], source: 'doh' };
+  const proxyIsolatedEnvironment: NodeJS.ProcessEnv = {
+    NO_PROXY: '*',
+    no_proxy: '*',
+    HTTP_PROXY: '',
+    HTTPS_PROXY: '',
+    ALL_PROXY: '',
+    http_proxy: '',
+    https_proxy: '',
+    all_proxy: '',
+  };
+  for (const endpoint of DOH_ENDPOINTS) {
+    for (const bootstrapAddress of endpoint.bootstrapAddresses) {
+      if (signal?.aborted) {
+        return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
       }
-      lastDetail = result.stderr || `DoH endpoint ${dohUrl} returned no address`;
-    } catch (error) {
-      lastDetail = error instanceof Error ? error.message : String(error);
+      const bootstrap = `${endpoint.hostname}:443:${bootstrapAddress}`;
+      try {
+        const result = await runner.run(
+          curlBinary,
+          [
+            '--silent',
+            '--show-error',
+            '--interface',
+            interfaceName,
+            '--noproxy',
+            '*',
+            '--resolve',
+            bootstrap,
+            '--doh-url',
+            endpoint.url,
+            '--connect-timeout', String(Math.min(timeoutMs / 1000, 3)),
+            '--max-time', String(Math.min(timeoutMs / 1000, 5)),
+            '-o', '/dev/null',
+            '-w', '%{remote_ip}',
+            `https://${host}/`,
+          ],
+          {
+            timeoutMs: Math.min(timeoutMs, 6_000),
+            env: proxyIsolatedEnvironment,
+            ...(signal ? { signal } : {}),
+          },
+        );
+        if (result.exitCode === 0 && result.stdout && isIpLiteral(result.stdout.trim())) {
+          const ip = result.stdout.trim();
+          return { addresses: [ip], source: 'doh' };
+        }
+        if (result.aborted || signal?.aborted) {
+          return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+        }
+        lastDetail = result.stderr ||
+          `DoH endpoint ${endpoint.url} at bootstrap ${bootstrapAddress} returned no address`;
+      } catch (error) {
+        if (signal?.aborted) {
+          return { addresses: [], source: 'doh', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+        }
+        lastDetail = error instanceof Error ? error.message : String(error);
+      }
     }
   }
-  return { addresses: [], source: 'system', failureCode: 'DNS_TRANSPORT_FAILED', detail: lastDetail };
+  return { addresses: [], source: 'doh', failureCode: 'DNS_TRANSPORT_FAILED', detail: lastDetail };
 }
 
+/** Reads per-link search and route-only DNS domains from systemd-resolved. */
+async function resolveInterfaceDnsDomains(
+  interfaceName: string,
+  runner: HttpsProbeCommandRunner,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ domains: string[]; failure?: string; cancelled?: boolean }> {
+  if (signal?.aborted) return { domains: [], cancelled: true };
+  try {
+    const result = await runner.run(
+      'resolvectl',
+      ['domain', interfaceName],
+      { timeoutMs: Math.min(timeoutMs, 2_000), ...(signal ? { signal } : {}) },
+    );
+    if (result.aborted || signal?.aborted) return { domains: [], cancelled: true };
+    if (result.exitCode !== 0 || !result.stdout.trim()) {
+      return { domains: [], failure: result.stderr || 'systemd-resolved did not expose per-link DNS domains' };
+    }
+
+    const domains = new Set<string>();
+    let linkRecordFound = false;
+    for (const line of result.stdout.split('\n')) {
+      const separator = line.indexOf(':');
+      if (separator < 0) continue;
+
+      const header = line.slice(0, separator).trim();
+      const linkMatch = header.match(/^Link\s+\d+\s+\(([^)]+)\)$/i);
+      // Do not mistake a similarly named interface (eth1 vs eth10) or the global
+      // resolver row for the DNS scope of this candidate link.
+      if (!linkMatch || linkMatch[1] !== interfaceName) continue;
+      linkRecordFound = true;
+
+      for (const token of line.slice(separator + 1).trim().split(/\s+/)) {
+        if (!token) continue;
+        const rawDomain = token.startsWith('~') ? token.slice(1) : token;
+        const lowerDomain = rawDomain.toLowerCase();
+        // systemd-resolved's route-only root domain "~." means this link owns
+        // all DNS names. Public DoH must not bypass that per-link policy.
+        if (lowerDomain === '.') {
+          domains.add('*');
+          continue;
+        }
+
+        const normalized = lowerDomain.replace(/\.$/, '');
+        if (
+          normalized.length <= 253 &&
+          normalized.split('.').every((label) =>
+            label.length > 0 &&
+            label.length <= 63 &&
+            /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+          )
+        ) {
+          domains.add(normalized);
+        }
+      }
+    }
+
+    if (!linkRecordFound) {
+      return {
+        domains: [],
+        failure: 'systemd-resolved returned no exact per-link DNS domain record',
+      };
+    }
+    return { domains: [...domains] };
+  } catch (error) {
+    if (signal?.aborted) return { domains: [], cancelled: true };
+    return { domains: [], failure: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function matchesDnsDomain(host: string, domains: readonly string[]): boolean {
+  const name = host.toLowerCase().replace(/\.$/, '');
+  return domains.includes('*') || domains.some((domain) =>
+    name === domain || name.endsWith('.' + domain),
+  );
+}
 /**
- * Attempts interface-bound DNS resolution via systemd-resolved.
- * Uses `resolvectl query --interface=<iface>` so the query is scoped to the candidate link
- * and does not silently use the global host resolver. Falls back to system resolution
- * when resolvectl is unavailable or returns no usable addresses.
+ * Resolves a hostname only through the candidate interface.
  *
- * This keeps candidate evaluation read-only and does not mutate host DNS configuration.
+ * The scoped systemd-resolved query is preferred. Public names may recover through
+ * interface-bound DoH, but a failed candidate resolver must never fall back to Node's
+ * process-wide resolver: that could report a destination reachable through a different
+ * underlay and corrupt candidate scoring. Private/split-DNS names are never sent to public
+ * DoH. Candidate evaluation remains read-only and does not mutate host DNS configuration.
  */
 async function resolveHostnameOnInterface(
   host: string,
   interfaceName: string,
   runner: HttpsProbeCommandRunner,
   timeoutMs: number,
+  curlBinary: string,
+  signal?: AbortSignal,
 ): Promise<ResolvedHostname> {
+  if (signal?.aborted) return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+  let primaryFailure: { code: string; detail: string };
+
   try {
     const result = await runner.run(
       'resolvectl',
       ['query', `--interface=${interfaceName}`, host],
-      { timeoutMs: Math.min(timeoutMs, 3_000) },
+      { timeoutMs: Math.min(timeoutMs, 3_000), ...(signal ? { signal } : {}) },
     );
-    if (result.exitCode !== 0 || !result.stdout) {
-      const failure = classifyDnsFailure(result);
-      // Private and split-DNS names must not be sent to a different global resolver.
-      if (isSplitDnsName(host)) return {
-        addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
-      };
-      const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
-      if (doh.addresses.length > 0) return doh;
-      const fallback = await resolveHostname(host);
-      return fallback.length > 0
-        ? { addresses: fallback, source: 'system' }
-        : { addresses: [], source: 'system', failureCode: failure.code, detail: failure.detail };
-    }
+
+    if (result.aborted || signal?.aborted) return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
     if (result.exitCode === 0 && result.stdout) {
       const addresses: string[] = [];
       const seen = new Set<string>();
-      // Parse lines like "foo.example IN A 1.2.3.4" or "1.2.3.4"
+      // Parse lines like "foo.example IN A 1.2.3.4" or "1.2.3.4".
       for (const line of result.stdout.split('\n')) {
         const match = line.match(/\b(?:IN\s+)?(?:A|AAAA)\s+([0-9a-fA-F:.]+)\b/) ??
           line.match(/^\s*([0-9.]+|[0-9a-fA-F:]+)\s*$/);
@@ -325,37 +474,67 @@ async function resolveHostnameOnInterface(
           addresses.push(match[1]);
         }
       }
-      if (addresses.length > 0) {
-        return { addresses, source: 'resolvectl' };
-      }
-      const failure = classifyDnsFailure(result);
-      // Private and split-DNS names must not be sent to a different global resolver.
-      if (isSplitDnsName(host)) return {
-        addresses: [], source: 'resolvectl', failureCode: failure.code, detail: failure.detail,
-      };
-      const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
-      if (doh.addresses.length > 0) return doh;
-      const fallback = await resolveHostname(host);
-      return fallback.length > 0
-        ? { addresses: fallback, source: 'system' }
-        : { addresses: [], source: 'system', failureCode: failure.code, detail: failure.detail };
+      if (addresses.length > 0) return { addresses, source: 'resolvectl' };
+      primaryFailure = classifyDnsFailure(result);
+    } else {
+      primaryFailure = classifyDnsFailure(result);
     }
   } catch (error) {
+    if (signal?.aborted) return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
     const detail = error instanceof Error ? error.message : String(error);
-    const failureCode = /timeout/i.test(detail) ? 'DNS_TIMEOUT' : 'DNS_TRANSPORT_FAILED';
-    if (isSplitDnsName(host)) return { addresses: [], source: 'resolvectl', failureCode, detail };
-    const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
-    if (doh.addresses.length > 0) return doh;
-    const fallback = await resolveHostname(host);
-    return fallback.length > 0
-      ? { addresses: fallback, source: 'system' }
-      : { addresses: [], source: 'system', failureCode, detail };
+    primaryFailure = {
+      code: /timeout/i.test(detail) ? 'DNS_TIMEOUT' : 'DNS_TRANSPORT_FAILED',
+      detail,
+    };
   }
-  // Try interface-bound DoH recovery before unrestricted system resolver.
-  const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs);
+
+  if (signal?.aborted || primaryFailure.code === 'DNS_CANCELLED') return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+
+  if (isSplitDnsName(host)) {
+    return {
+      addresses: [],
+      source: 'resolvectl',
+      failureCode: primaryFailure.code,
+      detail: primaryFailure.detail,
+    };
+  }
+
+  // Do not bypass an authoritative negative answer or validation failure with another
+  // resolver. DoH is transport recovery, not an override for NXDOMAIN or DNSSEC failure.
+  if (primaryFailure.code === 'DNS_NXDOMAIN' || primaryFailure.code === 'DNS_VALIDATION_FAILED') {
+    return {
+      addresses: [],
+      source: 'resolvectl',
+      failureCode: primaryFailure.code,
+      detail: primaryFailure.detail,
+    };
+  }
+
+  // Static local names are only a small subset of split DNS. Also inspect the actual
+  // per-link search/routing domains so arbitrary corp.example zones never leak to public DoH.
+  const scope = await resolveInterfaceDnsDomains(interfaceName, runner, timeoutMs, signal);
+  if (scope.cancelled || signal?.aborted) {
+    return { addresses: [], source: 'resolvectl', failureCode: 'DNS_CANCELLED', detail: 'DNS lookup cancelled' };
+  }
+  if (scope.failure) {
+    return { addresses: [], source: 'resolvectl', failureCode: 'DNS_SCOPE_UNVERIFIED',
+      detail: `refusing public DoH because candidate DNS scope is unknown: ${scope.failure}` };
+  }
+  if (matchesDnsDomain(host, scope.domains)) {
+    return { addresses: [], source: 'resolvectl', failureCode: 'DNS_SPLIT_SCOPE',
+      detail: 'name matches a search or routing domain configured on the candidate interface; public DoH is prohibited' };
+  }
+
+  const doh = await resolveHostnameViaDoh(host, interfaceName, runner, timeoutMs, curlBinary, signal);
   if (doh.addresses.length > 0) return doh;
-  const fallback = await resolveHostname(host);
-  return { addresses: fallback, source: 'system' };
+
+  return {
+    addresses: [],
+    source: 'doh',
+    failureCode: doh.failureCode ?? primaryFailure.code,
+    detail: [primaryFailure.detail, doh.detail].filter(Boolean).join('; ') ||
+      'candidate-interface DNS resolution failed',
+  };
 }
 
 /** Formats a host for use in a URL: wraps IPv6 literals in brackets. Strips existing brackets first. */
@@ -368,7 +547,7 @@ function formatUrlHost(host: string): string {
 /** Whether a string is an IP literal (IPv4 or IPv6). Brackets are stripped before checking. */
 function isIpLiteral(value: string): boolean {
   const clean = value.replaceAll('[', '').replaceAll(']', '');
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(clean) || /^[0-9a-fA-F:]+$/.test(clean);
+  return isIP(clean) !== 0;
 }
 
 /** Increments an IPv4 address by one. Returns undefined on overflow. */
@@ -448,7 +627,10 @@ export class LinuxHttpsDestinationProbe {
   private readonly timeoutMs: number;
   private readonly curlBinary: string;
   private readonly transferBytes: number;
-  private readonly dnsCache = new Map<string, { expiresAt: number; result: ResolvedHostname }>();
+  /**
+   * Coalesce concurrent lookups only. Positive and negative TTLs are owned by the resolver
+   * that answered; IRP does not invent a fixed TTL or retain stale candidate-path answers.
+   */
   private readonly dnsInFlight = new Map<string, Promise<ResolvedHostname>>();
 
   constructor(private readonly options: LinuxHttpsDestinationProbeOptions) {
@@ -475,24 +657,24 @@ export class LinuxHttpsDestinationProbe {
     this.transferBytes = options.transferBytes ?? 0;
   }
 
-  private async resolveOnCandidate(host: string, interfaceName: string): Promise<ResolvedHostname> {
+  private async resolveOnCandidate(host: string, interfaceName: string, signal?: AbortSignal): Promise<ResolvedHostname> {
+    // Do not share caller-cancellable work: one abort must not cancel another probe's lookup.
+    if (signal) return resolveHostnameOnInterface(host, interfaceName, this.runner, this.timeoutMs, this.curlBinary, signal);
     const key = `${interfaceName.toLowerCase()}\0${host.toLowerCase()}`;
-    const now = Date.now();
-    const cached = this.dnsCache.get(key);
-    if (cached && cached.expiresAt > now) return cached.result;
-    if (cached) this.dnsCache.delete(key);
     const pending = this.dnsInFlight.get(key);
     if (pending) return pending;
-    const query = resolveHostnameOnInterface(host, interfaceName, this.runner, this.timeoutMs);
+    const query = resolveHostnameOnInterface(
+      host,
+      interfaceName,
+      this.runner,
+      this.timeoutMs,
+      this.curlBinary,
+    );
     this.dnsInFlight.set(key, query);
     try {
-      const result = await query;
-      const ttl = result.addresses.length > 0 ? DNS_CACHE_TTL_MS : DNS_NEGATIVE_CACHE_TTL_MS;
-      this.dnsCache.set(key, { expiresAt: Date.now() + ttl, result });
-      while (this.dnsCache.size > DNS_CACHE_LIMIT) this.dnsCache.delete(this.dnsCache.keys().next().value!);
-      return result;
+      return await query;
     } finally {
-      this.dnsInFlight.delete(key);
+      if (this.dnsInFlight.get(key) === query) this.dnsInFlight.delete(key);
     }
   }
 
@@ -505,8 +687,12 @@ export class LinuxHttpsDestinationProbe {
    * unintended resolver, and (c) curl connects to the address we chose. `curl --interface` binds
    * the socket to the named interface via `SO_BINDTODEVICE`.
    */
-  async probe(host: string, port: number = this.options.port): Promise<HttpsProbeResult> {
+  async probe(host: string, port: number = this.options.port, signal?: AbortSignal): Promise<HttpsProbeResult> {
     const base = { host, port };
+    const cancelled = (): HttpsProbeResult => ({ ...base, outcome: 'cancelled', ip: undefined,
+      interface: this.options.interfaceName, latencyMs: 0, code: 'PROBE_CANCELLED',
+      detail: 'the destination probe was cancelled by its caller' });
+    if (signal?.aborted) return cancelled();
     if (!Number.isInteger(port) || port < 1 || port > 65_535) {
       return {
         ...base,
@@ -549,20 +735,20 @@ export class LinuxHttpsDestinationProbe {
       urlHost = formatUrlHost(host);
       // Connect directly to the IP literal; no --resolve needed.
     } else if (HOSTNAME_PATTERN.test(host)) {
-      // Hostname: prefer interface-scoped resolution when a candidate interface is known
-      // so the query cannot silently use a different global resolver path. Falls back to
-      // the system resolver when resolvectl is unavailable.
+      // Hostnames on a candidate path are resolved only through that interface.
+      // Without a candidate interface, the system resolver is used below.
       let resolved: string[];
       let resolution: ResolvedHostname;
       try {
         if (bound !== undefined) {
-          resolution = await this.resolveOnCandidate(host, bound);
+          resolution = await this.resolveOnCandidate(host, bound, signal);
           resolved = resolution.addresses;
         } else {
-          resolved = await resolveHostname(host);
+          resolved = await resolveHostname(host, signal);
           resolution = { addresses: resolved, source: 'system' };
         }
       } catch (error) {
+        if (signal?.aborted || (error && typeof error === 'object' && 'code' in error && error.code === 'ABORT_ERR')) return cancelled();
         return {
           ...base,
           outcome: 'unavailable',
@@ -575,9 +761,10 @@ export class LinuxHttpsDestinationProbe {
       }
       if (resolved.length === 0) {
         const code = resolution.failureCode ?? 'DNS_NO_RESULTS';
+        if (code === 'DNS_CANCELLED' || signal?.aborted) return cancelled();
         return {
           ...base,
-          outcome: code === 'DNS_NXDOMAIN' ? 'dns-nxdomain' : code === 'DNS_TIMEOUT' ? 'dns-timeout' :
+          outcome: code === 'DNS_CANCELLED' ? 'cancelled' : code === 'DNS_NXDOMAIN' ? 'dns-nxdomain' : code === 'DNS_TIMEOUT' ? 'dns-timeout' :
             code === 'DNS_RESOLVER_UNAVAILABLE' ? 'dns-unavailable' : 'dns-transport-failed',
           ip: undefined,
           interface: bound,
@@ -614,10 +801,15 @@ export class LinuxHttpsDestinationProbe {
     // tls-failed) stop iteration. The selected address is recorded in the result.
     let lastResult: HttpsProbeResult | undefined;
     for (const probeIp of probeAddresses) {
+      if (signal?.aborted) return cancelled();
       const started = Date.now();
       const curlArgs: string[] = [];
       if (bound !== undefined) curlArgs.push('--interface', bound);
-      if (this.options.ignoreEnvironmentProxy === true) curlArgs.push('--noproxy', '*');
+      // A proxy would move the destination connection off this candidate path. Always
+      // bypass inherited proxy environment for candidate-bound route evidence.
+      if (bound !== undefined || this.options.ignoreEnvironmentProxy === true) {
+        curlArgs.push('--noproxy', '*');
+      }
       // The selected candidate is already resolved. Do not let curl try another
       // address family (for example ambient ::1 for a candidate-link A record).
       curlArgs.push(isIP(probeIp) === 6 ? '--ipv6' : '--ipv4');
@@ -659,9 +851,11 @@ export class LinuxHttpsDestinationProbe {
         // Let curl return its own timeout/TLS exit code before the outer process
         // deadline kills it. maxTimeMs is also passed to curl's --max-time above.
         timeoutMs: maxTimeMs + PROBE_PROCESS_SLACK_MS,
+        ...(signal ? { signal } : {}),
       });
       const elapsedMs = Date.now() - started;
 
+      if (result.aborted || signal?.aborted) return cancelled();
       if (result.errorCode === 'ENOENT') {
         return {
           ...base,
@@ -879,6 +1073,7 @@ export class LinuxHttpsDestinationProbe {
       case 'dns-timeout':
       case 'dns-unavailable':
       case 'dns-transport-failed':
+      case 'cancelled':
         return {
           status: 'unknown',
           service: target,

@@ -30,9 +30,24 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   private readonly enabled: boolean;
   private managedTunnelId: string | undefined;
   private activeTunnelId: string | undefined;
+  private pendingProviderSwitch:
+    | {
+        readonly previousManagedTunnelId: string | undefined;
+        readonly previousActiveTunnelId: string | undefined;
+        readonly nextTunnelId: string;
+      }
+    | undefined;
+  private lastRollback:
+    | {
+        readonly removedTunnelId?: string;
+        readonly restoredManagedTunnelId: string | undefined;
+        readonly restoredActiveTunnelId: string | undefined;
+      }
+    | undefined;
   readonly killSwitch: KillSwitch;
 
-  private readonly authorizedProviderIds: ReadonlySet<string>;
+  private readonly authorizedProviderIds: Set<string>;
+  private readonly providerConfigurations = new Map<string, TunnelConfiguration>();
   private readonly providerIdForGateway: ((gatewayId: string) => string | undefined) | undefined;
 
   constructor(
@@ -53,6 +68,9 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
         'Tunnel control plane primary provider is not in the authorized provider set',
       );
     this.authorizedProviderIds = new Set(authorized);
+    if (this.providerId && this.configuration) {
+      this.providerConfigurations.set(this.providerId, this.configuration);
+    }
     this.manager = new TunnelManager(registry, undefined, undefined, {
       maxTunnels: options.maxTunnels ?? 2,
       maxConcurrentConnects: 1,
@@ -70,6 +88,24 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
 
   getKillSwitch(): KillSwitch {
     return this.killSwitch;
+  }
+
+  /**
+   * Registers another explicitly authorized provider into this same manager and lifecycle.
+   * The provider is not usable until it is registered here with its own validated configuration;
+   * this never creates a second TunnelManager or mutation authority.
+   */
+  registerProvider(provider: TunnelProvider, configuration: TunnelConfiguration): void {
+    if (!this.enabled) throw new Error('Tunnel control plane is not configured');
+    if (!/^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(provider.id)) {
+      throw new Error('Tunnel provider id is invalid');
+    }
+    if (this.registry.get(provider.id) !== undefined) {
+      throw new Error(`Tunnel provider is already registered: ${provider.id}`);
+    }
+    this.registry.register(provider);
+    this.authorizedProviderIds.add(provider.id);
+    this.providerConfigurations.set(provider.id, configuration);
   }
 
   get configured(): boolean {
@@ -103,30 +139,56 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     return this.managedTunnelId;
   }
 
+  providerIdForTunnel(tunnelId: string): string | undefined {
+    const tunnel = this.manager.getTunnel(tunnelId);
+    if (!tunnel || !this.authorizedProviderIds.has(tunnel.providerId)) return undefined;
+    return tunnel.providerId;
+  }
+
   async connect(request?: { providerId?: string; configuration?: TunnelConfiguration }): Promise<{
     tunnelId: string;
     providerId: string;
     connectionId: string;
     interfaceName?: string;
   }> {
+    if (this.pendingProviderSwitch) throw new Error('A tunnel provider switch is already in progress');
+    // Record a no-op compensation snapshot before any validation/configuration side effect.
+    // Runtime compensation must not tear down the previous provider when a candidate is
+    // rejected before a tunnel is even configured.
+    this.lastRollback = {
+      restoredManagedTunnelId: this.managedTunnelId,
+      restoredActiveTunnelId: this.activeTunnelId,
+    };
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
-    const providerId = request?.providerId ?? this.providerId!;
-    if (!this.authorizedProviderIds.has(providerId))
+    const providerId = request?.providerId ?? this.providerId ?? [...this.authorizedProviderIds][0];
+    if (!providerId || !this.authorizedProviderIds.has(providerId))
       throw new Error('Requested tunnel provider is not authorized by this control plane');
     const provider = this.registry.get(providerId);
     if (!provider) throw new Error('Tunnel control plane is not configured');
-    if (this.managedTunnelId !== undefined) {
-      throw new Error('A tunnel is already managed by this control plane; use reconnect instead');
+    const configuration = request?.configuration ?? this.providerConfigurations.get(providerId) ?? this.configuration;
+    if (!configuration) throw new Error('No configuration is registered for the requested tunnel provider');
+
+    const previousManagedTunnelId = this.managedTunnelId;
+    const previousActiveTunnelId = this.activeTunnelId;
+    if (previousManagedTunnelId !== undefined) {
+      const previousTunnel = this.manager.getTunnel(previousManagedTunnelId);
+      if (!previousTunnel) throw new Error('Managed tunnel state is inconsistent; refusing provider switch');
+      if (previousTunnel.providerId === providerId)
+        throw new Error('The requested provider already owns the managed tunnel; use reconnect instead');
     }
-    const configuration = request?.configuration ?? this.configuration!;
+
     const tunnel = await this.manager.configure(providerId, configuration);
-    this.managedTunnelId = tunnel.id;
+    this.pendingProviderSwitch = {
+      previousManagedTunnelId,
+      previousActiveTunnelId,
+      nextTunnelId: tunnel.id,
+    };
     try {
       const connection = await this.manager.connect(tunnel.id);
+      this.managedTunnelId = tunnel.id;
       this.activeTunnelId = tunnel.id;
       // Name the actual interface the provider established for this tunnel. The provider's
-      // per-tunnel identity record is authoritative; the provider-generated tunnel metadata
-      // from `create` is the fallback. Caller-supplied configuration never proves identity.
+      // per-tunnel identity record is authoritative; caller-supplied configuration is not.
       const identity = await provider.inspectInterfaceIdentity?.(tunnel.id).catch(() => undefined);
       const interfaceName =
         identity?.tunnelId === tunnel.id && identity.interfaceName
@@ -141,7 +203,15 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
         ...(interfaceName ? { interfaceName } : {}),
       };
     } catch (error) {
-      this.activeTunnelId = undefined;
+      // Compensate a failed candidate without disturbing the previously managed provider.
+      const rolledBack = await this.rollbackPendingProviderSwitch().catch(() => false);
+      if (!rolledBack) {
+        throw new Error(
+          `Tunnel provider connection failed and its candidate could not be fully released: ${
+            error instanceof Error ? error.message : 'unknown connection error'
+          }`,
+        );
+      }
       throw error;
     }
   }
@@ -152,11 +222,13 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     connectionId: string;
   }> {
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
-    const providerId = request?.providerId ?? this.providerId!;
-    if (providerId !== this.providerId)
-      throw new Error('Requested tunnel provider is not authorized by this control plane');
     const tunnelId = this.managedTunnelId;
     if (tunnelId === undefined) throw new Error('No managed tunnel is available for reconnect');
+    const tunnel = this.manager.getTunnel(tunnelId);
+    if (!tunnel) throw new Error('No managed tunnel is available for reconnect');
+    const providerId = request?.providerId ?? tunnel.providerId;
+    if (providerId !== tunnel.providerId || !this.authorizedProviderIds.has(providerId))
+      throw new Error('Requested tunnel provider does not own the managed tunnel');
     if (request?.tunnelId !== undefined && request.tunnelId !== tunnelId) {
       throw new Error('Reconnect request does not match the managed tunnel');
     }
@@ -254,19 +326,91 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     return false;
   }
 
+  /**
+   * Commit the candidate provider only after the canonical runtime verified it. The
+   * previous provider remains connected until this hook runs inside the mutation boundary.
+   */
+  async commit(): Promise<void> {
+    const pending = this.pendingProviderSwitch;
+    if (!pending) return;
+    if (this.managedTunnelId !== pending.nextTunnelId || this.activeTunnelId !== pending.nextTunnelId)
+      throw new Error('Tunnel provider switch is no longer the verified managed candidate');
+    if (!(await this.verify(pending.nextTunnelId)))
+      throw new Error('Tunnel provider candidate lost health before commit');
+    if (pending.previousManagedTunnelId !== undefined) {
+      await this.releaseTunnel(pending.previousManagedTunnelId);
+    }
+    this.pendingProviderSwitch = undefined;
+    this.lastRollback = undefined;
+  }
+
   async rollback(): Promise<boolean> {
+    if (this.pendingProviderSwitch) return this.rollbackPendingProviderSwitch();
+    // Runtime compensation can call rollback again after connect() already compensated a
+    // failed provider candidate internally. Treat the second call as idempotent; never tear
+    // down the restored previous provider during duplicate compensation.
+    const previousRollback = this.lastRollback;
+    if (
+      previousRollback &&
+      this.managedTunnelId === previousRollback.restoredManagedTunnelId &&
+      this.activeTunnelId === previousRollback.restoredActiveTunnelId &&
+      (previousRollback.removedTunnelId === undefined || this.manager.getTunnel(previousRollback.removedTunnelId) === undefined)
+    ) {
+      return true;
+    }
     const tunnelId = this.managedTunnelId;
     if (tunnelId === undefined) return true;
     try {
-      // A retry after a failed release must not disconnect twice.
-      if (this.manager.getTunnel(tunnelId)?.state !== 'disconnected')
-        await this.manager.disconnectTunnel(tunnelId);
-      await this.manager.destroyTunnel(tunnelId);
+      await this.releaseTunnel(tunnelId);
       this.activeTunnelId = undefined;
       this.managedTunnelId = undefined;
+      this.lastRollback = {
+        removedTunnelId: tunnelId,
+        restoredManagedTunnelId: undefined,
+        restoredActiveTunnelId: undefined,
+      };
       return true;
     } catch {
       return false;
     }
+  }
+
+  async verifyRollback(): Promise<boolean> {
+    const restored = this.lastRollback;
+    if (!restored || this.pendingProviderSwitch) return false;
+    if (this.managedTunnelId !== restored.restoredManagedTunnelId || this.activeTunnelId !== restored.restoredActiveTunnelId)
+      return false;
+    if (restored.removedTunnelId !== undefined && this.manager.getTunnel(restored.removedTunnelId) !== undefined) return false;
+    if (restored.restoredManagedTunnelId === undefined) return restored.restoredActiveTunnelId === undefined;
+    if (this.manager.getTunnel(restored.restoredManagedTunnelId) === undefined) return false;
+    return restored.restoredActiveTunnelId === undefined || this.verify(restored.restoredActiveTunnelId);
+  }
+
+  private async rollbackPendingProviderSwitch(): Promise<boolean> {
+    const pending = this.pendingProviderSwitch;
+    if (!pending) return false;
+    try {
+      await this.releaseTunnel(pending.nextTunnelId);
+      this.managedTunnelId = pending.previousManagedTunnelId;
+      this.activeTunnelId = pending.previousActiveTunnelId;
+      this.pendingProviderSwitch = undefined;
+      this.lastRollback = {
+        removedTunnelId: pending.nextTunnelId,
+        restoredManagedTunnelId: pending.previousManagedTunnelId,
+        restoredActiveTunnelId: pending.previousActiveTunnelId,
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async releaseTunnel(tunnelId: string): Promise<void> {
+    const tunnel = this.manager.getTunnel(tunnelId);
+    if (!tunnel) return;
+    if (tunnel.state !== 'disconnected' && tunnel.state !== 'configured') {
+      await this.manager.disconnectTunnel(tunnelId);
+    }
+    await this.manager.destroyTunnel(tunnelId);
   }
 }

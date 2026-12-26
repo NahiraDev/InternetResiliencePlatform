@@ -47,6 +47,20 @@ describe('SubsystemDecisionAdapter WireGuard recovery', () => {
     });
   });
 
+  it('creates a canonical tunnel action for an explicitly observed non-WireGuard provider', async () => {
+    const result = await new SubsystemDecisionAdapter().decide([
+      incident('tunnel_tor_autoconnect', {
+        tunnelProviderId: 'tor',
+        reconnect: false,
+      }),
+    ], createRuntimeContext({ correlationId: 'decision-test', mode: 'live' }));
+    expect(result[0]).toMatchObject({
+      intent: 'tunnel_switch',
+      requiredCapabilities: ['tunnel.write'],
+      metadata: { providerId: 'tor', reconnect: false },
+    });
+  });
+
   it('does not create reconnect candidates when the provider is unknown or retry budget is exhausted', async () => {
     const unknown = await new SubsystemDecisionAdapter().decide([
       incident('tunnel_other_handshake', { tunnelProviderId: 'unknown', reconnect: true }),

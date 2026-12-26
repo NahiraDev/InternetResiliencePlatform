@@ -28,6 +28,7 @@ describe('LinuxWireGuardObservationProvider', () => {
         verify: async () => false,
       },
       autoConnect: true,
+      maxRecoveryAttempts: 1,
     });
     const result = await provider.collect(context());
     expect(result.observations[0]).toMatchObject({
@@ -35,6 +36,11 @@ describe('LinuxWireGuardObservationProvider', () => {
       metric: 'wireguard_autoconnect',
       status: 'degraded',
       metadata: { tunnelProviderId: 'wireguard', reconnect: false },
+    });
+    await expect(provider.collect(context()).then((next) => next.observations[0]?.metadata)).resolves.toMatchObject({
+      recoveryAttempt: 1,
+      recoveryExhausted: true,
+      reconnect: false,
     });
     await expect(provider.collect(context()).then((next) => next.observations)).resolves.toEqual([]);
   });
@@ -82,6 +88,19 @@ describe('LinuxWireGuardObservationProvider', () => {
     });
   });
 
+  it('does not report another registered provider tunnel as a WireGuard handshake', async () => {
+    const provider = new LinuxWireGuardObservationProvider({
+      controlPlane: {
+        configured: true,
+        activeTunnel: 'tor-1',
+        managedTunnel: 'tor-1',
+        providerIdForTunnel: () => 'tor',
+        verify: async () => true,
+      },
+      autoConnect: true,
+    });
+    await expect(provider.collect(context()).then((result) => result.observations)).resolves.toEqual([]);
+  });
   it('emits no recovery signal when the configured provider is not authorized/configured', async () => {
     const provider = new LinuxWireGuardObservationProvider({
       controlPlane: {
