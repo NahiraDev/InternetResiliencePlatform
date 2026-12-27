@@ -19,7 +19,12 @@
 import { KernelRuntime, type Principal } from '@irp/kernel';
 import { ConnectivityManager, type ConnectivityProvider } from '@irp/connectivity';
 import { StarlinkProvider } from '@irp/connectivity/starlink';
-import { RoutingEngine, type RouteDiscoveryProvider, type RoutingDestination } from '@irp/routing';
+import {
+  RoutingEngine,
+  type RouteDiscoveryProvider,
+  type RoutingDecisionContext,
+  type RoutingDestination,
+} from '@irp/routing';
 import { MetricsRegistry } from '@irp/telemetry';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -39,6 +44,7 @@ import {
 import { LinuxMptcpManager, createMptcpCommandRunner } from './linux-mptcp-management.js';
 import { createMptcpContract } from './linux-mptcp-contract.js';
 import { createLinuxDestinationVerifier } from './linux-destination-probe.js';
+import { LinuxDestinationReachabilityPolicyProvider } from './linux-destination-reachability-policy.js';
 import {
   createLinuxGatewaySelectionPlane,
   GATEWAY_TRANSACTION_FILE,
@@ -47,6 +53,11 @@ import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
 import { LinuxGatewayEgressObservationProvider } from './linux-gateway-egress-observation-provider.js';
 import { LinuxMptcpObservationProvider } from './linux-mptcp.js';
 import { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
+import { LinuxTorObservationProvider } from './linux-tor-observation-provider.js';
+import { LinuxTorRouteProvider } from './linux-tor-route-provider.js';
+import { torTunnelConfiguration } from './linux-tor-fallback.js';
+import { TorProvider, TunnelProviderRegistry } from '@irp/tunnel';
+import { TunnelRegistryControlPlane } from '@irp/resilience-runtime';
 import type { RouteRecoveryReport } from './linux-route-executor.js';
 import type {
   LinuxWireGuardIntegration,
@@ -58,7 +69,11 @@ import {
   readLinuxGatewayEnrollmentFile,
   type LinuxEnrolledGatewayIntegration,
 } from './linux-gateway-enrollment.js';
-import { LinuxGatewayFeedIngester, type GatewayFeedConfig } from './linux-gateway-feed.js';
+import {
+  LinuxGatewayFeedIngester,
+  selectDefaultLinuxHostUnderlaySourceId,
+  type GatewayFeedConfig,
+} from './linux-gateway-feed.js';
 import type {
   CanonicalNetworkControlPlane,
   CanonicalTunnelControlPlane,
@@ -129,6 +144,17 @@ export interface LinuxNetworkControlPlaneOptions {
     readonly timeoutMs?: number;
   };
   /**
+   * Add read-only, interface-bound HTTPS evidence to canonical route candidate scoring.
+   * Undefined keeps direct composition tests/embedders opt-in; LinuxProductionRuntime enables
+   * this by default. Set false only when the host explicitly disables adaptive path probing.
+   */
+  readonly destinationReachability?: false | {
+    readonly timeoutMs?: number;
+    readonly defaultPort?: number;
+    readonly cacheTtlMs?: number;
+    readonly maxCacheEntries?: number;
+  };
+  /**
    * Local uplink failover between existing uplinks: moves the host's IPv4 default route from an
    * uplink that stopped reaching the probe target to one that still does. The composition adds the
    * measurement, the candidate routes and the observation; the change itself is made by the
@@ -148,6 +174,12 @@ export interface LinuxNetworkControlPlaneOptions {
    * observation are all wired from this one object.
    */
   readonly wireGuard?: LinuxWireGuardIntegration;
+  /** Opt-in managed Tor/Snowflake provider; it joins the existing canonical tunnel plane. */
+  readonly torFallback?: {
+    readonly socksPort: number;
+    readonly dataDirectoryRoot: string;
+    readonly provider?: TorProvider;
+  };
   /**
    * Gateway selection composition.
    *
@@ -190,6 +222,13 @@ export interface LinuxNetworkControlPlane {
   readonly routeExecutor: LinuxRouteExecutor;
   /** The configured tunnel integration, if any. */
   readonly wireGuard?: LinuxWireGuardIntegration;
+  /** Tor provider added to the single canonical tunnel manager when explicitly enabled. */
+  readonly torIntegration?: {
+    readonly provider: TorProvider;
+    readonly controlPlane: CanonicalTunnelControlPlane;
+    recover(): Promise<boolean>;
+    stop(): Promise<void>;
+  };
   /** The enrolled-gateway integration, when gateways come from enrollment. */
   readonly enrolledGateways?: LinuxEnrolledGatewayIntegration;
   /** The authenticated gateway-feed ingester, when a feed is configured. */
@@ -243,6 +282,8 @@ const gatewayOwnedTunnel = (
     get managedTunnel() {
       return tunnel.managedTunnel;
     },
+    getKillSwitch: () => tunnel.getKillSwitch(),
+    providerIdForTunnel: (tunnelId) => tunnel.providerIdForTunnel?.(tunnelId),
     connect: refuse,
     reconnect: refuse,
     verify: (tunnelId) => tunnel.verify(tunnelId),
@@ -298,6 +339,14 @@ export function createLinuxNetworkControlPlane(
     principal: NETWORK_ROUTE_PRINCIPAL,
     ...(metrics ? { metrics } : {}),
   });
+  if (options.destinationReachability !== undefined && options.destinationReachability !== false) {
+    routing.registerPolicy(
+      new LinuxDestinationReachabilityPolicyProvider({
+        ...options.destinationReachability,
+        ...(netns ? { netns } : {}),
+      }),
+    );
+  }
 
   if (options.uplinkFailover && (options.gatewaySelection || options.enableGatewaySelection)) {
     throw new Error(
@@ -317,6 +366,19 @@ export function createLinuxNetworkControlPlane(
     ? new LinuxUplinkFailoverIPv6({ ...options.uplinkFailoverIPv6, ...(netns ? { netns } : {}) })
     : undefined;
 
+  const hostProvider =
+    options.registerHostConnectivity !== false
+      ? new LinuxHostConnectivityProvider({
+          ...(netns ? { netns } : {}),
+          ...(uplinkFailover
+            ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
+            : {}),
+        })
+      : undefined;
+  const discoveryProviderRef: { current: RouteDiscoveryProvider | undefined } = {
+    current: undefined,
+  };
+
   if (options.gatewaySelection?.enrolled && options.gatewaySelection?.enrollmentFile)
     throw new Error('gateway enrollment must be supplied either prebuilt or as a file, not both');
   const feedIngester =
@@ -324,6 +386,24 @@ export function createLinuxNetworkControlPlane(
       ? new LinuxGatewayFeedIngester(
           options.gatewaySelection.enrollmentFile,
           options.gatewaySelection.gatewayFeed,
+          {
+            resolveDefaultUnderlaySourceId: async () => {
+              const discovery = discoveryProviderRef.current;
+              if (!hostProvider || !discovery) return undefined;
+              try {
+                const [resources, routes] = await Promise.all([
+                  hostProvider.discover(),
+                  discovery.discoverRoutes({
+                    destination: { kind: 'default', value: 'default', family: 'ipv4' },
+                  } as RoutingDecisionContext),
+                ]);
+                return selectDefaultLinuxHostUnderlaySourceId(routes, resources);
+              } catch {
+                // Discovery failure must not guess an underlay or block the rest of feed refresh.
+                return undefined;
+              }
+            },
+          },
         )
       : undefined;
   if (options.gatewaySelection?.gatewayFeed && !options.gatewaySelection?.enrollmentFile)
@@ -342,13 +422,67 @@ export function createLinuxNetworkControlPlane(
         )
       : undefined);
   const wireGuard = options.wireGuard ?? options.gatewaySelection?.tunnel;
-  const interfaceMonitors = [
+  let torIntegration: LinuxNetworkControlPlane['torIntegration'];
+  let torRouteDiscoveryProvider: LinuxTorRouteProvider | undefined;
+  if (options.torFallback) {
+    if (options.gatewaySelection || options.enableGatewaySelection || options.canonicalExtensions?.gatewaySelection) {
+      throw new Error('managed Tor fallback cannot be composed beside gateway selection until gateway-owned tunnel failover is supported');
+    }
+    const provider = options.torFallback.provider ?? new TorProvider({
+      socksPort: options.torFallback.socksPort,
+      dataDirectoryRoot: options.torFallback.dataDirectoryRoot,
+    });
+    const configuration = torTunnelConfiguration(options.torFallback.socksPort);
+    const existingTunnel = options.canonicalExtensions?.tunnel ?? wireGuard?.controlPlane;
+    let torControlPlane: CanonicalTunnelControlPlane;
+    if (existingTunnel) {
+      if (!existingTunnel.registerProvider) {
+        throw new Error('managed Tor requires the existing canonical tunnel plane to support provider registration');
+      }
+      existingTunnel.registerProvider(provider, configuration);
+      torControlPlane = existingTunnel;
+    } else {
+      const registry = new TunnelProviderRegistry();
+      registry.register(provider);
+      torControlPlane = new TunnelRegistryControlPlane(registry, {
+        enabled: true,
+        providerId: provider.id,
+        configuration,
+        maxTunnels: 2,
+      });
+    }
+    torRouteDiscoveryProvider = new LinuxTorRouteProvider(provider, () => {
+      const managed = torControlPlane.managedTunnel;
+      return managed && torControlPlane.providerIdForTunnel?.(managed) === provider.id
+        ? managed
+        : undefined;
+    });
+    torIntegration = {
+      provider,
+      controlPlane: torControlPlane,
+      recover: () => provider.discardOrphan(),
+      stop: async () => {
+        const managed = torControlPlane.managedTunnel;
+        if (managed && torControlPlane.providerIdForTunnel?.(managed) === provider.id) {
+          const released = await torControlPlane.rollback();
+          if (!released) throw new Error('managed Tor tunnel could not be released during daemon shutdown');
+        }
+        await provider.shutdown();
+      },
+    };
+  }
+  const staticInterfaceMonitors = [
     ...(options.routeInterfaceMonitors ?? []),
     ...(wireGuard ? [wireGuard.routeDiscoveryProvider.interfaceMonitor] : []),
-    ...(enrolledGateways
-      ? enrolledGateways.routeDiscoveryProviders.map((p) => p.interfaceMonitor)
-      : []),
   ];
+  // Enrolled gateway interfaces come and go while the daemon runs, so the kernel route reader
+  // asks for the current monitors on every discovery instead of holding a startup snapshot.
+  const interfaceMonitors = enrolledGateways
+    ? () => [
+        ...staticInterfaceMonitors,
+        ...enrolledGateways.routeDiscoveryProviders.map((provider) => provider.interfaceMonitor),
+      ]
+    : staticInterfaceMonitors;
   const discoveryProvider =
     options.routeDiscoveryProvider ??
     new LinuxRouteDiscoveryProvider({
@@ -362,6 +496,7 @@ export function createLinuxNetworkControlPlane(
           }
         : {}),
     });
+  discoveryProviderRef.current = discoveryProvider;
   routing.registerProvider(discoveryProvider);
   if (uplinkFailover) {
     routing.registerProvider(uplinkFailover.routeProvider);
@@ -375,32 +510,42 @@ export function createLinuxNetworkControlPlane(
       routing.registerPolicy(uplinkFailoverIPv6.failbackPolicyProvider);
     }
   }
+  const registeredRouteDiscoveryIds = new Set<string>([discoveryProvider.id]);
   for (const provider of [
     ...(options.routeDiscoveryProviders ?? []),
     ...(wireGuard ? [wireGuard.routeDiscoveryProvider] : []),
+    ...(torRouteDiscoveryProvider ? [torRouteDiscoveryProvider] : []),
     ...(enrolledGateways ? enrolledGateways.routeDiscoveryProviders : []),
   ]) {
-    if (provider.id === discoveryProvider.id) {
+    if (registeredRouteDiscoveryIds.has(provider.id)) {
       throw new Error('route discovery provider IDs must be unique');
     }
+    registeredRouteDiscoveryIds.add(provider.id);
     routing.registerProvider(provider);
   }
+  // Enrollment changes while the daemon runs: the route-discovery owner follows them, so a
+  // gateway that left the list cannot keep advertising routes and a new one is discoverable
+  // without a restart. The routing engine stays the single route authority.
+  enrolledGateways?.subscribe((change) => {
+    for (const gatewayId of [...change.removed, ...change.replaced]) {
+      const providerId = `linux-wireguard-route-discovery:${gatewayId}`;
+      if (!registeredRouteDiscoveryIds.delete(providerId)) continue;
+      routing.unregisterProvider(providerId);
+    }
+    for (const provider of change.routeDiscoveryProviders) {
+      if (registeredRouteDiscoveryIds.has(provider.id)) continue;
+      registeredRouteDiscoveryIds.add(provider.id);
+      routing.registerProvider(provider);
+    }
+  });
 
   // 3. Create the connectivity manager and register providers.
   const connectivity = new ConnectivityManager({});
 
   const providers: ConnectivityProvider[] = [...connectivityProviders];
 
-  // Register Linux host connectivity provider (real network interfaces).
-  if (options.registerHostConnectivity !== false) {
-    const hostProvider = new LinuxHostConnectivityProvider({
-      ...(netns ? { netns } : {}),
-      ...(uplinkFailover
-        ? { reachability: (name: string) => uplinkFailover.measurementFor(name) }
-        : {}),
-    });
-    providers.push(hostProvider);
-  }
+  // Register the same read-only host provider used by gateway-feed underlay discovery.
+  if (hostProvider) providers.push(hostProvider);
 
   // Register Starlink dish provider (monitor/health-check only).
   if (options.registerStarlink !== false) {
@@ -496,7 +641,7 @@ export function createLinuxNetworkControlPlane(
         ? gatewayPlane
           ? gatewayOwnedTunnel(wireGuard.controlPlane)
           : wireGuard.controlPlane
-        : undefined);
+        : torIntegration?.controlPlane);
   const controlPlane: CanonicalNetworkControlPlane = {
     ...options.canonicalExtensions,
     connectivity,
@@ -537,6 +682,18 @@ export function createLinuxNetworkControlPlane(
         maxRecoveryAttempts: 2,
       }),
     );
+  }
+  if (torIntegration) {
+    observationProviders.push(new LinuxTorObservationProvider({
+      provider: torIntegration.provider,
+      controlPlane: torIntegration.controlPlane,
+      autoConnect: true,
+      ...(wireGuard ? {
+        primaryProviderId: wireGuard.provider.id,
+        primaryAutoConnect: wireGuard.configuration.autoConnect,
+      } : {}),
+      maxRecoveryAttempts: 2,
+    }));
   }
 
   const recover = async (recovery: LinuxRecoveryOptions): Promise<LinuxRecoveryReport> => {
@@ -602,6 +759,7 @@ export function createLinuxNetworkControlPlane(
     routeExecutor,
     principal: NETWORK_ROUTE_PRINCIPAL,
     ...(wireGuard ? { wireGuard } : {}),
+    ...(torIntegration ? { torIntegration } : {}),
     ...(enrolledGateways ? { enrolledGateways } : {}),
     ...(feedIngester ? { gatewayFeedIngester: feedIngester } : {}),
     ...(uplinkFailover ? { uplinkFailover } : {}),

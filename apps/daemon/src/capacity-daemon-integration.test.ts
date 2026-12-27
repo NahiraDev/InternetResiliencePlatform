@@ -28,6 +28,7 @@ import {
   type AllocationStore,
 } from '@irp/resilience-runtime';
 import type { RoutingDestination } from '@irp/routing';
+import type { KillSwitch } from '@irp/tunnel';
 import {
   createCapacityDaemonIntegration,
   type CapacityDaemonIntegration,
@@ -48,6 +49,7 @@ interface TunnelControlPlaneStub {
   verifyResult: boolean;
   /** The actual interface the provider established, distinct from any requested name. */
   actualInterfaceName: string;
+  getKillSwitch: () => KillSwitch;
   connect: (request?: { providerId?: string; configuration?: unknown }) => Promise<{
     tunnelId: string;
     providerId: string;
@@ -81,6 +83,7 @@ function makeTunnelControlPlane(
   const verifyResult = overrides.verifyResult ?? true;
   const stub: TunnelControlPlaneStub = {
     configured: true,
+    getKillSwitch: () => ({}) as unknown as KillSwitch,
     activeTunnel: undefined,
     managedTunnel: undefined,
     connectCalls: 0,

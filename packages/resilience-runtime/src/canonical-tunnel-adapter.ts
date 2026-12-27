@@ -91,6 +91,22 @@ export class CanonicalTunnelRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
+  async verifyRollback(plan: ActionPlan, context: RuntimeContext): Promise<ActionVerification> {
+    if (context.mode !== 'live') return createAdapterVerification(plan, context, 'success');
+    try {
+      const verified = this.controlPlane.verifyRollback
+        ? await this.controlPlane.verifyRollback()
+        : this.controlPlane.activeTunnel === undefined;
+      return createAdapterVerification(plan, context, verified ? 'success' : 'failed');
+    } catch {
+      return createAdapterVerification(plan, context, 'failed');
+    }
+  }
+
+  async commit(_plan: ActionPlan, context: RuntimeContext): Promise<void> {
+    if (context.mode !== 'live') return;
+    await this.controlPlane.commit?.();
+  }
   async rollback(plan: ActionPlan, context: RuntimeContext): Promise<ActionExecution> {
     if (context.mode !== 'live') return createAdapterExecution(plan, context, true);
     try {

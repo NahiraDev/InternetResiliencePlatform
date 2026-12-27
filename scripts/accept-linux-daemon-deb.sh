@@ -524,6 +524,7 @@ if [ "$SYSTEMD" = 1 ]; then
       pkcheck_granted() { # $1 = Polkit action id; exit 0 only when the irp account is authorized
         local action=$1 rc=0
         runuser -u irp -- env IRP_PKCHECK_ACTION="$action" bash -c '
+          rc=0
           sleep 15 & probe=$!
           pkcheck --action-id "$IRP_PKCHECK_ACTION" --process "$probe" >/dev/null 2>&1 || rc=$?
           kill "$probe" 2>/dev/null

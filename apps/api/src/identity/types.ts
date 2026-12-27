@@ -104,7 +104,10 @@ export type MembershipStatus = 'active' | 'suspended';
 const ROLE_RANK: Record<OrganizationRole, number> = { viewer: 0, member: 1, admin: 2, owner: 3 };
 /** Unknown role values (legacy or hand-edited data) grant nothing. */
 export const hasRole = (actual: string, minimum: OrganizationRole): boolean =>
-  Object.hasOwn(ROLE_RANK, actual) && ROLE_RANK[actual as OrganizationRole] >= ROLE_RANK[minimum];
+  // hasOwnProperty instead of Object.hasOwn: the production (Vercel) build's lib set
+  // does not declare Object.hasOwn even though the repo tsconfig targets ES2022.
+  Object.prototype.hasOwnProperty.call(ROLE_RANK, actual) &&
+  ROLE_RANK[actual as OrganizationRole] >= ROLE_RANK[minimum];
 
 /** The actor lost the required role between route authorization and the write. */
 export class AccessDeniedError extends Error {

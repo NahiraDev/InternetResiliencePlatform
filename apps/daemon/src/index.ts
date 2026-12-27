@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Application, createAllBuiltinProviders, IntelligentDnsEngine } from '@irp/core';
@@ -46,6 +47,8 @@ import {
   classifyFailure,
   withOperationTimeout,
   RuntimeScheduler,
+  acquireStateDirectoryLock,
+  type StateDirectoryLockHandle,
   FileDecisionStore,
   FileIncidentStore,
   PostgresDecisionStore,
@@ -129,6 +132,21 @@ export class RuntimeDaemonHost {
   /** Durable state root; undefined only for hermetic test runs that named no directory. */
   readonly stateDirectory = resolveStateDirectory(process.env);
   /**
+   * Single-writer guard for the state directory (issue #734, gate G3). The durable JSON-lines
+   * stores compact from their in-memory maps, so a second process sharing this directory would
+   * silently drop this daemon's rows on its next rewrite. Taking the lock in a field initializer
+   * — before the audit log, decision store, incident store, capacity stores and rollback journals
+   * below — makes the one-writer precondition explicit: a second daemon fails closed here, naming
+   * the live holder, before any durable store can open. The directory is created first so a fresh
+   * host works; a lock left by a crashed process is reclaimed on the next start once its holder is
+   * provably dead.
+   */
+  private readonly stateLock: StateDirectoryLockHandle | undefined = (() => {
+    if (!this.stateDirectory) return undefined;
+    mkdirSync(this.stateDirectory, { recursive: true, mode: 0o700 });
+    return acquireStateDirectoryLock(this.stateDirectory);
+  })();
+  /**
    * Durable capacity audit sink (issue #463 gate G10). The runtime event sink retains events
    * only in a bounded in-memory buffer for the life of the process; this persists the same
    * curated capacity events to the host so the audit trail survives a restart. Undefined only
@@ -185,6 +203,12 @@ export class RuntimeDaemonHost {
           registerStarlink: process.env.IRP_STARLINK_ENABLED === '1',
           ...(this.stateDirectory ? { stateDirectory: this.stateDirectory } : {}),
           ...(this.networking.wireGuard ? { wireGuard: this.networking.wireGuard } : {}),
+          ...(this.networking.torFallback
+            ? { torFallback: {
+                socksPort: this.networking.torFallback.socksPort,
+                dataDirectoryRoot: join(this.stateDirectory ?? '/var/lib/irp', 'tor'),
+              } }
+            : {}),
           ...(this.networking.gatewaySelection
             ? { gatewaySelection: this.networking.gatewaySelection }
             : {}),
@@ -232,7 +256,9 @@ export class RuntimeDaemonHost {
   };
   /** The configured tunnel; absent when none is configured. */
   readonly tunnelPlane =
-    this.linuxPlane?.wireGuard?.controlPlane ?? this.linuxPlane?.enrolledGateways?.controlPlane;
+    this.linuxPlane?.wireGuard?.controlPlane ??
+    this.linuxPlane?.enrolledGateways?.controlPlane ??
+    this.linuxPlane?.torIntegration?.controlPlane;
   readonly gatewaySelection = this.linuxPlane?.gatewayPlane;
   /**
    * Canonical gateway registry — no second inventory is maintained.
@@ -935,6 +961,22 @@ export class RuntimeDaemonHost {
     const mayChangeHost = this.authorization.effectiveMode !== 'simulation';
     if (mayChangeHost) await this.restoreDns('startup-recovery');
     if (!this.linuxPlane) return;
+    // Tor has its own managed child process and private data directories. Reconcile only
+    // directories carrying our authenticated runtime markers before the scheduler can
+    // nominate the provider; never run orphan cleanup when Tor was not explicitly enabled.
+    if (this.linuxPlane.torIntegration) {
+      try {
+        const removed = await this.linuxPlane.torIntegration.recover();
+        if (removed) await this.runtime.events.emit('daemon.tor-fallback-orphan-recovered', {});
+      } catch (error) {
+        this.startupWarnings.push(
+          `tor-recovery: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        await this.runtime.events.emit('daemon.tor-fallback-recovery-failed', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     try {
       const recovery = await this.linuxPlane.recover({
         recoverRoutes: mayChangeHost,
@@ -969,6 +1011,7 @@ export class RuntimeDaemonHost {
     this.lifecycle = 'running';
     this.scheduler.start();
   }
+
   /** Starts the control socket when a path is configured (owner-only unless configured otherwise). */
   async startControl(
     socketPath = resolveControlSocketPath(process.env),
@@ -1632,11 +1675,23 @@ export class RuntimeDaemonHost {
       await this.runtime.events.emit('daemon.shutdown-with-active-cycle', {
         waitedMs: SHUTDOWN_DRAIN_MS,
       });
+    // Tor is an application-scoped managed process. Once cycles drain, release it through the
+    // same canonical tunnel plane, then terminate the provider's child-process supervisor.
+    try {
+      await this.linuxPlane?.torIntegration?.stop();
+    } catch (error) {
+      await this.runtime.events.emit('daemon.tor-fallback-stop-failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     // A committed gateway deliberately survives a service restart; the next start re-adopts it.
     if (this.authorization.effectiveMode !== 'simulation') await this.restoreDns('shutdown');
     await this.plugins.stop();
     this.decisionStore?.close?.();
     this.incidentStore?.close?.();
+    // Release the single-writer lock only after every durable writer is closed, so a restarted
+    // daemon cannot open the directory while this process still holds it.
+    this.stateLock?.release();
     this.lifecycle = 'stopped';
   }
   /**

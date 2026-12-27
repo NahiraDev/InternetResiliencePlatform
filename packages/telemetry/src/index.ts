@@ -131,10 +131,16 @@ export const httpRequestDuration = new client.Histogram({
   labelNames: ['method', 'route', 'status_code', 'status_class'],
   registers: [prometheusRegister],
 });
+// Explicit millisecond buckets. prom-client's default buckets (0.005 ... 10) are seconds-shaped, so with
+// values recorded in milliseconds every reading above 10 ms fell only into +Inf and
+// histogram_quantile() clamped to 10 - the IRPProductionDatabaseReadinessSlow alert on p95 > 2000 ms could
+// then never fire. The upper bound must stay above every latency alert threshold
+// (ops/observability/prometheus/irp-database-alerts.yml).
 export const dependencyLatencyMs = new client.Histogram({
   name: 'irp_dependency_latency_ms',
   help: 'Dependency operation latency in milliseconds',
   labelNames: ['dependency', 'operation', 'status'],
+  buckets: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000],
   registers: [prometheusRegister],
 });
 export const dependencyFailuresTotal = new client.Counter({

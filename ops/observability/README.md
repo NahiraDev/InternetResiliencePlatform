@@ -25,6 +25,20 @@ Or:
 docker compose -f ops/observability/docker-compose.yml up
 ```
 
+## Prometheus rules and batch metrics
+
+- `prometheus/irp-database-alerts.yml` — hosted API database readiness, latency and pool saturation.
+- `prometheus/irp-database-backup-alerts.yml` — backup reporting, failure, staleness, shrink and restore-drill recency.
+- `prometheus/tests/*.test.yml` — `promtool test rules` unit tests for both files (CI runs them in the pinned Prometheus image).
+- `pushgateway` service — receives `irp_db_backup_*` and `irp_db_restore_drill_*` series pushed by
+  `scripts/ops/db-backup.sh` and `scripts/ops/db-restore-rehearsal.sh` when `BACKUP_PUSHGATEWAY_URL` is set;
+  the same scripts can write a node_exporter textfile instead (`BACKUP_METRIC_TEXTFILE`).
+
+```bash
+docker run --rm -v "$PWD/ops/observability:/src:ro" --workdir /src --entrypoint promtool \
+  prom/prometheus:v3.5.0 test rules prometheus/tests/irp-database-alerts.test.yml
+```
+
 ## Endpoints
 
 | Component       | URL                           |

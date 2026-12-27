@@ -15,7 +15,11 @@
 
 import { describe, expect, it } from 'vitest';
 import { parseDestination, RoutingEngine } from '@irp/routing';
-import { LinuxRouteDiscoveryProvider, ipRouteToDiscovered } from './linux-route-discovery.js';
+import {
+  LinuxRouteDiscoveryProvider,
+  ipRouteToDiscovered,
+  type LinuxRouteInterfaceMonitor,
+} from './linux-route-discovery.js';
 
 describe('LinuxRouteDiscoveryProvider real network state', () => {
   it('reads real ip -j route show output and converts to DiscoveredRoute[]', async () => {
@@ -157,6 +161,50 @@ describe('LinuxRouteDiscoveryProvider real network state', () => {
       // If a default route exists, verification should succeed
       expect(typeof verified).toBe('boolean');
     }
+  });
+});
+
+describe('LinuxRouteDiscoveryProvider dynamic interface monitors', () => {
+  it('reads the current monitors on every discovery instead of a startup snapshot', async () => {
+    let monitors: LinuxRouteInterfaceMonitor[] = [];
+    const provider = new LinuxRouteDiscoveryProvider({
+      interfaceMonitors: () => monitors,
+      commandRunner: {
+        async run() {
+          return {
+            stdout: '[{"dst":"10.20.0.0/16","dev":"irpwg0","protocol":"static","metric":5}]',
+            stderr: '',
+            exitCode: 0,
+          };
+        },
+      },
+    });
+
+    const unmanaged = await provider.discoverRoutes({} as never);
+    expect(unmanaged[0]?.metadata?.['interfaceHealthMonitored']).toBeUndefined();
+
+    monitors = [
+      {
+        interfaceName: 'irpwg0',
+        providerId: 'wireguard',
+        health: async () => ({
+          score: 95,
+          status: 'healthy' as const,
+          checkedAt: new Date().toISOString(),
+        }),
+      },
+    ];
+    const monitored = await provider.discoverRoutes({} as never);
+    expect(monitored[0]?.metadata).toMatchObject({
+      pathType: 'vpn',
+      provider: 'wireguard',
+      interfaceHealthMonitored: true,
+    });
+
+    // A gateway that left the enrollment takes its monitor with it.
+    monitors = [];
+    const released = await provider.discoverRoutes({} as never);
+    expect(released[0]?.metadata?.['interfaceHealthMonitored']).toBeUndefined();
   });
 });
 

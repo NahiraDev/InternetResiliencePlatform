@@ -6,6 +6,11 @@ import { join } from 'node:path';
 import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
 import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
 import { createLinuxNetworkControlPlane } from './linux-network-control-plane.js';
+import {
+  createLinuxEnrolledGatewayIntegration,
+  enrollmentResolutions,
+  parseLinuxGatewayEnrollment,
+} from './linux-gateway-enrollment.js';
 
 const directories: string[] = [];
 const temp = () => {
@@ -103,6 +108,56 @@ describe('Linux gateway composition', () => {
   });
 });
 
+describe('managed Tor provider composition', () => {
+  it('creates Tor as an explicitly opt-in application-only provider in one canonical plane', () => {
+    const stateDirectory = temp();
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      stateDirectory,
+      torFallback: { socksPort: 9250, dataDirectoryRoot: join(stateDirectory, 'tor') },
+    });
+    expect(composed.torIntegration).toBeDefined();
+    expect(composed.controlPlane.tunnel).toBe(composed.torIntegration?.controlPlane);
+    expect(composed.observationProviders.map((provider) => provider.id)).toContain('linux-tor-runtime');
+    expect(composed.torIntegration?.provider.id).toBe('tor');
+    expect(composed.torIntegration?.controlPlane.configured).toBe(true);
+  });
+
+  it('registers Tor into the already configured WireGuard control plane instead of creating a second manager', () => {
+    const stateDirectory = temp();
+    const networking = readLinuxNetworkingEnvironment({
+      ...tunnelEnvironment(),
+      IRP_TOR_FALLBACK_ENABLED: '1',
+    });
+    expect(networking.errors).toEqual([]);
+    const wireGuardPlane = networking.wireGuard!.controlPlane;
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      stateDirectory,
+      wireGuard: networking.wireGuard!,
+      torFallback: { socksPort: 9250, dataDirectoryRoot: join(stateDirectory, 'tor') },
+    });
+    expect(composed.torIntegration?.controlPlane).toBe(wireGuardPlane);
+    expect(composed.controlPlane.tunnel).toBe(wireGuardPlane);
+    expect(composed.observationProviders.map((provider) => provider.id)).toContain('linux-wireguard-runtime');
+    expect(composed.observationProviders.map((provider) => provider.id)).toContain('linux-tor-runtime');
+  });
+
+  it('refuses to create a parallel Tor tunnel plane beside gateway-owned routing', () => {
+    const stateDirectory = temp();
+    const networking = readLinuxNetworkingEnvironment({
+      ...tunnelEnvironment(),
+      ...selectionEnvironment,
+    });
+    expect(() => createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      stateDirectory,
+      wireGuard: networking.wireGuard!,
+      gatewaySelection: networking.gatewaySelection!,
+      torFallback: { socksPort: 9250, dataDirectoryRoot: join(stateDirectory, 'tor') },
+    })).toThrow(/cannot be composed beside gateway selection/);
+  });
+});
 describe('gateway transaction record', () => {
   const value = {
     schemaVersion: 1 as const,
@@ -145,5 +200,71 @@ describe('a gateway record without gateway configuration', () => {
     expect(
       new FileGatewayTransactionStore(join(stateDirectory, 'gateway-transaction.json')).read(),
     ).toBeDefined();
+  });
+});
+
+describe('enrolled gateway composition follows enrollment without a restart', () => {
+  const PEER_KEY = `${'A'.repeat(43)}=`;
+  const entry = (overrides: Record<string, unknown> = {}) => ({
+    gatewayId: 'gw-fast',
+    ownerId: 'community-1',
+    endpointHost: '198.51.100.10',
+    endpointPort: 51820,
+    peerPublicKey: PEER_KEY,
+    credentialRef: 'gw-fast-key',
+    interfaceName: 'irpwg0',
+    addressCidr: '10.90.0.2/32',
+    allowedIPs: ['198.51.100.10/32'],
+    underlaySourceId: 'linux-host:eth-test',
+    enabled: true,
+    trusted: true,
+    ...overrides,
+  });
+  const resolutions = (gateways: unknown[]) =>
+    enrollmentResolutions(parseLinuxGatewayEnrollment({ schemaVersion: 1, gateways }));
+
+  it('registers and removes route discovery owners with the enrollment', () => {
+    const integration = createLinuxEnrolledGatewayIntegration(
+      parseLinuxGatewayEnrollment({ schemaVersion: 1, gateways: [entry()] }),
+      { credentialStore: { getPrivateKey: async () => `${'B'.repeat(43)}=` } },
+    );
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      registerHostConnectivity: false,
+      gatewaySelection: {
+        enrolled: integration,
+        destination: { kind: 'ip', value: '198.51.100.10', family: 'ipv4', port: 443 },
+      },
+    });
+    const registered = () => composed.routing.registeredProviderIds();
+    expect(registered()).toContain('linux-wireguard-route-discovery:gw-fast');
+
+    integration.reconcile(
+      resolutions([
+        entry(),
+        entry({
+          gatewayId: 'gw-slow',
+          endpointHost: '198.51.100.11',
+          endpointPort: 51821,
+          credentialRef: 'gw-slow-key',
+          interfaceName: 'irpwg1',
+          addressCidr: '10.91.0.2/32',
+        }),
+      ]),
+    );
+    expect(composed.enrolledGateways?.routeDiscoveryProviders.map((p) => p.id)).toEqual([
+      'linux-wireguard-route-discovery:gw-fast',
+      'linux-wireguard-route-discovery:gw-slow',
+    ]);
+    expect(registered()).toContain('linux-wireguard-route-discovery:gw-slow');
+
+    // A replaced gateway keeps exactly one route-discovery owner, and a delisted one leaves none.
+    integration.reconcile(resolutions([entry({ endpointPort: 51830 })]));
+    expect(registered().filter((id) => id === 'linux-wireguard-route-discovery:gw-fast')).toHaveLength(1);
+    expect(registered()).not.toContain('linux-wireguard-route-discovery:gw-slow');
+    expect(composed.enrolledGateways?.routeDiscoveryProviders.map((p) => p.id)).toEqual([
+      'linux-wireguard-route-discovery:gw-fast',
+    ]);
+    expect(composed.enrolledGateways?.controlPlane.configured).toBe(true);
   });
 });

@@ -1,0 +1,691 @@
+From c6f9d8b7e23310bee435049c5e7a921bab3ccbcf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 08:08:41 +0000
+Subject: [PATCH] feat(gateway): root-signed publisher trust bundle;
+ fix(tunnel): valid Snowflake torrc (#463, #702)
+
+---
+ docs/operations/linux-gateway-enrollment.md   |  40 ++++
+ infra/systemd/irp.env.example                 |   3 +
+ packages/linux-client/src/index.ts            |   1 +
+ .../src/linux-gateway-feed.test.ts            |  78 ++++++++
+ .../linux-client/src/linux-gateway-feed.ts    |  24 ++-
+ .../src/linux-gateway-selection.ts            |  23 ++-
+ .../src/linux-gateway-trust.test.ts           |  84 ++++++++
+ .../linux-client/src/linux-gateway-trust.ts   | 180 ++++++++++++++++++
+ packages/tunnel/src/tor.test.ts               |   2 +-
+ packages/tunnel/src/tor.ts                    |   2 +
+ packages/tunnel/src/tor.verify-config.test.ts |  49 +++++
+ scripts/gateway-trust.mjs                     |  32 ++++
+ 12 files changed, 512 insertions(+), 6 deletions(-)
+ create mode 100644 packages/linux-client/src/linux-gateway-trust.test.ts
+ create mode 100644 packages/linux-client/src/linux-gateway-trust.ts
+ create mode 100644 packages/tunnel/src/tor.verify-config.test.ts
+ create mode 100644 scripts/gateway-trust.mjs
+
+diff --git a/docs/operations/linux-gateway-enrollment.md b/docs/operations/linux-gateway-enrollment.md
+index c1d9a2ed..05b37f9e 100644
+--- a/docs/operations/linux-gateway-enrollment.md
++++ b/docs/operations/linux-gateway-enrollment.md
+@@ -149,3 +149,43 @@ IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID=linux-host:<uplink-interface>
+ - Evidence level: namespace tests with two real WireGuard peer namespaces
+   (`gateway-two-gateways.integration.test.ts`, required in CI). Physical
+   multi-gateway hardware/provider evidence is still open (#323/#463).
++
++## Publisher trust bundle
++
++Instead of pinning publisher keys on every host (`IRP_GATEWAY_FEED_TRUSTED_KEYS`), pin a root
++key and publish a signed bundle that lists the publisher keys:
++
++```bash
++IRP_GATEWAY_TRUST_BUNDLE_URL=https://feed.example.org/trust-bundle.json
++IRP_GATEWAY_TRUST_ROOT_KEYS=root-1=<base64-der-spki-root-public-key>
++```
++
++Set one method, not both. Create keys and bundles after `pnpm build`:
++
++```bash
++node scripts/gateway-trust.mjs keygen root.pem        # keep offline
++node scripts/gateway-trust.mjs keygen publisher.pem
++node scripts/gateway-trust.mjs sign root.pem root-1 payload.json > trust-bundle.json
++```
++
++`payload.json`:
++
++```json
++{
++  "version": 1,
++  "issuedAt": "2027-01-01T00:00:00Z",
++  "expiresAt": "2027-03-01T00:00:00Z",
++  "keys": [{ "keyId": "publisher-1", "publicKey": "<base64-der-spki>" }],
++  "revokedKeyIds": []
++}
++```
++
++- Rotate by listing the old and new key, then removing the old one in a higher version.
++- Revoke by adding the key to `revokedKeyIds` in a higher version. Offers it signed are removed
++  on the next successful refresh.
++- A bundle may live at most 90 days. Older versions, and changed content under the same version,
++  are rejected. The accepted version is kept in `<enrollment file>.trust-state.json`.
++- A rejected or unreachable bundle stops the feed refresh and leaves existing enrollment as it is.
++  Expiry therefore does not remove gateways already enrolled.
++- No root key ships with IRP. Whoever distributes it has to create, guard and publish one.
++
+diff --git a/infra/systemd/irp.env.example b/infra/systemd/irp.env.example
+index 2613477c..80da47e7 100644
+--- a/infra/systemd/irp.env.example
++++ b/infra/systemd/irp.env.example
+@@ -44,6 +44,9 @@ IRP_RUNTIME_ENABLED=1
+ #IRP_GATEWAY_FEED_TRUSTED_KEYS=<keyId>=<base64-der-spki>[,<keyId>=<base64-der-spki>]
+ #IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID=linux-host:<uplink-interface>
+ #IRP_GATEWAY_FEED_REFRESH_SECONDS=900
++# Instead of IRP_GATEWAY_FEED_TRUSTED_KEYS: rotatable publisher keys from a root-signed bundle.
++#IRP_GATEWAY_TRUST_BUNDLE_URL=https://feed.example.org/trust-bundle.json
++#IRP_GATEWAY_TRUST_ROOT_KEYS=<rootKeyId>=<base64-der-spki>
+ 
+ # Local uplink failover between existing uplinks (not combinable with gateway selection).
+ # See docs/operations/linux-uplink-failover.md. IPv4 and IPv6 failover are independent and
+diff --git a/packages/linux-client/src/index.ts b/packages/linux-client/src/index.ts
+index 921e35df..eb721cfb 100644
+--- a/packages/linux-client/src/index.ts
++++ b/packages/linux-client/src/index.ts
+@@ -801,6 +801,7 @@ export * from './linux-uplink-failover-ipv6.js';
+ export * from './linux-gateway-selection.js';
+ export * from './linux-gateway-enrollment.js';
+ export * from './linux-gateway-feed.js';
++export * from './linux-gateway-trust.js';
+ export * from './linux-host-detection.js';
+ export * from './linux-entitlement.js';
+ 
+diff --git a/packages/linux-client/src/linux-gateway-feed.test.ts b/packages/linux-client/src/linux-gateway-feed.test.ts
+index 848ae229..26b9d575 100644
+--- a/packages/linux-client/src/linux-gateway-feed.test.ts
++++ b/packages/linux-client/src/linux-gateway-feed.test.ts
+@@ -515,3 +515,81 @@ describe('feed environment wiring', () => {
+     expect(http.errors.join(' ')).toContain('must use https');
+   });
+ });
++
++describe('feed with a root-signed trust bundle', () => {
++  const root = makePublisher('root-1');
++  const publisher = makePublisher();
++  const rootKeys = [
++    { keyId: root.keyId, algorithm: 'ed25519' as const, publicKey: root.publicKeyPem },
++  ];
++  const bundleJson = (version: number, revokedKeyIds: string[]) => {
++    const payload = {
++      version,
++      issuedAt: new Date(Date.now() - 1000).toISOString(),
++      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
++      keys: [{ keyId: publisher.keyId, publicKey: publisher.derBase64 }],
++      revokedKeyIds,
++    };
++    return JSON.stringify({
++      schemaVersion: 1,
++      payload,
++      rootKeyId: root.keyId,
++      signature: signed(payload, root),
++    });
++  };
++
++  it('enrolls with a bundled key and removes the gateway once that key is revoked', async () => {
++    const path = tempEnrollmentPath();
++    let bundle = bundleJson(1, []);
++    const feed = feedJson([signOffer(offerCore(), publisher)]);
++    const ingester = new LinuxGatewayFeedIngester(path, {
++      url: 'https://feed.example.test/gateways.json',
++      trustBundle: { url: 'https://feed.example.test/trust.json', rootKeys },
++      defaultUnderlaySourceId: 'linux-host:eth0',
++      fetch: async (url) => (url.endsWith('trust.json') ? bundle : feed),
++    });
++
++    expect((await ingester.refresh()).enrolled).toBe(1);
++    bundle = bundleJson(2, [publisher.keyId]);
++    const result = await ingester.refresh();
++    expect(result).toMatchObject({ verified: 0, removed: 1 });
++    expect(existsSync(path)).toBe(false);
++
++    bundle = bundleJson(1, []);
++    await expect(ingester.refresh()).rejects.toThrow(/rollback/);
++  });
++
++  it('accepts exactly one trust method from the environment', () => {
++    const base = {
++      IRP_GATEWAY_SELECTION_ENABLED: '1',
++      IRP_GATEWAY_TRUSTED_SOURCE_IDS: 'linux-host:eth0',
++      IRP_GATEWAY_DESTINATION_HOST: '198.51.100.10',
++      IRP_GATEWAY_DESTINATION_PORT: '443',
++      IRP_GATEWAY_ENROLLMENT_FILE: tempEnrollmentPath(),
++      IRP_GATEWAY_FEED_URL: 'https://feed.example.test/gateways.json',
++    };
++    const bundleEnv = {
++      IRP_GATEWAY_TRUST_BUNDLE_URL: 'https://feed.example.test/trust.json',
++      IRP_GATEWAY_TRUST_ROOT_KEYS: `root-1=${root.derBase64}`,
++    };
++    const errors = (extra: Record<string, string>) =>
++      readLinuxNetworkingEnvironment({ ...base, ...extra }).errors.join(' ');
++
++    const core = offerCore();
++    writeFileSync(
++      base.IRP_GATEWAY_ENROLLMENT_FILE,
++      JSON.stringify({
++        schemaVersion: 1,
++        gateways: [{ ...core, underlaySourceId: 'linux-host:eth0', trusted: false }],
++      }),
++    );
++
++    expect(errors(bundleEnv)).toBe('');
++    expect(
++      errors({ ...bundleEnv, IRP_GATEWAY_FEED_TRUSTED_KEYS: `p=${publisher.derBase64}` }),
++    ).toContain('not both');
++    expect(errors({ IRP_GATEWAY_TRUST_ROOT_KEYS: `root-1=${root.derBase64}` })).toContain(
++      'set together',
++    );
++  });
++});
+diff --git a/packages/linux-client/src/linux-gateway-feed.ts b/packages/linux-client/src/linux-gateway-feed.ts
+index e3312404..9b73ed52 100644
+--- a/packages/linux-client/src/linux-gateway-feed.ts
++++ b/packages/linux-client/src/linux-gateway-feed.ts
+@@ -58,6 +58,7 @@ import {
+   INTERFACE_NAME_PATTERN,
+   WIREGUARD_KEY_PATTERN,
+ } from './linux-wireguard.js';
++import { acceptGatewayTrustBundle } from './linux-gateway-trust.js';
+ 
+ /**
+  * Select the real host interface for newly enrolled gateway underlays.
+@@ -119,7 +120,12 @@ export type GatewayFeedFetcher = (url: string) => Promise<string>;
+ export interface GatewayFeedConfig {
+   readonly url: string;
+   /** Operator-pinned publisher keys (Ed25519). Offers signed by other keys are rejected. */
+-  readonly trustedKeys: readonly GatewaySecurityKey[];
++  readonly trustedKeys?: readonly GatewaySecurityKey[];
++  /** Alternative to `trustedKeys`: publisher keys come from a root-signed bundle. */
++  readonly trustBundle?: {
++    readonly url: string;
++    readonly rootKeys: readonly GatewaySecurityKey[];
++  };
+   /** Local underlay source assigned to newly enrolled gateways. */
+   readonly defaultUnderlaySourceId?: string;
+   /** Minimum seconds between refreshes (default 900). */
+@@ -412,8 +418,22 @@ export class LinuxGatewayFeedIngester {
+     }
+   }
+ 
++  private async publisherKeys(fetch: GatewayFeedFetcher): Promise<readonly GatewaySecurityKey[]> {
++    const { trustedKeys, trustBundle } = this.config;
++    if ((trustedKeys === undefined) === (trustBundle === undefined))
++      throw new Error('gateway feed needs exactly one of trustedKeys or trustBundle');
++    if (!trustBundle) return trustedKeys ?? [];
++    return acceptGatewayTrustBundle(
++      await fetch(trustBundle.url),
++      trustBundle.rootKeys,
++      `${this.enrollmentPath}.trust-state.json`,
++      (this.deps.now ?? (() => new Date()))(),
++    );
++  }
++
+   async refresh(): Promise<GatewayFeedRefreshResult> {
+     const fetchFeed = this.config.fetch ?? defaultFetcher;
++    const publisherKeys = await this.publisherKeys(fetchFeed);
+     const content = await fetchFeed(this.config.url);
+     let document: unknown;
+     try {
+@@ -423,7 +443,7 @@ export class LinuxGatewayFeedIngester {
+     }
+     const offers = parseGatewayFeedDocument(document);
+     const now = this.deps.now ?? (() => new Date());
+-    const verifier = new GatewaySecurityVerifier(this.config.trustedKeys, {
++    const verifier = new GatewaySecurityVerifier(publisherKeys, {
+       requireArtifactAttestation: true,
+       maxAttestationAgeMs: 31 * 24 * 60 * 60 * 1000,
+     });
+diff --git a/packages/linux-client/src/linux-gateway-selection.ts b/packages/linux-client/src/linux-gateway-selection.ts
+index 4ac767b5..051329d8 100644
+--- a/packages/linux-client/src/linux-gateway-selection.ts
++++ b/packages/linux-client/src/linux-gateway-selection.ts
+@@ -120,6 +120,8 @@ export interface LinuxGatewaySelectionEnvironment {
+   readonly IRP_GATEWAY_ENROLLMENT_FILE?: string;
+   readonly IRP_GATEWAY_FEED_URL?: string;
+   readonly IRP_GATEWAY_FEED_TRUSTED_KEYS?: string;
++  readonly IRP_GATEWAY_TRUST_BUNDLE_URL?: string;
++  readonly IRP_GATEWAY_TRUST_ROOT_KEYS?: string;
+   readonly IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?: string;
+   readonly IRP_GATEWAY_FEED_REFRESH_SECONDS?: string;
+ }
+@@ -360,10 +362,20 @@ export function readLinuxGatewaySelectionEnvironment(
+     }
+     if (feedParsed.protocol !== 'https:') throw new Error('IRP_GATEWAY_FEED_URL must use https');
+     const trustedKeysRaw = env.IRP_GATEWAY_FEED_TRUSTED_KEYS?.trim() || undefined;
+-    if (trustedKeysRaw === undefined)
++    const bundleUrl = env.IRP_GATEWAY_TRUST_BUNDLE_URL?.trim() || undefined;
++    const rootKeysRaw = env.IRP_GATEWAY_TRUST_ROOT_KEYS?.trim() || undefined;
++    if ((bundleUrl === undefined) !== (rootKeysRaw === undefined))
+       throw new Error(
+-        'IRP_GATEWAY_FEED_TRUSTED_KEYS is required with IRP_GATEWAY_FEED_URL (operator-pinned publisher keys, keyId=base64-der-spki)',
++        'IRP_GATEWAY_TRUST_BUNDLE_URL and IRP_GATEWAY_TRUST_ROOT_KEYS must be set together',
+       );
++    if (trustedKeysRaw === undefined && bundleUrl === undefined)
++      throw new Error(
++        'IRP_GATEWAY_FEED_TRUSTED_KEYS is required with IRP_GATEWAY_FEED_URL (keyId=base64-der-spki), unless a trust bundle is set (IRP_GATEWAY_TRUST_BUNDLE_URL + IRP_GATEWAY_TRUST_ROOT_KEYS)',
++      );
++    if (trustedKeysRaw !== undefined && bundleUrl !== undefined)
++      throw new Error('set either IRP_GATEWAY_FEED_TRUSTED_KEYS or a trust bundle, not both');
++    if (bundleUrl !== undefined && !/^https:\/\/[^\s]+$/.test(bundleUrl))
++      throw new Error('IRP_GATEWAY_TRUST_BUNDLE_URL must use https');
+     const refreshSeconds = positiveInteger(
+       'IRP_GATEWAY_FEED_REFRESH_SECONDS',
+       env.IRP_GATEWAY_FEED_REFRESH_SECONDS,
+@@ -371,7 +383,12 @@ export function readLinuxGatewaySelectionEnvironment(
+     );
+     gatewayFeed = {
+       url: feedUrl,
+-      trustedKeys: parseGatewayFeedTrustedKeys(trustedKeysRaw),
++      ...(trustedKeysRaw !== undefined
++        ? { trustedKeys: parseGatewayFeedTrustedKeys(trustedKeysRaw) }
++        : {}),
++      ...(bundleUrl !== undefined && rootKeysRaw !== undefined
++        ? { trustBundle: { url: bundleUrl, rootKeys: parseGatewayFeedTrustedKeys(rootKeysRaw) } }
++        : {}),
+       ...(env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?.trim()
+         ? { defaultUnderlaySourceId: env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID.trim() }
+         : {}),
+diff --git a/packages/linux-client/src/linux-gateway-trust.test.ts b/packages/linux-client/src/linux-gateway-trust.test.ts
+new file mode 100644
+index 00000000..32fbd90e
+--- /dev/null
++++ b/packages/linux-client/src/linux-gateway-trust.test.ts
+@@ -0,0 +1,84 @@
++import { generateKeyPairSync, sign } from 'node:crypto';
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { afterEach, beforeEach, describe, expect, it } from 'vitest';
++import { canonicalSecurityPayload, type GatewaySecurityKey } from '@irp/gateway-registry';
++import { acceptGatewayTrustBundle } from './linux-gateway-trust.js';
++
++const root = generateKeyPairSync('ed25519');
++const publisher = generateKeyPairSync('ed25519');
++const rootKeys: GatewaySecurityKey[] = [
++  {
++    keyId: 'root-1',
++    algorithm: 'ed25519',
++    publicKey: root.publicKey.export({ type: 'spki', format: 'pem' }).toString(),
++  },
++];
++const der = publisher.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
++const now = new Date('2027-01-10T00:00:00Z');
++
++function bundle(overrides: Record<string, unknown> = {}, signer = root.privateKey): string {
++  const payload = {
++    version: 2,
++    issuedAt: '2027-01-01T00:00:00Z',
++    expiresAt: '2027-03-01T00:00:00Z',
++    keys: [{ keyId: 'pub-1', publicKey: der }],
++    revokedKeyIds: [] as string[],
++    ...overrides,
++  };
++  const signature = sign(null, Buffer.from(canonicalSecurityPayload(payload)), signer);
++  return JSON.stringify({
++    schemaVersion: 1,
++    payload,
++    rootKeyId: 'root-1',
++    signature: signature.toString('base64'),
++  });
++}
++
++describe('gateway trust bundle', () => {
++  let dir: string;
++  let state: string;
++  beforeEach(() => {
++    dir = mkdtempSync(join(tmpdir(), 'irp-trust-'));
++    state = join(dir, 'state.json');
++  });
++  afterEach(() => rmSync(dir, { recursive: true, force: true }));
++  const accept = (content: string) => acceptGatewayTrustBundle(content, rootKeys, state, now);
++
++  it('returns publisher keys and accepts the same bundle again', () => {
++    expect(accept(bundle()).map((key) => key.keyId)).toEqual(['pub-1']);
++    expect(accept(bundle())).toHaveLength(1);
++  });
++
++  it('marks revoked keys', () => {
++    expect(accept(bundle({ revokedKeyIds: ['pub-1'] }))[0]?.revoked).toBe(true);
++  });
++
++  it('drops keys outside their validity window', () => {
++    const keys = [
++      { keyId: 'old', publicKey: der, notAfter: '2027-01-05T00:00:00Z' },
++      { keyId: 'next', publicKey: der, notBefore: '2027-02-01T00:00:00Z' },
++    ];
++    expect(accept(bundle({ keys }))).toEqual([]);
++  });
++
++  it('rejects a wrong signer and tampered content', () => {
++    expect(() => accept(bundle({}, publisher.privateKey))).toThrow(/signature/);
++    expect(() => accept(bundle().replace('"version":2', '"version":3'))).toThrow(/signature/);
++  });
++
++  it('rejects expired, future and over-long bundles', () => {
++    expect(() => accept(bundle({ expiresAt: '2027-01-09T00:00:00Z' }))).toThrow(/expired/);
++    expect(() => accept(bundle({ issuedAt: '2027-01-11T00:00:00Z' }))).toThrow(/future/);
++    expect(() => accept(bundle({ expiresAt: '2027-12-01T00:00:00Z' }))).toThrow(/90 days/);
++  });
++
++  it('blocks rollback, version reuse and corrupt state', () => {
++    accept(bundle());
++    expect(() => accept(bundle({ version: 1 }))).toThrow(/rollback/);
++    expect(() => accept(bundle({ revokedKeyIds: ['x'] }))).toThrow(/reused/);
++    writeFileSync(state, 'junk');
++    expect(() => accept(bundle())).toThrow(/corrupt/);
++  });
++});
+diff --git a/packages/linux-client/src/linux-gateway-trust.ts b/packages/linux-client/src/linux-gateway-trust.ts
+new file mode 100644
+index 00000000..f6cbba24
+--- /dev/null
++++ b/packages/linux-client/src/linux-gateway-trust.ts
+@@ -0,0 +1,180 @@
++/**
++ * Signed publisher trust bundle for the community-gateway feed.
++ *
++ * The operator (or distributor) pins one or more root public keys. A bundle signed
++ * by a root key names the publisher keys that may sign feed offers, so publisher
++ * keys can be rotated and revoked without editing hosts.
++ *
++ * Fail closed: bad signature, expiry, rollback to an older version, two different
++ * bundles under one version, or unreadable state all reject the bundle. No root
++ * key is built in.
++ */
++import { createPublicKey, verify } from 'node:crypto';
++import { closeSync, fsyncSync, openSync, readFileSync, renameSync, writeSync } from 'node:fs';
++import {
++  canonicalSecurityPayload,
++  sha256Hex,
++  type GatewaySecurityKey,
++} from '@irp/gateway-registry';
++
++export interface GatewayTrustBundleKey {
++  readonly keyId: string;
++  /** Base64 DER (SPKI) Ed25519 public key. */
++  readonly publicKey: string;
++  readonly notBefore?: string;
++  readonly notAfter?: string;
++}
++
++export interface GatewayTrustBundlePayload {
++  readonly version: number;
++  readonly issuedAt: string;
++  readonly expiresAt: string;
++  readonly keys: readonly GatewayTrustBundleKey[];
++  readonly revokedKeyIds: readonly string[];
++}
++
++export const MAX_TRUST_BUNDLE_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000;
++const CLOCK_SKEW_MS = 5 * 60 * 1000;
++const MAX_KEYS = 16;
++const MAX_REVOKED = 256;
++const KEY_ID = /^[A-Za-z0-9._-]{1,64}$/;
++
++function fail(reason: string): never {
++  throw new Error(`gateway trust bundle: ${reason}`);
++}
++
++function record(value: unknown, what: string): Record<string, unknown> {
++  if (typeof value !== 'object' || value === null || Array.isArray(value))
++    fail(`${what} must be an object`);
++  return value as Record<string, unknown>;
++}
++
++function time(value: unknown, what: string): number {
++  const parsed = typeof value === 'string' ? Date.parse(value) : Number.NaN;
++  if (!Number.isFinite(parsed)) fail(`${what} must be an ISO timestamp`);
++  return parsed;
++}
++
++function keyId(value: unknown): string {
++  if (typeof value !== 'string' || !KEY_ID.test(value)) fail('keyId has an invalid shape');
++  return value;
++}
++
++function ed25519Pem(der: unknown, id: string): string {
++  if (typeof der !== 'string') fail(`key ${id} has no publicKey`);
++  try {
++    const key = createPublicKey({ key: Buffer.from(der, 'base64'), format: 'der', type: 'spki' });
++    if (key.asymmetricKeyType !== 'ed25519') fail(`key ${id} is not Ed25519`);
++    return key.export({ type: 'spki', format: 'pem' }).toString();
++  } catch {
++    return fail(`key ${id} is not a valid Ed25519 public key`);
++  }
++}
++
++interface TrustState {
++  readonly version: number;
++  readonly digest: string;
++}
++
++function readState(path: string): TrustState | undefined {
++  let raw: string;
++  try {
++    raw = readFileSync(path, 'utf8');
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
++    return fail('rollback state is unreadable');
++  }
++  try {
++    const parsed = JSON.parse(raw) as TrustState;
++    if (Number.isSafeInteger(parsed.version) && typeof parsed.digest === 'string') return parsed;
++  } catch {
++    // handled below
++  }
++  return fail('rollback state is corrupt');
++}
++
++function writeState(path: string, state: TrustState): void {
++  const tmp = `${path}.tmp-${process.pid}`;
++  const fd = openSync(tmp, 'w', 0o640);
++  try {
++    writeSync(fd, `${JSON.stringify(state)}\n`);
++    fsyncSync(fd);
++  } finally {
++    closeSync(fd);
++  }
++  renameSync(tmp, path);
++}
++
++/**
++ * Verifies a bundle document and returns the publisher keys usable at `now`.
++ * Records the accepted version at `statePath` to block rollback.
++ */
++export function acceptGatewayTrustBundle(
++  content: string,
++  rootKeys: readonly GatewaySecurityKey[],
++  statePath: string,
++  now: Date,
++): GatewaySecurityKey[] {
++  let parsed: unknown;
++  try {
++    parsed = JSON.parse(content) as unknown;
++  } catch {
++    fail('not valid JSON');
++  }
++  const document = record(parsed, 'document');
++  if (document['schemaVersion'] !== 1) fail('schemaVersion must be 1');
++  const payload = record(document['payload'], 'payload');
++  const root = rootKeys.find((key) => key.keyId === document['rootKeyId'] && !key.revoked);
++  if (!root) fail('signed by an unknown root key');
++  const signature = document['signature'];
++  if (typeof signature !== 'string') fail('signature is required');
++  const signed = canonicalSecurityPayload(payload);
++  if (
++    !verify(
++      null,
++      Buffer.from(signed),
++      createPublicKey(root.publicKey),
++      Buffer.from(signature, 'base64'),
++    )
++  )
++    fail('signature verification failed');
++
++  const version = payload['version'];
++  if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1)
++    fail('version must be a positive integer');
++  const issuedAt = time(payload['issuedAt'], 'issuedAt');
++  const expiresAt = time(payload['expiresAt'], 'expiresAt');
++  if (issuedAt > now.getTime() + CLOCK_SKEW_MS) fail('issued in the future');
++  if (expiresAt <= now.getTime()) fail('expired');
++  if (expiresAt - issuedAt > MAX_TRUST_BUNDLE_LIFETIME_MS) fail('lifetime exceeds 90 days');
++
++  const keys = payload['keys'];
++  const revokedRaw = payload['revokedKeyIds'];
++  if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_KEYS)
++    fail(`keys must contain between 1 and ${MAX_KEYS} entries`);
++  if (!Array.isArray(revokedRaw) || revokedRaw.length > MAX_REVOKED)
++    fail('revokedKeyIds must be an array');
++  const revoked = new Set(revokedRaw.map(keyId));
++  const seen = new Set<string>();
++  const usable: GatewaySecurityKey[] = [];
++  for (const entry of keys) {
++    const key = record(entry, 'key');
++    const id = keyId(key['keyId']);
++    if (seen.has(id)) fail(`duplicate keyId ${id}`);
++    seen.add(id);
++    const publicKey = ed25519Pem(key['publicKey'], id);
++    const notBefore = key['notBefore'] === undefined ? undefined : time(key['notBefore'], id);
++    const notAfter = key['notAfter'] === undefined ? undefined : time(key['notAfter'], id);
++    if (notBefore !== undefined && notBefore > now.getTime()) continue;
++    if (notAfter !== undefined && notAfter <= now.getTime()) continue;
++    usable.push({ keyId: id, algorithm: 'ed25519', publicKey, revoked: revoked.has(id) });
++  }
++
++  const digest = sha256Hex(new TextEncoder().encode(signed));
++  const state = readState(statePath);
++  if (state && version < state.version) fail(`rollback from version ${state.version} to ${version}`);
++  if (state && version === state.version && digest !== state.digest)
++    fail(`version ${version} was reused with different content`);
++  if (!state || version > state.version) writeState(statePath, { version, digest });
++  return usable;
++}
+diff --git a/packages/tunnel/src/tor.test.ts b/packages/tunnel/src/tor.test.ts
+index 8704fcce..3bdf08f9 100644
+--- a/packages/tunnel/src/tor.test.ts
++++ b/packages/tunnel/src/tor.test.ts
+@@ -430,7 +430,7 @@ describe('TorProvider managed torrc and launch', () => {
+     expect(torrc).toContain('ClientOnly 1');
+     expect(torrc).toContain('UseBridges 1');
+     expect(torrc).toContain(
+-      `ClientTransportPlugin /usr/bin/snowflake-client -url ${DEFAULT_SNOWFLAKE_BROKER_URL}`,
++      `ClientTransportPlugin snowflake exec /usr/bin/snowflake-client -url ${DEFAULT_SNOWFLAKE_BROKER_URL}`,
+     );
+     expect(torrc).toContain('Bridge snowflake 192.0.2.3:1 2B280B23E1107BB62ABFC40DDCC8824814F80A72');
+     expect(torrc).toContain(`url=${DEFAULT_SNOWFLAKE_BROKER_URL}`);
+diff --git a/packages/tunnel/src/tor.ts b/packages/tunnel/src/tor.ts
+index 8cffc747..0a44eb47 100644
+--- a/packages/tunnel/src/tor.ts
++++ b/packages/tunnel/src/tor.ts
+@@ -1364,6 +1364,8 @@ export class TorProvider implements TunnelProvider {
+     ];
+     if (this.options.transport === 'snowflake') {
+       const pluginArgs = [
++        'snowflake',
++        'exec',
+         this.transportExecutable,
+         '-url',
+         this.snowflakeBrokerUrl,
+diff --git a/packages/tunnel/src/tor.verify-config.test.ts b/packages/tunnel/src/tor.verify-config.test.ts
+new file mode 100644
+index 00000000..5a111092
+--- /dev/null
++++ b/packages/tunnel/src/tor.verify-config.test.ts
+@@ -0,0 +1,49 @@
++import { execFileSync, spawnSync } from 'node:child_process';
++import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { describe, expect, it } from 'vitest';
++import { TorProvider } from './tor.js';
++
++const hasTor = spawnSync('tor', ['--version']).status === 0;
++
++/** Feeds the generated torrc to the real tor parser. Skipped where tor is not installed. */
++describe.skipIf(!hasTor)('managed torrc against the real tor binary', () => {
++  it('is accepted by tor --verify-config', async () => {
++    const root = mkdtempSync(join(tmpdir(), 'irp-torrc-'));
++    let torrc = '';
++    const provider = new TorProvider({
++      dataDirectoryRoot: root,
++      spawnProcess: (_command, args) => {
++        torrc = readFileSync(args[1]!, 'utf8');
++        execFileSync('tor', ['--verify-config', '-f', args[1]!], { stdio: 'pipe' });
++        throw new Error('config checked');
++      },
++    });
++    try {
++      const tunnel = await provider.create({
++        endpoint: {
++          host: '127.0.0.1',
++          port: 9050,
++          protocol: 'socks5',
++          addressFamily: 'dual',
++          metadata: {},
++        },
++        routingMode: 'proxyOnly',
++        scope: 'application',
++        dnsMode: 'resolverDecision',
++        authentication: { type: 'none' },
++        securityProfile: 'secure',
++        capabilities: ['tcp', 'proxyOnly'],
++        keepalive: { enabled: false, intervalMs: 0, timeoutMs: 0 },
++        mtu: { validationStatus: 'unknown' },
++        timeoutMs: 60_000,
++        retryLimit: 3,
++      });
++      await expect(provider.connect(tunnel)).rejects.toThrow(/config checked/);
++      expect(torrc).toContain('ClientTransportPlugin snowflake exec ');
++    } finally {
++      rmSync(root, { recursive: true, force: true });
++    }
++  });
++});
+diff --git a/scripts/gateway-trust.mjs b/scripts/gateway-trust.mjs
+new file mode 100644
+index 00000000..6270754e
+--- /dev/null
++++ b/scripts/gateway-trust.mjs
+@@ -0,0 +1,32 @@
++#!/usr/bin/env node
++// Offline key generation and signing for the gateway publisher trust bundle.
++import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from 'node:crypto';
++import { readFileSync, writeFileSync } from 'node:fs';
++import { canonicalSecurityPayload } from '../packages/gateway-registry/dist/index.js';
++
++const [command, ...args] = process.argv.slice(2);
++const publicDer = (key) => key.export({ type: 'spki', format: 'der' }).toString('base64');
++
++if (command === 'keygen' && args.length === 1) {
++  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
++  // 'wx' never overwrites an existing private key.
++  writeFileSync(args[0], privateKey.export({ type: 'pkcs8', format: 'pem' }), {
++    mode: 0o600,
++    flag: 'wx',
++  });
++  console.log(publicDer(publicKey));
++} else if (command === 'sign' && args.length === 3) {
++  const [keyFile, rootKeyId, payloadFile] = args;
++  const privateKey = createPrivateKey(readFileSync(keyFile));
++  createPublicKey(privateKey);
++  const payload = JSON.parse(readFileSync(payloadFile, 'utf8'));
++  const signature = sign(
++    null,
++    Buffer.from(canonicalSecurityPayload(payload)),
++    privateKey,
++  ).toString('base64');
++  console.log(JSON.stringify({ schemaVersion: 1, payload, rootKeyId, signature }, null, 2));
++} else {
++  console.error('usage: gateway-trust.mjs keygen <private.pem> | sign <root.pem> <rootKeyId> <payload.json>');
++  process.exit(2);
++}
+-- 
+2.43.0
+

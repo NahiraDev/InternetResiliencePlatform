@@ -19,12 +19,10 @@
   let events = [];
   let maxEvents = 200;
   let lastEventTs = null;
-  let topologyData = null;
   let graphNodes = [];
   let graphEdges = [];
   let selectedNodeId = null;
   let selectedEdgeId = null;
-  let staleTimer = null;
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -379,7 +377,6 @@
         body: JSON.stringify({ planSlug, paymentProvider: 'test' }),
       });
       if (!res.ok) throw new Error(`Purchase failed: ${res.status}`);
-      const data = await res.json();
       alert('Subscription registered. Please complete payment verification to activate.');
       await renderMemberSubscription();
     } catch (err) {
@@ -693,7 +690,11 @@
     text('#view-title', VIEWS[name][1]);
     document.title = VIEWS[name][1] + ' · IRP';
     if (moveFocus) $('#main').focus();
-    if (name === 'system-map') renderGraph();
+    if (name === 'system-map') renderTopology();
+    if (name === 'components') renderComponents();
+    if (name === 'capabilities') renderCapabilities();
+    if (name === 'providers') renderProvidersView();
+    if (name === 'devices') renderDevicesView();
     if (name === 'events') renderEvents();
     if (name === 'subscription-dashboard') renderMemberSubscription();
     if (name === 'subscription-plans') renderMemberPlans();
@@ -891,7 +892,6 @@
   }
 
   async function renderZeroCost() {
-    const statusEl = $('#zero-cost-status');
     try {
       const res = await apiRequest('/api/v1/platform/zero-cost', {
         cache: 'no-store',
@@ -1002,7 +1002,6 @@
         return;
       }
       node.innerHTML = decisions.map((d) => {
-        const outcome = d.outcome || 'unknown';
         return `<div class="list-item" style="padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-control);background:var(--surface-raised);margin-bottom:8px">
           <div><strong>${escapeHtml(d.decisionId)}</strong><small>${escapeHtml(d.outcome)} · ${escapeHtml(d.durationMs != null ? d.durationMs + 'ms' : '')}</small></div>
           <div style="margin-top:4px;font-size:13px;color:var(--muted)">${escapeHtml(d.explanation?.[0] || 'No explanation recorded')}</div>
@@ -1096,8 +1095,7 @@
   async function renderTopology() {
     try {
       const data = await apiJson('/api/v1/platform/topology', { headers: { authorization: `Bearer ${accessToken}` } });
-      topologyData = data.data;
-      buildGraph(topologyData);
+      buildGraph(data.data);
       renderGraph();
     } catch (err) {
       $('#graph-loading').textContent = 'Unable to load topology: ' + escapeHtml(err.message);
@@ -1488,7 +1486,6 @@
       return;
     }
     node.innerHTML = events.map((ev) => {
-      const t = tone(ev.payload?.state || ev.payload?.status || 'unknown');
       const payloadStr = typeof ev.payload === 'string' ? ev.payload : JSON.stringify(ev.payload, null, 2);
       return `<div class="event-item">
         <div class="event-time">${new Date(ev.timestamp).toLocaleTimeString()}</div>

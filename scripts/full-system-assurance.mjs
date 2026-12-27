@@ -283,9 +283,6 @@ const missingCapabilities = contract.requiredCapabilitySurfaces.filter(
 const noAssurance = rows.filter(
   (row) => row.executable && row.realEnvironment.status === 'BLOCKED',
 );
-const blockedCanonicalPhaseDocs = rows.filter(
-  (row) => row.type === 'roadmap-phase' && row.realEnvironment.status === 'BLOCKED',
-);
 const report = {
   schemaVersion: 3,
   generatedAt: new Date().toISOString(),

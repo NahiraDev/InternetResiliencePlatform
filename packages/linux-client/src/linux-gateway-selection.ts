@@ -18,6 +18,7 @@
  * discovered.
  */
 
+import { DEFAULT_TOR_FALLBACK_SOCKS_PORT } from './linux-tor-fallback.js';
 import {
   DEFAULT_UPLINK_FAILBACK_MIN_DWELL_MS,
   DEFAULT_UPLINK_FAILBACK_SUCCESS_THRESHOLD,
@@ -120,6 +121,8 @@ export interface LinuxGatewaySelectionEnvironment {
   readonly IRP_GATEWAY_ENROLLMENT_FILE?: string;
   readonly IRP_GATEWAY_FEED_URL?: string;
   readonly IRP_GATEWAY_FEED_TRUSTED_KEYS?: string;
+  readonly IRP_GATEWAY_TRUST_BUNDLE_URL?: string;
+  readonly IRP_GATEWAY_TRUST_ROOT_KEYS?: string;
   readonly IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?: string;
   readonly IRP_GATEWAY_FEED_REFRESH_SECONDS?: string;
 }
@@ -258,6 +261,8 @@ export function createLinuxGatewaySelectionPlane(
       ? {
           enrolledGateways: enrolled.resolutions,
           tunnelProviderFor: enrolled.tunnelProviderFor,
+          // Called only after this plane released every establishment the change invalidated.
+          reconcileEnrolled: (resolutions) => enrolled.reconcile(resolutions),
         }
       : { endpointResolver: createLinuxGatewayEndpointResolver(configuration!) }),
     ...(options.capacityEvidenceFile
@@ -360,10 +365,20 @@ export function readLinuxGatewaySelectionEnvironment(
     }
     if (feedParsed.protocol !== 'https:') throw new Error('IRP_GATEWAY_FEED_URL must use https');
     const trustedKeysRaw = env.IRP_GATEWAY_FEED_TRUSTED_KEYS?.trim() || undefined;
-    if (trustedKeysRaw === undefined)
+    const bundleUrl = env.IRP_GATEWAY_TRUST_BUNDLE_URL?.trim() || undefined;
+    const rootKeysRaw = env.IRP_GATEWAY_TRUST_ROOT_KEYS?.trim() || undefined;
+    if ((bundleUrl === undefined) !== (rootKeysRaw === undefined))
       throw new Error(
-        'IRP_GATEWAY_FEED_TRUSTED_KEYS is required with IRP_GATEWAY_FEED_URL (operator-pinned publisher keys, keyId=base64-der-spki)',
+        'IRP_GATEWAY_TRUST_BUNDLE_URL and IRP_GATEWAY_TRUST_ROOT_KEYS must be set together',
       );
+    if (trustedKeysRaw === undefined && bundleUrl === undefined)
+      throw new Error(
+        'IRP_GATEWAY_FEED_TRUSTED_KEYS is required with IRP_GATEWAY_FEED_URL (keyId=base64-der-spki), unless a trust bundle is set (IRP_GATEWAY_TRUST_BUNDLE_URL + IRP_GATEWAY_TRUST_ROOT_KEYS)',
+      );
+    if (trustedKeysRaw !== undefined && bundleUrl !== undefined)
+      throw new Error('set either IRP_GATEWAY_FEED_TRUSTED_KEYS or a trust bundle, not both');
+    if (bundleUrl !== undefined && !/^https:\/\/[^\s]+$/.test(bundleUrl))
+      throw new Error('IRP_GATEWAY_TRUST_BUNDLE_URL must use https');
     const refreshSeconds = positiveInteger(
       'IRP_GATEWAY_FEED_REFRESH_SECONDS',
       env.IRP_GATEWAY_FEED_REFRESH_SECONDS,
@@ -371,7 +386,12 @@ export function readLinuxGatewaySelectionEnvironment(
     );
     gatewayFeed = {
       url: feedUrl,
-      trustedKeys: parseGatewayFeedTrustedKeys(trustedKeysRaw),
+      ...(trustedKeysRaw !== undefined
+        ? { trustedKeys: parseGatewayFeedTrustedKeys(trustedKeysRaw) }
+        : {}),
+      ...(bundleUrl !== undefined && rootKeysRaw !== undefined
+        ? { trustBundle: { url: bundleUrl, rootKeys: parseGatewayFeedTrustedKeys(rootKeysRaw) } }
+        : {}),
       ...(env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID?.trim()
         ? { defaultUnderlaySourceId: env.IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID.trim() }
         : {}),
@@ -621,6 +641,8 @@ export interface LinuxNetworkingEnvironment {
     /** Authenticated community-gateway feed, when configured (see linux-gateway-feed). */
     readonly gatewayFeed?: GatewayFeedConfig;
   };
+  /** Opt-in managed Tor fallback (see linux-tor-fallback). */
+  readonly torFallback?: { readonly socksPort: number };
   /** The operator asked for gateway selection, whether or not it could be configured. */
   readonly gatewaySelectionRequested?: boolean;
   /** Present only when uplink failover was enabled and every input it needs is valid. */
@@ -756,7 +778,15 @@ export function readLinuxNetworkingEnvironment(
   if (failbackIPv6Requested && !uplinkFailoverIPv6Requested) {
     errors.push('IPv6 uplink failback: requires IRP_UPLINK_FAILOVER_IPV6_ENABLED=1');
   }
+  let torFallback: LinuxNetworkingEnvironment['torFallback'];
+  if (TRUE_VALUES.has((env.IRP_TOR_FALLBACK_ENABLED ?? '').trim().toLowerCase())) {
+    const socksPort = Number(env.IRP_TOR_SOCKS_PORT?.trim() || DEFAULT_TOR_FALLBACK_SOCKS_PORT);
+    if (Number.isInteger(socksPort) && socksPort >= 1024 && socksPort <= 65_535)
+      torFallback = { socksPort };
+    else errors.push('tor fallback: IRP_TOR_SOCKS_PORT must be between 1024 and 65535');
+  }
   return {
+    ...(torFallback ? { torFallback } : {}),
     ...(wireGuard ? { wireGuard } : {}),
     ...(gatewaySelection ? { gatewaySelection } : {}),
     ...(uplinkFailover ? { uplinkFailover } : {}),

@@ -22,6 +22,8 @@
  */
 
 import { createPublicKey } from 'node:crypto';
+import type { ConnectivityResource } from '@irp/connectivity';
+import type { DiscoveredRoute } from '@irp/routing';
 import {
   closeSync,
   existsSync,
@@ -56,6 +58,40 @@ import {
   INTERFACE_NAME_PATTERN,
   WIREGUARD_KEY_PATTERN,
 } from './linux-wireguard.js';
+import { acceptGatewayTrustBundle } from './linux-gateway-trust.js';
+
+/**
+ * Select the real host interface for newly enrolled gateway underlays.
+ *
+ * Only an active kernel default route on an interface discovered by the Linux host provider is
+ * eligible. Known IRP-managed VPN routes are excluded to avoid accidentally nesting a community
+ * gateway over another managed tunnel. The lowest kernel metric wins, with IPv4 preferred on ties.
+ */
+export function selectDefaultLinuxHostUnderlaySourceId(
+  routes: readonly DiscoveredRoute[],
+  resources: readonly ConnectivityResource[],
+): string | undefined {
+  const activeInterfaces = new Set(
+    resources
+      .filter((resource) => resource.state === 'active' || resource.state === 'degraded')
+      .map((resource) => resource.interfaceName ?? resource.id),
+  );
+  const defaultRoute = routes
+    .filter(
+      (route) =>
+        route.prefix === 0 &&
+        route.state === 'active' &&
+        route.interfaceName !== undefined &&
+        activeInterfaces.has(route.interfaceName) &&
+        route.metadata?.['pathType'] !== 'vpn',
+    )
+    .sort(
+      (left, right) =>
+        (left.metric ?? 0) - (right.metric ?? 0) ||
+        (left.family === 'ipv4' ? -1 : 1),
+    )[0];
+  return defaultRoute?.interfaceName ? `linux-host:${defaultRoute.interfaceName}` : undefined;
+}
 
 export interface GatewayFeedOfferCore {
   readonly gatewayId: string;
@@ -84,7 +120,12 @@ export type GatewayFeedFetcher = (url: string) => Promise<string>;
 export interface GatewayFeedConfig {
   readonly url: string;
   /** Operator-pinned publisher keys (Ed25519). Offers signed by other keys are rejected. */
-  readonly trustedKeys: readonly GatewaySecurityKey[];
+  readonly trustedKeys?: readonly GatewaySecurityKey[];
+  /** Alternative to `trustedKeys`: publisher keys come from a root-signed bundle. */
+  readonly trustBundle?: {
+    readonly url: string;
+    readonly rootKeys: readonly GatewaySecurityKey[];
+  };
   /** Local underlay source assigned to newly enrolled gateways. */
   readonly defaultUnderlaySourceId?: string;
   /** Minimum seconds between refreshes (default 900). */
@@ -330,7 +371,10 @@ export class LinuxGatewayFeedIngester {
   constructor(
     readonly enrollmentPath: string,
     private readonly config: GatewayFeedConfig,
-    private readonly deps: { readonly now?: () => Date } = {},
+    private readonly deps: {
+      readonly now?: () => Date;
+      readonly resolveDefaultUnderlaySourceId?: () => Promise<string | undefined>;
+    } = {},
   ) {}
 
   lastError(): string | undefined {
@@ -374,8 +418,22 @@ export class LinuxGatewayFeedIngester {
     }
   }
 
+  private async publisherKeys(fetch: GatewayFeedFetcher): Promise<readonly GatewaySecurityKey[]> {
+    const { trustedKeys, trustBundle } = this.config;
+    if ((trustedKeys === undefined) === (trustBundle === undefined))
+      throw new Error('gateway feed needs exactly one of trustedKeys or trustBundle');
+    if (!trustBundle) return trustedKeys ?? [];
+    return acceptGatewayTrustBundle(
+      await fetch(trustBundle.url),
+      trustBundle.rootKeys,
+      `${this.enrollmentPath}.trust-state.json`,
+      (this.deps.now ?? (() => new Date()))(),
+    );
+  }
+
   async refresh(): Promise<GatewayFeedRefreshResult> {
     const fetchFeed = this.config.fetch ?? defaultFetcher;
+    const publisherKeys = await this.publisherKeys(fetchFeed);
     const content = await fetchFeed(this.config.url);
     let document: unknown;
     try {
@@ -385,7 +443,7 @@ export class LinuxGatewayFeedIngester {
     }
     const offers = parseGatewayFeedDocument(document);
     const now = this.deps.now ?? (() => new Date());
-    const verifier = new GatewaySecurityVerifier(this.config.trustedKeys, {
+    const verifier = new GatewaySecurityVerifier(publisherKeys, {
       requireArtifactAttestation: true,
       maxAttestationAgeMs: 31 * 24 * 60 * 60 * 1000,
     });
@@ -422,6 +480,19 @@ export class LinuxGatewayFeedIngester {
         )
       : { gateways: [] };
     const byId = new Map(existing.gateways.map((gateway) => [gateway.gatewayId, gateway]));
+    let defaultUnderlaySourceId = this.config.defaultUnderlaySourceId;
+    if (
+      defaultUnderlaySourceId === undefined &&
+      verified.some((offer) => !byId.has(offer.gatewayId))
+    ) {
+      try {
+        defaultUnderlaySourceId = await this.deps.resolveDefaultUnderlaySourceId?.();
+      } catch {
+        // Underlay discovery is best-effort and read-only. Without a proven interface, do not
+        // enroll a new gateway with a guessed source; continue reconciling existing entries.
+        defaultUnderlaySourceId = undefined;
+      }
+    }
     let enrolled = 0;
     let updated = 0;
     let trustReset = 0;
@@ -466,11 +537,11 @@ export class LinuxGatewayFeedIngester {
           trusted,
         });
         updated += 1;
-      } else if (this.config.defaultUnderlaySourceId) {
+      } else if (defaultUnderlaySourceId) {
         byId.set(offer.gatewayId, {
           ...base,
           credentialRef: offer.credentialRef ?? 'irp-wireguard-key',
-          underlaySourceId: this.config.defaultUnderlaySourceId,
+          underlaySourceId: defaultUnderlaySourceId,
           trusted: false,
         });
         enrolled += 1;

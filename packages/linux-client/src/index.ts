@@ -1,5 +1,6 @@
 export { LinuxObservationProvider } from './linux-observation-provider.js';
 export { LinuxWireGuardObservationProvider } from './linux-wireguard-observation-provider.js';
+export { LinuxTorObservationProvider } from './linux-tor-observation-provider.js';
 export { LinuxMptcpObservationProvider } from './linux-mptcp.js';
 
 import { execFile } from 'node:child_process';
@@ -274,6 +275,7 @@ export interface LinuxProductionRuntimeOptions {
   readonly composition?: CanonicalRuntimeComposition;
   readonly stateDirectory?: string;
   readonly destinationProbe?: { readonly port: number; readonly timeoutMs?: number };
+  readonly destinationReachability?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['destinationReachability'];
   readonly canonicalExtensions?: LinuxCanonicalNetworkExtensions;
   readonly wireGuard?: import('./linux-wireguard.js').LinuxWireGuardIntegration;
   readonly gatewaySelection?: import('./linux-network-control-plane.js').LinuxNetworkControlPlaneOptions['gatewaySelection'];
@@ -376,6 +378,9 @@ export class LinuxProductionRuntime {
       ...(options.starlinkOptions ? { starlinkOptions: options.starlinkOptions } : {}),
       ...(options.stateDirectory ? { stateDirectory: options.stateDirectory } : {}),
       ...(options.destinationProbe ? { destinationProbe: options.destinationProbe } : {}),
+      ...(options.destinationReachability === false
+        ? { destinationReachability: false }
+        : { destinationReachability: options.destinationReachability ?? {} }),
       ...(options.canonicalExtensions ? { canonicalExtensions: options.canonicalExtensions } : {}),
       enableGatewaySelection:
         options.enableGatewaySelection ?? options.gatewaySelection !== undefined,
@@ -784,6 +789,7 @@ export * from './route-journal.js';
 export * from './linux-network-control-plane.js';
 export * from './linux-route-executor.js';
 export * from './linux-destination-probe.js';
+export * from './linux-destination-reachability-policy.js';
 export {
   createLinuxHttpsDestinationVerifier,
   MAX_HTTPS_PROBE_TRANSFER_BYTES,
@@ -796,6 +802,7 @@ export * from './linux-uplink-failover-ipv6.js';
 export * from './linux-gateway-selection.js';
 export * from './linux-gateway-enrollment.js';
 export * from './linux-gateway-feed.js';
+export * from './linux-gateway-trust.js';
 export * from './linux-host-detection.js';
 export * from './linux-entitlement.js';
 
@@ -810,3 +817,5 @@ export * from './linux-host-authorization.js';
 export * from './gateway-transaction-store.js';
 export * from './linux-gateway-probe.js';
 export * from './linux-gateway-egress-observation-provider.js';
+export * from './linux-tor-route-provider.js';
+export * from './linux-tor-fallback.js';

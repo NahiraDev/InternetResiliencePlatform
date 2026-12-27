@@ -11,3 +11,5 @@ certification-run.json
 !.env.example
 .vscode
 clients/android/.gradle/
+.vercel
+.env*

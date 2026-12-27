@@ -92,11 +92,18 @@ Implemented metric families include:
 ## Operational alerts
 
 Prometheus alert rules for the hosted API's PostgreSQL dependency live in
-`ops/observability/prometheus/irp-database-alerts.yml` (loaded by `ops/observability/prometheus/prometheus.yml`).
-They cover API scrape/down, database readiness failure and slow readiness, connection-pool saturation and
-waiting callers. They assume a production scrape job named `irp-api` targeting `GET /api/v1/metrics`; see
-`docs/guides/production-database.md` for conditions and the scrape example. Metric labels are dependency,
-operation, status/category and pool state only — never connection strings or credentials.
+`ops/observability/prometheus/irp-database-alerts.yml` and
+`ops/observability/prometheus/irp-database-backup-alerts.yml` (both loaded by
+`ops/observability/prometheus/prometheus.yml`). The API rules cover scrape/down, database readiness failure
+and slow readiness, connection-pool saturation and waiting callers; the batch rules cover a backup job that
+stopped reporting, a failed run, a stale backup, a suspiciously small dump and a restore drill that has not
+run recently. They assume a production scrape job named `irp-api` targeting `GET /api/v1/metrics`; see
+[Production database runbook](guides/production-database.md) for conditions, thresholds and the scrape
+example. Each rule file has an executable test in
+`ops/observability/prometheus/tests/` checked with `promtool test rules`, and
+`scripts/ops/db-ops.test.mjs` fails the build if a rule names a series that `@irp/telemetry` and the backup
+jobs do not emit. Metric labels are dependency, operation, status/category and pool state only — never
+connection strings or credentials.
 
 ## Health and diagnostics
 

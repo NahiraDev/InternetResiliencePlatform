@@ -316,6 +316,15 @@ export function enrollmentResolutions(
   });
 }
 
+/** What one reconcile changed, by gateway id. Route/interface owners react to this. */
+export interface LinuxEnrolledGatewayReconcileResult {
+  readonly added: readonly string[];
+  readonly replaced: readonly string[];
+  readonly removed: readonly string[];
+  /** The route-discovery providers that exist after the change, in enrollment order. */
+  readonly routeDiscoveryProviders: readonly LinuxWireGuardRouteDiscoveryProvider[];
+}
+
 export interface LinuxEnrolledGatewayIntegration {
   /** One tunnel control plane authorizing exactly the enrolled gateway providers. */
   readonly controlPlane: TunnelRegistryControlPlane;
@@ -328,17 +337,57 @@ export interface LinuxEnrolledGatewayIntegration {
   readonly tunnelProviderFor: (gatewayId: string) => string | undefined;
   readonly adoptConfigurationFor: (gatewayId: string) => TunnelConfiguration | undefined;
   readonly enrollmentError: () => string | undefined;
+  /**
+   * Brings the tunnel providers, their validated configurations and their route discovery in
+   * line with `resolutions`: added gateways are registered, changed declarations are replaced,
+   * and gateways that left the list are unregistered. Callers must release any established
+   * gateway first; a provider that still owns a tunnel is refused.
+   */
+  readonly reconcile: (
+    resolutions: readonly EnrolledGatewayResolution[],
+  ) => LinuxEnrolledGatewayReconcileResult;
+  /** Notified after every reconcile that changed something. Returns an unsubscribe function. */
+  readonly subscribe: (
+    listener: (result: LinuxEnrolledGatewayReconcileResult) => void,
+  ) => () => void;
 }
 
 export function providerIdForEnrolledGateway(gatewayId: string): string {
   return `wireguard:${gatewayId}`;
 }
 
+export function routeDiscoveryProviderIdForEnrolledGateway(gatewayId: string): string {
+  return `linux-wireguard-route-discovery:${gatewayId}`;
+}
+
+/** Everything one enrolled gateway contributes to the host's tunnel and route providers. */
+interface EnrolledGatewayRuntime {
+  readonly signature: string;
+  readonly resolution: EnrolledGatewayResolution;
+  readonly provider: WireGuardProvider;
+  readonly configuration: LinuxWireGuardConfiguration;
+  readonly killSwitchOptions: { tunnelInterface: string; allowedUdpPorts: number[] };
+  /** Built once the tunnel control plane exists, because it reads that plane's state. */
+  routeDiscovery?: LinuxWireGuardRouteDiscoveryProvider;
+}
+
+const enrolledGatewaySignature = (resolution: EnrolledGatewayResolution): string =>
+  JSON.stringify({
+    host: resolution.host,
+    port: resolution.port,
+    family: resolution.family,
+    tunnel: resolution.tunnel ?? null,
+  });
+
 /**
  * Builds one WireGuard provider instance per enrolled gateway behind a single
  * authorized-provider tunnel control plane. Each gateway gets its own peer,
  * interface, address and credential reference; the gateway plane's single-tunnel
  * invariant guarantees at most one is ever connected at a time.
+ *
+ * The instance stays live: {@link LinuxEnrolledGatewayIntegration.reconcile} adds, replaces and
+ * removes providers as the enrollment source changes, without restarting the daemon and without
+ * ever creating a second tunnel manager, registry or route-discovery owner.
  */
 export function createLinuxEnrolledGatewayIntegration(
   enrollment: LinuxGatewayEnrollment,
@@ -351,59 +400,195 @@ export function createLinuxEnrolledGatewayIntegration(
     new SystemdWireGuardCredentialStore(dependencies.credentialsDirectory);
   const configurations = new Map<string, LinuxWireGuardConfiguration>();
   const providers: WireGuardProvider[] = [];
+  const routeDiscoveryProviders: LinuxWireGuardRouteDiscoveryProvider[] = [];
+  const runtimes = new Map<string, EnrolledGatewayRuntime>();
+  const listeners = new Set<(result: LinuxEnrolledGatewayReconcileResult) => void>();
   const registry = new TunnelProviderRegistry();
-  for (const gateway of enrollment.gateways) {
+  const tunnelProviderFor = (gatewayId: string): string | undefined =>
+    runtimes.has(gatewayId) ? providerIdForEnrolledGateway(gatewayId) : undefined;
+
+  /** Builds the provider and configuration of one declaration. Touches no shared state. */
+  const build = (resolution: EnrolledGatewayResolution): EnrolledGatewayRuntime => {
+    const tunnel = resolution.tunnel;
+    if (!tunnel)
+      throw new Error(
+        `enrolled gateway ${resolution.gatewayId} declares no tunnel; its provider cannot be built`,
+      );
+    if (tunnel.protocol !== 'wireguard')
+      throw new Error(
+        `enrolled gateway ${resolution.gatewayId} declares protocol '${tunnel.protocol}'; only wireguard is supported`,
+      );
+    if (!tunnel.peerPublicKey || !tunnel.interfaceName || !tunnel.addressCidr)
+      throw new Error(
+        `enrolled gateway ${resolution.gatewayId} declares an incomplete wireguard tunnel; its provider cannot be built`,
+      );
     const configuration = buildLinuxWireGuardConfiguration({
-      endpointHost: gateway.endpointHost,
-      endpointPort: gateway.endpointPort,
-      peerPublicKey: gateway.peerPublicKey,
-      credentialRef: gateway.credentialRef,
-      interfaceName: gateway.interfaceName,
-      addressCidr: gateway.addressCidr,
-      allowedIPs: gateway.allowedIPs,
-      keepaliveSeconds: gateway.keepaliveSeconds,
+      endpointHost: resolution.host,
+      endpointPort: resolution.port,
+      peerPublicKey: tunnel.peerPublicKey,
+      credentialRef: tunnel.credentialRef,
+      interfaceName: tunnel.interfaceName,
+      addressCidr: tunnel.addressCidr,
+      allowedIPs: [...(tunnel.allowedDestinations ?? [])],
+      keepaliveSeconds: tunnel.keepaliveSeconds ?? 25,
       autoConnect: false,
     });
-    configurations.set(gateway.gatewayId, configuration);
-    const provider = new WireGuardProvider({
-      id: providerIdForEnrolledGateway(gateway.gatewayId),
-      credentialStore,
-      ...(dependencies.commandRunner ? { commandRunner: dependencies.commandRunner } : {}),
-      interfaceName: gateway.interfaceName,
-      addressCidr: gateway.addressCidr,
-      peer: {
-        publicKey: gateway.peerPublicKey,
-        allowedIPs: [...gateway.allowedIPs],
-        persistentKeepalive: gateway.keepaliveSeconds,
+    return {
+      signature: enrolledGatewaySignature(resolution),
+      resolution,
+      provider: new WireGuardProvider({
+        id: providerIdForEnrolledGateway(resolution.gatewayId),
+        credentialStore,
+        ...(dependencies.commandRunner ? { commandRunner: dependencies.commandRunner } : {}),
+        interfaceName: configuration.interfaceName,
+        addressCidr: configuration.addressCidr,
+        peer: {
+          publicKey: configuration.peerPublicKey,
+          allowedIPs: [...configuration.allowedIPs],
+          persistentKeepalive: configuration.keepaliveSeconds,
+        },
+      }),
+      configuration,
+      killSwitchOptions: {
+        tunnelInterface: configuration.interfaceName,
+        allowedUdpPorts: [resolution.port],
       },
-    });
-    providers.push(provider);
-    registry.register(provider);
+    };
+  };
+
+  // The startup snapshot is built once: the control plane is composed from exactly these
+  // declarations and the same runtime objects are attached below.
+  const startup = new Map<string, EnrolledGatewayRuntime>();
+  for (const gateway of enrollment.gateways) {
+    if (startup.has(gateway.gatewayId))
+      throw new Error(`enrolled gateway ${gateway.gatewayId} is declared twice`);
+    startup.set(gateway.gatewayId, build(enrollmentResolutions({ gateways: [gateway] })[0]!));
   }
-  const first = enrollment.gateways[0]!;
-  const tunnelProviderFor = (gatewayId: string): string | undefined =>
-    configurations.has(gatewayId) ? providerIdForEnrolledGateway(gatewayId) : undefined;
   const controlPlane = new TunnelRegistryControlPlane(registry, {
     enabled: true,
-    providerId: providerIdForEnrolledGateway(first.gatewayId),
-    providerIds: providers.map((provider) => provider.id),
+    providerIds: [...startup.keys()].map(providerIdForEnrolledGateway),
     providerIdForGateway: tunnelProviderFor,
-    configuration: configurations.get(first.gatewayId)!.tunnel,
-    killSwitchOptions: {
-      tunnelInterface: first.interfaceName,
-      allowedUdpPorts: [...new Set(enrollment.gateways.map((g) => g.endpointPort))],
-    },
+    providerConfigurations: new Map(
+      [...startup].map(([gatewayId, runtime]) => [
+        providerIdForEnrolledGateway(gatewayId),
+        runtime.configuration.tunnel,
+      ]),
+    ),
+    providerKillSwitchOptions: new Map(
+      [...startup].map(([gatewayId, runtime]) => [
+        providerIdForEnrolledGateway(gatewayId),
+        runtime.killSwitchOptions,
+      ]),
+    ),
   });
-  const routeDiscoveryProviders = enrollment.gateways.map(
-    (gateway) =>
-      new LinuxWireGuardRouteDiscoveryProvider({
-        controlPlane,
-        interfaceName: gateway.interfaceName,
-        allowedIPs: gateway.allowedIPs,
-        failureDomain: `wireguard:${gateway.endpointHost}:${gateway.endpointPort}`,
-        id: `linux-wireguard-route-discovery:${gateway.gatewayId}`,
-      }),
-  );
+
+  const attach = (gatewayId: string, runtime: EnrolledGatewayRuntime): void => {
+    runtime.routeDiscovery = new LinuxWireGuardRouteDiscoveryProvider({
+      controlPlane,
+      interfaceName: runtime.configuration.interfaceName,
+      allowedIPs: runtime.configuration.allowedIPs,
+      failureDomain: `wireguard:${runtime.resolution.host}:${runtime.resolution.port}`,
+      id: routeDiscoveryProviderIdForEnrolledGateway(gatewayId),
+    });
+    runtimes.set(gatewayId, runtime);
+    configurations.set(gatewayId, runtime.configuration);
+    providers.push(runtime.provider);
+    routeDiscoveryProviders.push(runtime.routeDiscovery);
+  };
+
+  const detach = (gatewayId: string): void => {
+    const runtime = runtimes.get(gatewayId);
+    if (!runtime) return;
+    runtimes.delete(gatewayId);
+    configurations.delete(gatewayId);
+    const providerAt = providers.indexOf(runtime.provider);
+    if (providerAt >= 0) providers.splice(providerAt, 1);
+    if (runtime.routeDiscovery) {
+      const discoveryAt = routeDiscoveryProviders.indexOf(runtime.routeDiscovery);
+      if (discoveryAt >= 0) routeDiscoveryProviders.splice(discoveryAt, 1);
+    }
+  };
+
+  const reconcile = (
+    resolutions: readonly EnrolledGatewayResolution[],
+  ): LinuxEnrolledGatewayReconcileResult => {
+    const added: string[] = [];
+    const replaced: string[] = [];
+    const removed: string[] = [];
+    const desired = new Map<string, EnrolledGatewayResolution>();
+    for (const resolution of resolutions) {
+      if (desired.has(resolution.gatewayId))
+        throw new Error(
+          `enrolled gateway ${resolution.gatewayId} is declared twice; nothing was changed`,
+        );
+      desired.set(resolution.gatewayId, resolution);
+    }
+    // Build everything first: construction is pure, so an invalid declaration changes nothing.
+    const built = new Map<string, EnrolledGatewayRuntime>();
+    for (const [gatewayId, resolution] of desired) {
+      const existing = runtimes.get(gatewayId);
+      if (existing && existing.signature === enrolledGatewaySignature(resolution)) continue;
+      built.set(gatewayId, build(resolution));
+    }
+    // Refuse the whole change before mutating anything when a provider that has to change still
+    // owns a tunnel: the caller must release it through the canonical rollback path first.
+    for (const gatewayId of [...runtimes.keys()]) {
+      const changing = !desired.has(gatewayId) || built.has(gatewayId);
+      if (changing && controlPlane.ownsTunnel(providerIdForEnrolledGateway(gatewayId)))
+        throw new Error(
+          `enrolled gateway ${gatewayId} changed while its tunnel is still managed; nothing was changed`,
+        );
+    }
+    // Removals first, so a gateway that left the list cannot keep an authorized provider.
+    for (const gatewayId of [...runtimes.keys()]) {
+      if (desired.has(gatewayId)) continue;
+      controlPlane.unregisterProvider(providerIdForEnrolledGateway(gatewayId));
+      detach(gatewayId);
+      removed.push(gatewayId);
+    }
+    for (const [gatewayId, runtime] of built) {
+      if (runtimes.has(gatewayId)) {
+        controlPlane.replaceProvider(
+          runtime.provider,
+          runtime.configuration.tunnel,
+          runtime.killSwitchOptions,
+        );
+        detach(gatewayId);
+        replaced.push(gatewayId);
+      } else {
+        controlPlane.registerProvider(
+          runtime.provider,
+          runtime.configuration.tunnel,
+          runtime.killSwitchOptions,
+        );
+        added.push(gatewayId);
+      }
+      attach(gatewayId, runtime);
+    }
+    // One owner per enrolled gateway, in enrollment order.
+    routeDiscoveryProviders.splice(
+      0,
+      routeDiscoveryProviders.length,
+      ...[...desired.keys()].map((gatewayId) => runtimes.get(gatewayId)!.routeDiscovery!),
+    );
+    const result: LinuxEnrolledGatewayReconcileResult = {
+      added,
+      replaced,
+      removed,
+      routeDiscoveryProviders: [...routeDiscoveryProviders],
+    };
+    if (added.length || replaced.length || removed.length)
+      for (const listener of listeners) listener(result);
+    return result;
+  };
+
+  // Startup snapshot: the control plane was composed from it above, so only the providers and
+  // the route-discovery owners still have to be attached.
+  for (const [gatewayId, runtime] of startup) {
+    registry.register(runtime.provider);
+    attach(gatewayId, runtime);
+  }
+
   return {
     controlPlane,
     providers,
@@ -422,6 +607,11 @@ export function createLinuxEnrolledGatewayIntegration(
       return configuration ? { ...configuration, metadata: { gatewayId } } : undefined;
     },
     enrollmentError: () => source?.lastError() ?? feedIngester?.lastError(),
+    reconcile,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
   };
 }
 

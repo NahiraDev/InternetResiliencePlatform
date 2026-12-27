@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, chown, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -128,19 +128,26 @@ describe('SystemdWireGuardCredentialStore', () => {
     expect(() => new SystemdWireGuardCredentialStore('')).toThrow(/CREDENTIALS_DIRECTORY/);
   });
 
-  it('rejects a group-readable credential file that is not root-owned', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'irp-wg-credentials-'));
-    credentialDirectories.push(directory);
-    const path = join(directory, 'irp_wireguard_private_key');
-    await writeFile(path, `${PRIVATE_KEY}\n`, { mode: 0o600 });
-    // Group-read without root ownership is exactly the shape systemd does NOT deliver
-    // (it delivers root:root), so the store must refuse it.
-    await chmod(path, 0o640);
-    const store = new SystemdWireGuardCredentialStore(directory);
-    await expect(store.getPrivateKey('irp_wireguard_private_key')).rejects.toThrow(
-      /group access unless root-owned/,
-    );
-  });
+  it.skipIf(process.platform === 'win32')(
+    'rejects a group-readable credential file that is not root-owned',
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), 'irp-wg-credentials-'));
+      credentialDirectories.push(directory);
+      const path = join(directory, 'irp_wireguard_private_key');
+      await writeFile(path, `${PRIVATE_KEY}\n`, { mode: 0o600 });
+      // Group-read without root ownership is exactly the shape systemd does NOT deliver.
+      // CI runs this suite as root in its Debian container, so explicitly make the fixture
+      // non-root-owned rather than accidentally testing root:root (which is valid).
+      if (typeof process.getuid === 'function' && process.getuid() === 0) {
+        await chown(path, 1000, 1000);
+      }
+      await chmod(path, 0o640);
+      const store = new SystemdWireGuardCredentialStore(directory);
+      await expect(store.getPrivateKey('irp_wireguard_private_key')).rejects.toThrow(
+        /group access unless root-owned/,
+      );
+    },
+  );
 });
 
 describe('assertCredentialFilePermissions', () => {

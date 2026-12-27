@@ -4,6 +4,7 @@ global:
 
 rule_files:
   - /etc/prometheus/irp-database-alerts.yml
+  - /etc/prometheus/irp-database-backup-alerts.yml
 
 scrape_configs:
   - job_name: irp-runtime-lab
@@ -12,4 +13,26 @@ scrape_configs:
       - targets: ['lab:9464']
         labels:
           environment: runtime-lab
+          project: irp
+
+  # The hosted API is scraped by the operator's production Prometheus, not by this lab stack. The job MUST
+  # be named `irp-api` and scrape GET /api/v1/metrics over HTTPS, because irp-database-alerts.yml selects
+  # on job="irp-api". See docs/guides/production-database.md for the copy-paste scrape config.
+  #
+  # - job_name: irp-api
+  #   metrics_path: /api/v1/metrics
+  #   scheme: https
+  #   scrape_interval: 30s
+  #   static_configs:
+  #     - targets: ['<production-api-host>']
+  #       labels: { environment: production, project: irp }
+
+  # Batch job results (backup age, restore-drill recency) pushed by scripts/ops/db-backup.sh and
+  # scripts/ops/db-restore-rehearsal.sh. Contains no credentials: only timestamps, sizes and counts.
+  - job_name: irp-db-batch
+    scrape_interval: 60s
+    honor_labels: true
+    static_configs:
+      - targets: ['pushgateway:9091']
+        labels:
           project: irp

@@ -1,0 +1,73 @@
+# Backup and restore-drill alerts for the hosted API database (issue #411).
+#
+# The metrics here are NOT produced by the API: scripts/ops/db-backup.sh publishes them on every run to a
+# node_exporter textfile directory (BACKUP_METRIC_TEXTFILE) or to a Pushgateway (BACKUP_PUSHGATEWAY_URL),
+# and scripts/ops/db-restore-rehearsal.sh output is recorded by the drill job. See infra/postgres/README.md.
+# No connection string, credential or row data can appear in these series: the labels are the environment
+# name only.
+groups:
+  - name: irp-database-backup
+    rules:
+      - alert: IRPDatabaseBackupNotReporting
+        expr: absent(irp_db_backup_last_success_timestamp_seconds)
+        for: 15m
+        labels:
+          severity: critical
+          service: irp-database-backup
+        annotations:
+          summary: 'No PostgreSQL backup job is reporting at all'
+          description: 'The backup metric series is missing, so the scheduled backup (infra/systemd/irp-db-backup.timer) is not running or never published its result. Verify the timer state and the Pushgateway/textfile scrape before assuming data is protected.'
+
+      - alert: IRPDatabaseBackupMissingPerEnvironment
+        expr: absent_over_time(irp_db_backup_last_success_timestamp_seconds{environment="production"}[30m])
+        for: 15m
+        labels:
+          severity: critical
+          service: irp-database-backup
+        annotations:
+          summary: 'The production PostgreSQL backup is not reporting'
+          description: 'production has reported no successful backup in the last 15 minutes. Check systemctl status irp-db-backup.service and the run evidence (status/error fields of scripts/ops/db-backup.sh output).'
+
+      - alert: IRPDatabaseBackupFailed
+        expr: irp_db_backup_last_run_success == 0
+        for: 5m
+        labels:
+          severity: critical
+          service: irp-database-backup
+        annotations:
+          summary: 'The last PostgreSQL backup run failed'
+          description: 'scripts/ops/db-backup.sh reported failure (pg_dump error, unreadable archive or empty TOC). Data is still backed up by older dumps only; retention may expire them. Investigate the failing run before the retention window eats the last good dump.'
+
+      - alert: IRPDatabaseBackupStale
+        expr: |
+          time() - irp_db_backup_last_success_timestamp_seconds > 90000
+        for: 10m
+        labels:
+          severity: critical
+          service: irp-database-backup
+        annotations:
+          summary: 'No successful PostgreSQL backup in the last 25 hours'
+          description: 'The newest successful backup for this environment is older than the daily schedule plus slack. Restore point objective is drifting; check the timer, the host and the credentials, then run scripts/ops/db-backup.sh manually.'
+
+      - alert: IRPDatabaseBackupShrunk
+        expr: |
+          irp_db_backup_last_size_bytes
+            < 0.1 * (irp_db_backup_last_size_bytes offset 1d > 0)
+        for: 30m
+        labels:
+          severity: warning
+          service: irp-database-backup
+        annotations:
+          summary: 'PostgreSQL backup shrank by more than 90%'
+          description: 'The newest dump is a tenth of the size recorded the previous day or smaller. A truncated dump or accidental mass delete looks like this; run scripts/ops/db-restore-rehearsal.sh against the newest archive before trusting it.'
+
+      - alert: IRPDatabaseRestoreDrillStale
+        expr: |
+          time() - irp_db_restore_drill_last_success_timestamp_seconds > 4320000
+        for: 6h
+        labels:
+          severity: warning
+          service: irp-database-backup
+        annotations:
+          summary: 'PostgreSQL restore rehearsal is older than 50 days'
+          description: 'The last verified restore into an isolated environment (scripts/ops/db-restore-rehearsal.sh, status ok) is more than 50 days old. A backup that has never been restored is not a backup.'

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CanonicalTunnelRuntimeAdapter } from './canonical-tunnel-adapter.js';
+import type { KillSwitch } from '@irp/tunnel';
 import type { ActionPlan, RuntimeContext } from './domain/types.js';
 
 const runtimeContext = (): RuntimeContext => ({
@@ -27,6 +28,7 @@ describe('CanonicalTunnelRuntimeAdapter reconnect', () => {
     let reconnectRequest: { providerId?: string; tunnelId?: string } | undefined;
     const controlPlane = {
       configured: true,
+      getKillSwitch: () => ({} as unknown as KillSwitch),
       activeTunnel: 'wg-managed-1',
       managedTunnel: 'wg-managed-1',
       connect: async () => {
@@ -55,6 +57,7 @@ describe('CanonicalTunnelRuntimeAdapter reconnect', () => {
     let connectCalls = 0;
     const controlPlane = {
       configured: true,
+      getKillSwitch: () => ({} as unknown as KillSwitch),
       activeTunnel: 'wg-managed-1',
       managedTunnel: 'wg-managed-1',
       connect: async () => {

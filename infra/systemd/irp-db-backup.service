@@ -1,0 +1,35 @@
+[Unit]
+Description=IRP hosted API: PostgreSQL backup (issue #411)
+Documentation=file:infra/postgres/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Dedicated, unprivileged account. It holds no capability: the database credential is the only authority
+# it has, and it can only read, so a compromised timer cannot alter the schema.
+User=irp-backup
+Group=irp-backup
+EnvironmentFile=/etc/irp/db-backup.env
+WorkingDirectory=/opt/irp
+ExecStart=/usr/bin/env bash -c 'cd /opt/irp && scripts/ops/db-backup.sh >> /var/log/irp-db-backup.log 2>&1'
+# The scripts must exist in the checkout at /opt/irp; fail loudly instead of silently doing nothing.
+ExecStartPre=/usr/bin/test -x /opt/irp/scripts/ops/db-backup.sh
+TimeoutStartSec=3600
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+ReadWritePaths=/var/backups/irp
+LogsDirectory=irp
+StateDirectory=irp
+
+[Install]
+WantedBy=multi-user.target

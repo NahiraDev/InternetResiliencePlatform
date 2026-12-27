@@ -76,7 +76,7 @@ import {
   type Principal,
 } from '@irp/auth';
 import { InMemoryEventBus } from '@irp/events';
-import { checkDatabaseHealth, createPrismaClient, createSqlClient, createSqlDatabaseClient } from '@irp/database';
+import { checkDatabaseReady, createPrismaClient, createSqlClient, createSqlDatabaseClient } from '@irp/database';
 import { PostgresHistoricalMeasurementStore } from '@irp/historical-analysis';
 import { AuthService } from './identity/auth-service.js';
 import { resolveEmailSender, resolvePublicBaseUrl, type EmailSender } from './identity/mailer.js';
@@ -475,7 +475,7 @@ export const buildServer = async (options: BuildServerOptions = {}): Promise<Fas
     let dbLatencyMs: number | undefined;
     try {
       const health = await observeDependency('postgresql', 'readiness', () =>
-        (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
+        (async () => { await repos.ping(); return checkDatabaseReady(db); })(),
       );
       dbLatencyMs = health.latencyMs;
       setDependencyReady('postgresql', true);
@@ -769,7 +769,7 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
     let dbLatencyMs: number | undefined;
     try {
       const health = await observeDependency('postgresql', 'readiness', () =>
-        (async () => { await repos.ping(); return checkDatabaseHealth(db); })(),
+        (async () => { await repos.ping(); return checkDatabaseReady(db); })(),
       );
       dbLatencyMs = health.latencyMs;
       setDependencyReady('postgresql', true);
@@ -1488,6 +1488,9 @@ const withInsights = injectSpeedInsightsIntoHtml(html, {
       const saved = await deviceTelemetryStore.save({
         deviceId: remoteClient.deviceId,
         ...body,
+        // Explicit for newer zod inference (the schema field is required-nullable;
+        // some zod 4.x versions infer it as optional, which exactOptionalPropertyTypes rejects).
+        medianLatencyMs: body.medianLatencyMs ?? null,
         capturedAt: new Date(body.capturedAt).toISOString(),
       });
       return ok(saved);

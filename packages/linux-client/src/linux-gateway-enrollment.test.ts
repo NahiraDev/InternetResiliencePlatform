@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createLinuxEnrolledGatewayIntegration,
+  FileLinuxGatewayEnrollmentSource,
   enrollmentResolutions,
   parseLinuxGatewayEnrollment,
   providerIdForEnrolledGateway,
@@ -31,12 +32,17 @@ const entry = (overrides: Record<string, unknown> = {}) => ({
 
 const enrollment = (gateways: unknown[] = [entry()]) => ({ schemaVersion: 1, gateways });
 
+const directories: string[] = [];
 const writeEnrollment = (content: unknown): string => {
   const dir = mkdtempSync(join(tmpdir(), 'irp-enrollment-'));
+  directories.push(dir);
   const path = join(dir, 'gateways.json');
   writeFileSync(path, typeof content === 'string' ? content : JSON.stringify(content));
   return path;
 };
+afterEach(() => {
+  while (directories.length) rmSync(directories.pop()!, { recursive: true, force: true });
+});
 
 describe('parseLinuxGatewayEnrollment', () => {
   it('accepts a complete entry and defaults keepaliveSeconds', () => {
@@ -159,6 +165,133 @@ describe('enrollment resolutions and integration', () => {
       'linux-wireguard-route-discovery:gw-fast',
       'linux-wireguard-route-discovery:gw-slow',
     ]);
+  });
+});
+
+describe('dynamic enrollment reconciliation (no daemon restart)', () => {
+  const slow = (overrides: Record<string, unknown> = {}) =>
+    entry({
+      gatewayId: 'gw-slow',
+      ownerId: 'community-2',
+      endpointHost: '198.51.100.11',
+      endpointPort: 51821,
+      credentialRef: 'gw-slow-key',
+      interfaceName: 'irpwg1',
+      addressCidr: '10.91.0.2/32',
+      allowedIPs: ['198.51.100.201/32'],
+      ...overrides,
+    });
+  const integrationFor = (gateways: unknown[], path?: string) =>
+    createLinuxEnrolledGatewayIntegration(
+      parseLinuxGatewayEnrollment(enrollment(gateways)),
+      { credentialStore: { getPrivateKey: async () => `${'B'.repeat(43)}=` } },
+      path ? new FileLinuxGatewayEnrollmentSource(path) : undefined,
+    );
+
+  it('adds, replaces and removes providers, configurations and route discovery in place', () => {
+    const integration = integrationFor([entry(), slow()]);
+    expect(integration.providers.map((p) => p.id)).toEqual(['wireguard:gw-fast', 'wireguard:gw-slow']);
+    expect(integration.tunnelProviderFor('gw-slow')).toBe('wireguard:gw-slow');
+
+    // add: a gateway that was not enrolled at startup becomes usable without a restart
+    const added = integration.reconcile(enrollmentResolutions(parseLinuxGatewayEnrollment(enrollment([
+      entry(),
+      slow(),
+      slow({ gatewayId: 'gw-third', endpointHost: '198.51.100.12', interfaceName: 'irpwg2', addressCidr: '10.92.0.2/32', credentialRef: 'gw-third-key' }),
+    ]))));
+    expect(added.added).toEqual(['gw-third']);
+    expect(integration.tunnelProviderFor('gw-third')).toBe('wireguard:gw-third');
+    expect(integration.routeDiscoveryProviders.map((p) => p.id)).toEqual([
+      'linux-wireguard-route-discovery:gw-fast',
+      'linux-wireguard-route-discovery:gw-slow',
+      'linux-wireguard-route-discovery:gw-third',
+    ]);
+    expect(integration.controlPlane.configured).toBe(true);
+
+    // replace: a changed declaration swaps the provider and its configuration, never duplicates
+    const previous = integration.providers.find((p) => p.id === 'wireguard:gw-fast');
+    const replaced = integration.reconcile(enrollmentResolutions(parseLinuxGatewayEnrollment(enrollment([
+      entry({ endpointPort: 51830 }),
+      slow(),
+      slow({ gatewayId: 'gw-third', endpointHost: '198.51.100.12', interfaceName: 'irpwg2', addressCidr: '10.92.0.2/32', credentialRef: 'gw-third-key' }),
+    ]))));
+    expect(replaced.replaced).toEqual(['gw-fast']);
+    expect(integration.providers.filter((p) => p.id === 'wireguard:gw-fast')).toHaveLength(1);
+    expect(integration.providers.find((p) => p.id === 'wireguard:gw-fast')).not.toBe(previous);
+    expect(integration.configurations.get('gw-fast')?.endpointPort).toBe(51830);
+    expect(integration.routeDiscoveryProviders.map((p) => p.id)).toEqual([
+      'linux-wireguard-route-discovery:gw-fast',
+      'linux-wireguard-route-discovery:gw-slow',
+      'linux-wireguard-route-discovery:gw-third',
+    ]);
+
+    // remove: a delisted gateway leaves no provider, configuration or route discovery behind
+    const removed = integration.reconcile(enrollmentResolutions(parseLinuxGatewayEnrollment(enrollment([entry({ endpointPort: 51830 })]))));
+    expect([...removed.removed].sort()).toEqual(['gw-slow', 'gw-third']);
+    expect(integration.tunnelProviderFor('gw-slow')).toBeUndefined();
+    expect(integration.tunnelProviderFor('gw-third')).toBeUndefined();
+    expect(integration.configurations.has('gw-slow')).toBe(false);
+    expect(integration.routeDiscoveryProviders.map((p) => p.id)).toEqual([
+      'linux-wireguard-route-discovery:gw-fast',
+    ]);
+  });
+
+  it('is a no-op when the enrollment did not change and notifies only on a change', () => {
+    const integration = integrationFor([entry(), slow()]);
+    const changes: unknown[] = [];
+    const unsubscribe = integration.subscribe((change) => changes.push(change));
+    const resolutions = enrollmentResolutions(parseLinuxGatewayEnrollment(enrollment([entry(), slow()])));
+
+    expect(integration.reconcile(resolutions)).toMatchObject({ added: [], replaced: [], removed: [] });
+    expect(changes).toEqual([]);
+
+    integration.reconcile(enrollmentResolutions(parseLinuxGatewayEnrollment(enrollment([entry()]))));
+    expect(changes).toHaveLength(1);
+    unsubscribe();
+    integration.reconcile(enrollmentResolutions(parseLinuxGatewayEnrollment(enrollment([entry(), slow()]))));
+    expect(changes).toHaveLength(1);
+  });
+
+  it('changes nothing when a new declaration is invalid', () => {
+    const integration = integrationFor([entry()]);
+    const before = [...integration.providers];
+    expect(() =>
+      integration.reconcile([
+        ...enrollmentResolutions(parseLinuxGatewayEnrollment(enrollment([entry()]))),
+        {
+          gatewayId: 'gw-broken',
+          enabled: true,
+          host: '198.51.100.99',
+          port: 51822,
+          family: 'ipv4' as const,
+          underlaySourceId: 'linux-host:eth0',
+        },
+      ]),
+    ).toThrow(/declares no tunnel/);
+    expect(integration.providers).toEqual(before);
+    expect(integration.tunnelProviderFor('gw-broken')).toBeUndefined();
+  });
+
+  it('follows the file source through the same integration object', () => {
+    const path = writeEnrollment(enrollment([entry()]));
+    const integration = integrationFor([entry()], path);
+    expect(integration.resolutions().map((r) => r.gatewayId)).toEqual(['gw-fast']);
+
+    writeFileSync(path, JSON.stringify(enrollment([entry(), slow()])));
+    const resolutions = integration.resolutions();
+    expect(resolutions.map((r) => r.gatewayId)).toEqual(['gw-fast', 'gw-slow']);
+    integration.reconcile(resolutions);
+    expect(integration.tunnelProviderFor('gw-slow')).toBe('wireguard:gw-slow');
+
+    // An unreadable source fails closed: every gateway is delisted, nothing stale is served.
+    writeFileSync(path, 'not json');
+    const failed = integration.resolutions();
+    expect(failed).toEqual([]);
+    expect(integration.enrollmentError()).toContain('not valid JSON');
+    integration.reconcile(failed);
+    expect(integration.providers).toEqual([]);
+    expect(integration.routeDiscoveryProviders).toEqual([]);
+    expect(integration.controlPlane.configured).toBe(false);
   });
 });
 

@@ -1,0 +1,76 @@
+# GENERATED CONTENT IS CHECKED BY promtool - do not hand-edit annotation text.
+# Unit tests for the issue #411 database alert rules (see infra/postgres/README.md):
+#
+#   docker run --rm -v "$PWD:/w" prom/prometheus:v3.5.0 promtool test rules \
+#     /w/ops/observability/prometheus/tests/<this file>
+#
+# They pin the contract between GET /api/v1/metrics (and the backup job's published series) and the alerts
+# operators depend on: a degraded readiness probe or saturated pool must page, a healthy API must not.
+evaluation_interval: 6h
+
+rule_files:
+  - ../irp-database-backup-alerts.yml
+
+tests:
+  - interval: 6h
+    input_series:
+      - series: "irp_db_backup_last_run_success{environment=\"production\"}"
+        values: "1 1 1 1 0 0 0 0"
+      - series: "irp_db_backup_last_size_bytes{environment=\"production\"}"
+        values: "1048576 1048576 1048576 1048576 65536 65536 65536 65536"
+      - series: "irp_db_backup_last_success_timestamp_seconds{environment=\"production\"}"
+        values: "1766016000+0x8"
+    alert_rule_test:
+      - eval_time: 18h
+        alertname: IRPDatabaseBackupFailed
+        exp_alerts: []
+      - eval_time: 30h
+        alertname: IRPDatabaseBackupFailed
+        exp_alerts:
+          - exp_labels: { severity: "critical", service: "irp-database-backup", environment: "production" }
+            exp_annotations:
+              summary: "The last PostgreSQL backup run failed"
+              description: "scripts/ops/db-backup.sh reported failure (pg_dump error, unreadable archive or empty TOC). Data is still backed up by older dumps only; retention may expire them. Investigate the failing run before the retention window eats the last good dump."
+      - eval_time: 30h
+        alertname: IRPDatabaseBackupShrunk
+        exp_alerts:
+          - exp_labels: { severity: "warning", service: "irp-database-backup", environment: "production" }
+            exp_annotations:
+              summary: "PostgreSQL backup shrank by more than 90%"
+              description: "The newest dump is a tenth of the size recorded the previous day or smaller. A truncated dump or accidental mass delete looks like this; run scripts/ops/db-restore-rehearsal.sh against the newest archive before trusting it."
+
+  - interval: 6h
+    input_series:
+      - series: "irp_db_backup_last_run_success{environment=\"production\"}"
+        values: "1 1 1 1 1 1 1 1"
+      - series: "irp_db_backup_last_success_timestamp_seconds{environment=\"production\"}"
+        values: "0+0x8"
+    alert_rule_test:
+      - eval_time: 12h
+        alertname: IRPDatabaseBackupStale
+        exp_alerts: []
+      - eval_time: 36h
+        alertname: IRPDatabaseBackupStale
+        exp_alerts:
+          - exp_labels: { severity: "critical", service: "irp-database-backup", environment: "production" }
+            exp_annotations:
+              summary: "No successful PostgreSQL backup in the last 25 hours"
+              description: "The newest successful backup for this environment is older than the daily schedule plus slack. Restore point objective is drifting; check the timer, the host and the credentials, then run scripts/ops/db-backup.sh manually."
+
+  - interval: 6h
+    input_series:
+      - series: "irp_db_backup_last_run_success{environment=\"staging\"}"
+        values: "1 1 _ _ _ _"
+      - series: "irp_db_backup_last_success_timestamp_seconds{environment=\"staging\"}"
+        values: "1766016000 1766016000 _ _ _ _"
+    alert_rule_test:
+      - eval_time: 6h
+        alertname: IRPDatabaseBackupNotReporting
+        exp_alerts: []
+      - eval_time: 24h
+        alertname: IRPDatabaseBackupNotReporting
+        exp_alerts:
+          - exp_labels: { severity: "critical", service: "irp-database-backup" }
+            exp_annotations:
+              summary: "No PostgreSQL backup job is reporting at all"
+              description: "The backup metric series is missing, so the scheduled backup (infra/systemd/irp-db-backup.timer) is not running or never published its result. Verify the timer state and the Pushgateway/textfile scrape before assuming data is protected."

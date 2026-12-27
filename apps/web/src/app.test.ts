@@ -57,4 +57,13 @@ describe('IRP Web Control Center', () => {
     expect(js).not.toMatch(/Math\.random\(\)/);
     expect(js).not.toMatch(/mockData|sampleData|demoData|fakeData/);
   });
+
+  it('loads data when platform views are selected', () => {
+    const js = readFileSync(join(WEB_DIR, 'src/app.js'), 'utf8');
+    expect(js).toContain("if (name === 'system-map') renderTopology();");
+    expect(js).toContain("if (name === 'components') renderComponents();");
+    expect(js).toContain("if (name === 'capabilities') renderCapabilities();");
+    expect(js).toContain("if (name === 'providers') renderProvidersView();");
+    expect(js).toContain("if (name === 'devices') renderDevicesView();");
+  });
 });
