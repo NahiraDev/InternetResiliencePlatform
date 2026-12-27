@@ -471,13 +471,18 @@ export function createLinuxNetworkControlPlane(
       },
     };
   }
-  const interfaceMonitors = [
+  const staticInterfaceMonitors = [
     ...(options.routeInterfaceMonitors ?? []),
     ...(wireGuard ? [wireGuard.routeDiscoveryProvider.interfaceMonitor] : []),
-    ...(enrolledGateways
-      ? enrolledGateways.routeDiscoveryProviders.map((p) => p.interfaceMonitor)
-      : []),
   ];
+  // Enrolled gateway interfaces come and go while the daemon runs, so the kernel route reader
+  // asks for the current monitors on every discovery instead of holding a startup snapshot.
+  const interfaceMonitors = enrolledGateways
+    ? () => [
+        ...staticInterfaceMonitors,
+        ...enrolledGateways.routeDiscoveryProviders.map((provider) => provider.interfaceMonitor),
+      ]
+    : staticInterfaceMonitors;
   const discoveryProvider =
     options.routeDiscoveryProvider ??
     new LinuxRouteDiscoveryProvider({
@@ -505,17 +510,34 @@ export function createLinuxNetworkControlPlane(
       routing.registerPolicy(uplinkFailoverIPv6.failbackPolicyProvider);
     }
   }
+  const registeredRouteDiscoveryIds = new Set<string>([discoveryProvider.id]);
   for (const provider of [
     ...(options.routeDiscoveryProviders ?? []),
     ...(wireGuard ? [wireGuard.routeDiscoveryProvider] : []),
     ...(torRouteDiscoveryProvider ? [torRouteDiscoveryProvider] : []),
     ...(enrolledGateways ? enrolledGateways.routeDiscoveryProviders : []),
   ]) {
-    if (provider.id === discoveryProvider.id) {
+    if (registeredRouteDiscoveryIds.has(provider.id)) {
       throw new Error('route discovery provider IDs must be unique');
     }
+    registeredRouteDiscoveryIds.add(provider.id);
     routing.registerProvider(provider);
   }
+  // Enrollment changes while the daemon runs: the route-discovery owner follows them, so a
+  // gateway that left the list cannot keep advertising routes and a new one is discoverable
+  // without a restart. The routing engine stays the single route authority.
+  enrolledGateways?.subscribe((change) => {
+    for (const gatewayId of [...change.removed, ...change.replaced]) {
+      const providerId = `linux-wireguard-route-discovery:${gatewayId}`;
+      if (!registeredRouteDiscoveryIds.delete(providerId)) continue;
+      routing.unregisterProvider(providerId);
+    }
+    for (const provider of change.routeDiscoveryProviders) {
+      if (registeredRouteDiscoveryIds.has(provider.id)) continue;
+      registeredRouteDiscoveryIds.add(provider.id);
+      routing.registerProvider(provider);
+    }
+  });
 
   // 3. Create the connectivity manager and register providers.
   const connectivity = new ConnectivityManager({});

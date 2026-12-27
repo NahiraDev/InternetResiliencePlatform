@@ -5,6 +5,8 @@ import type { CanonicalTunnelControlPlane } from '../canonical-network-adapter.j
 export interface TunnelRegistryControlPlaneOptions {
   enabled?: boolean;
   providerId?: string;
+  /** Validated configuration for each authorized provider, when known at composition time. */
+  providerConfigurations?: ReadonlyMap<string, TunnelConfiguration>;
   /**
    * Every provider id this plane is authorized to use. Defaults to `[providerId]`.
    * A host with several enrolled gateways registers one provider instance per gateway
@@ -20,13 +22,44 @@ export interface TunnelRegistryControlPlaneOptions {
     tunnelInterface?: string;
     allowedUdpPorts?: number[];
   };
+  /** Per-provider kill-switch policy, for a composition that owns several providers at once. */
+  providerKillSwitchOptions?: ReadonlyMap<string, { tunnelInterface?: string; allowedUdpPorts?: number[] }>;
+}
+
+type KillSwitchOptions = NonNullable<TunnelRegistryControlPlaneOptions['killSwitchOptions']>;
+
+/**
+ * Fails an invalid kill-switch policy at composition/lifecycle time instead of at the moment the
+ * firewall would already be touched. Construction runs no command.
+ */
+function assertKillSwitchOptions(options: KillSwitchOptions): void {
+  new NftablesKillSwitch({
+    ...(options.tunnelInterface === undefined ? {} : { tunnelInterface: options.tunnelInterface }),
+    ...(options.allowedUdpPorts === undefined ? {} : { allowedUdpPorts: [...options.allowedUdpPorts] }),
+  });
+}
+
+/** Delegates every operation to the policy of the provider that currently owns the tunnel. */
+class DynamicKillSwitch implements KillSwitch {
+  constructor(private readonly current: () => KillSwitch) {}
+
+  enable(tunnelId: string): Promise<void> {
+    return this.current().enable(tunnelId);
+  }
+
+  disable(tunnelId: string): Promise<void> {
+    return this.current().disable(tunnelId);
+  }
+
+  status(tunnelId: string): Promise<'enabled' | 'disabled' | 'unsupported' | 'unknown'> {
+    return this.current().status(tunnelId);
+  }
 }
 
 export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   private readonly manager: TunnelManager;
-  private readonly providerId: string | undefined;
-  private readonly configuration: TunnelConfiguration | undefined;
-  private readonly provider: TunnelProvider | undefined;
+  private primaryProviderId: string | undefined;
+  private defaultConfiguration: TunnelConfiguration | undefined;
   private readonly enabled: boolean;
   private managedTunnelId: string | undefined;
   private activeTunnelId: string | undefined;
@@ -48,6 +81,7 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
 
   private readonly authorizedProviderIds: Set<string>;
   private readonly providerConfigurations = new Map<string, TunnelConfiguration>();
+  private readonly killSwitchOptions = new Map<string, KillSwitchOptions>();
   private readonly providerIdForGateway: ((gatewayId: string) => string | undefined) | undefined;
 
   constructor(
@@ -55,8 +89,8 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
     options: TunnelRegistryControlPlaneOptions = {},
   ) {
     this.enabled = options.enabled === true;
-    this.providerId = options.providerId;
-    this.configuration = options.configuration;
+    this.primaryProviderId = options.providerId;
+    this.defaultConfiguration = options.configuration;
     this.providerIdForGateway = options.providerIdForGateway;
     const authorized = options.providerIds ?? (options.providerId ? [options.providerId] : []);
     if (
@@ -68,22 +102,54 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
         'Tunnel control plane primary provider is not in the authorized provider set',
       );
     this.authorizedProviderIds = new Set(authorized);
-    if (this.providerId && this.configuration) {
-      this.providerConfigurations.set(this.providerId, this.configuration);
+    // Without an explicit primary the first authorized provider is the default, exactly as
+    // connect() already chose it.
+    if (this.primaryProviderId === undefined) this.primaryProviderId = authorized[0];
+    if (this.primaryProviderId && this.defaultConfiguration) {
+      this.providerConfigurations.set(this.primaryProviderId, this.defaultConfiguration);
+    }
+    for (const [providerId, configuration] of options.providerConfigurations ?? []) {
+      if (!this.authorizedProviderIds.has(providerId))
+        throw new Error(`Tunnel provider configuration is not authorized: ${providerId}`);
+      this.providerConfigurations.set(providerId, configuration);
     }
     this.manager = new TunnelManager(registry, undefined, undefined, {
       maxTunnels: options.maxTunnels ?? 2,
       maxConcurrentConnects: 1,
     });
-    this.provider = this.providerId ? this.registry.get(this.providerId) : undefined;
-    const killSwitchOptions: { tunnelInterface?: string; allowedUdpPorts?: number[] } = {};
-    if (options.killSwitchOptions?.tunnelInterface !== undefined) {
-      killSwitchOptions.tunnelInterface = options.killSwitchOptions.tunnelInterface;
+    if (this.primaryProviderId && options.killSwitchOptions) {
+      assertKillSwitchOptions(options.killSwitchOptions);
+      this.killSwitchOptions.set(this.primaryProviderId, options.killSwitchOptions);
     }
-    if (options.killSwitchOptions?.allowedUdpPorts !== undefined) {
-      killSwitchOptions.allowedUdpPorts = options.killSwitchOptions.allowedUdpPorts;
+    for (const [providerId, killSwitchOptions] of options.providerKillSwitchOptions ?? []) {
+      if (!this.authorizedProviderIds.has(providerId))
+        throw new Error(`Tunnel provider kill-switch policy is not authorized: ${providerId}`);
+      assertKillSwitchOptions(killSwitchOptions);
+      this.killSwitchOptions.set(providerId, killSwitchOptions);
     }
-    this.killSwitch = new NftablesKillSwitch(killSwitchOptions);
+    this.killSwitch = new DynamicKillSwitch(() => this.currentKillSwitch());
+  }
+
+  private currentKillSwitch(): KillSwitch {
+    const managedProvider = this.managedTunnelId
+      ? this.manager.getTunnel(this.managedTunnelId)?.providerId
+      : undefined;
+    const providerId =
+      managedProvider && this.authorizedProviderIds.has(managedProvider)
+        ? managedProvider
+        : this.primaryProviderId ?? [...this.authorizedProviderIds][0];
+    const options = providerId ? this.killSwitchOptions.get(providerId) : undefined;
+    const allowedUdpPorts = [
+      ...new Set(
+        [...this.killSwitchOptions.values()].flatMap((entry) => entry.allowedUdpPorts ?? []),
+      ),
+    ];
+    return new NftablesKillSwitch({
+      ...(options?.tunnelInterface === undefined
+        ? {}
+        : { tunnelInterface: options.tunnelInterface }),
+      ...(allowedUdpPorts.length ? { allowedUdpPorts } : {}),
+    });
   }
 
   getKillSwitch(): KillSwitch {
@@ -95,27 +161,107 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
    * The provider is not usable until it is registered here with its own validated configuration;
    * this never creates a second TunnelManager or mutation authority.
    */
-  registerProvider(provider: TunnelProvider, configuration: TunnelConfiguration): void {
+  registerProvider(
+    provider: TunnelProvider,
+    configuration: TunnelConfiguration,
+    killSwitchOptions?: KillSwitchOptions,
+  ): void {
     if (!this.enabled) throw new Error('Tunnel control plane is not configured');
-    if (!/^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(provider.id)) {
-      throw new Error('Tunnel provider id is invalid');
-    }
+    this.assertProviderId(provider.id);
     if (this.registry.get(provider.id) !== undefined) {
       throw new Error(`Tunnel provider is already registered: ${provider.id}`);
     }
     this.registry.register(provider);
     this.authorizedProviderIds.add(provider.id);
     this.providerConfigurations.set(provider.id, configuration);
+    if (killSwitchOptions) {
+      assertKillSwitchOptions(killSwitchOptions);
+      this.killSwitchOptions.set(provider.id, killSwitchOptions);
+    }
+    if (this.primaryProviderId === undefined) this.primaryProviderId = provider.id;
+  }
+
+  /**
+   * Replaces the implementation and validated configuration of one authorized provider. A
+   * provider that owns the managed tunnel or a pending switch is refused: its live state must be
+   * released through the canonical gateway/tunnel rollback path before it can change.
+   */
+  replaceProvider(
+    provider: TunnelProvider,
+    configuration: TunnelConfiguration,
+    killSwitchOptions?: KillSwitchOptions,
+  ): void {
+    if (!this.enabled) throw new Error('Tunnel control plane is not configured');
+    this.assertProviderId(provider.id);
+    if (!this.authorizedProviderIds.has(provider.id))
+      throw new Error(`Tunnel provider is not authorized by this control plane: ${provider.id}`);
+    this.assertProviderIdle(provider.id);
+    this.registry.unregister(provider.id);
+    this.registry.register(provider);
+    this.providerConfigurations.set(provider.id, configuration);
+    // The composition-time default belonged to the replaced provider; from here on this
+    // provider is served only by its own validated configuration.
+    if (this.primaryProviderId === provider.id) this.defaultConfiguration = undefined;
+    if (killSwitchOptions) {
+      assertKillSwitchOptions(killSwitchOptions);
+      this.killSwitchOptions.set(provider.id, killSwitchOptions);
+    } else this.killSwitchOptions.delete(provider.id);
+  }
+
+  /** Removes one authorized provider after proving it owns no managed or pending tunnel. */
+  unregisterProvider(providerId: string): void {
+    if (!this.enabled) throw new Error('Tunnel control plane is not configured');
+    this.assertProviderId(providerId);
+    if (!this.authorizedProviderIds.has(providerId)) return;
+    this.assertProviderIdle(providerId);
+    this.registry.unregister(providerId);
+    this.authorizedProviderIds.delete(providerId);
+    this.providerConfigurations.delete(providerId);
+    this.killSwitchOptions.delete(providerId);
+    // The composition-time default belonged to the removed provider: a remaining provider must
+    // carry its own validated configuration instead of inheriting a removed one's.
+    if (this.primaryProviderId === providerId) {
+      this.primaryProviderId = [...this.authorizedProviderIds][0];
+      this.defaultConfiguration = undefined;
+    }
+  }
+
+  private assertProviderId(providerId: string): void {
+    if (!/^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(providerId)) {
+      throw new Error('Tunnel provider id is invalid');
+    }
+  }
+
+  /**
+   * Whether this provider still owns a tunnel this plane tracks (managed, pending candidate, or
+   * the previous tunnel a pending switch protects). Read-only, so a composition can validate a
+   * whole lifecycle change before mutating anything.
+   */
+  ownsTunnel(providerId: string): boolean {
+    return [this.managedTunnelId, this.pendingProviderSwitch?.nextTunnelId, this.pendingProviderSwitch?.previousManagedTunnelId]
+      .filter((tunnelId): tunnelId is string => tunnelId !== undefined)
+      .some((tunnelId) => this.manager.getTunnel(tunnelId)?.providerId === providerId);
+  }
+
+  private assertProviderIdle(providerId: string): void {
+    // Every tunnel this plane still tracks: the managed one, a pending candidate, and the
+    // previous tunnel a pending switch still protects.
+    if (this.ownsTunnel(providerId))
+      throw new Error(
+        `Tunnel provider ${providerId} owns a managed or pending tunnel and cannot change`,
+      );
   }
 
   get configured(): boolean {
     return (
       this.enabled &&
-      this.configuration !== undefined &&
+      this.primaryProviderId !== undefined &&
+      (this.providerConfigurations.has(this.primaryProviderId) ||
+        this.defaultConfiguration !== undefined) &&
       this.authorizedProviderIds.size > 0 &&
       [...this.authorizedProviderIds].every((id) => this.registry.get(id) !== undefined) &&
-      // With an explicit primary, it must resolve (the historical single-provider rule).
-      (this.providerId === undefined || this.provider !== undefined)
+      // The primary must resolve (the historical single-provider rule).
+      this.registry.get(this.primaryProviderId) !== undefined
     );
   }
 
@@ -165,12 +311,16 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
       restoredActiveTunnelId: this.activeTunnelId,
     };
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
-    const providerId = request?.providerId ?? this.providerId ?? [...this.authorizedProviderIds][0];
+    const providerId =
+      request?.providerId ?? this.primaryProviderId ?? [...this.authorizedProviderIds][0];
     if (!providerId || !this.authorizedProviderIds.has(providerId))
       throw new Error('Requested tunnel provider is not authorized by this control plane');
     const provider = this.registry.get(providerId);
     if (!provider) throw new Error('Tunnel control plane is not configured');
-    const configuration = request?.configuration ?? this.providerConfigurations.get(providerId) ?? this.configuration;
+    const configuration =
+      request?.configuration ??
+      this.providerConfigurations.get(providerId) ??
+      this.defaultConfiguration;
     if (!configuration) throw new Error('No configuration is registered for the requested tunnel provider');
 
     const previousManagedTunnelId = this.managedTunnelId;
@@ -263,14 +413,19 @@ export class TunnelRegistryControlPlane implements CanonicalTunnelControlPlane {
   async adopt(configuration?: TunnelConfiguration): Promise<{ tunnelId: string }> {
     if (!this.configured) throw new Error('Tunnel control plane is not configured');
     if (this.managedTunnelId !== undefined) return { tunnelId: this.managedTunnelId };
-    const effectiveConfiguration = configuration ?? this.configuration!;
+    const effectiveConfiguration =
+      configuration ??
+      (this.primaryProviderId
+        ? this.providerConfigurations.get(this.primaryProviderId)
+        : undefined) ??
+      this.defaultConfiguration!;
     const gatewayId =
       typeof effectiveConfiguration.metadata?.gatewayId === 'string'
         ? effectiveConfiguration.metadata.gatewayId
         : undefined;
     const providerId =
       (gatewayId !== undefined ? this.providerIdForGateway?.(gatewayId) : undefined) ??
-      this.providerId!;
+      this.primaryProviderId!;
     if (!this.authorizedProviderIds.has(providerId))
       throw new Error('Tunnel control plane is not configured');
     const tunnel = await this.manager.configure(providerId, effectiveConfiguration);

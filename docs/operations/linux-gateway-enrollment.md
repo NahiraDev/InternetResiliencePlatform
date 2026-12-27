@@ -24,6 +24,27 @@ file is re-read on every gateway synchronize cycle:
   resumes when the file is valid again (after a daemon restart for a gateway
   revoked by the outage — revocation is intentionally sticky).
 
+Enrollment changes are applied to the running daemon; no restart is needed for
+any of the following:
+
+- a **new** entry becomes usable on the next gateway synchronize (its WireGuard
+  provider, validated configuration, kill-switch policy and route-discovery
+  provider are registered into the same canonical tunnel plane);
+- a **changed** entry (endpoint, port, peer key, credential reference, interface,
+  address, allowed destinations, keepalive) replaces its provider in place; there
+  is never more than one provider or route-discovery owner per gateway id;
+- a **removed** entry leaves no tunnel provider, configuration, kill-switch
+  policy, route-discovery provider or interface health monitor behind, so it can
+  no longer advertise routes or be connected;
+- an established gateway whose entry is removed, disabled, de-trusted or changed
+  is **released first** (route, tunnel, source, capacity, usage), and only then
+  are the host's providers reconciled. If that release cannot be proven complete,
+  the synchronize fails and **nothing** is reconciled — a provider that still
+  owns a tunnel is never replaced or removed.
+
+The reconciliation runs inside the gateway plane's single lock, so it is
+serialized with establishment, rollback and recovery.
+
 ```json
 {
   "schemaVersion": 1,
@@ -147,8 +168,13 @@ IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID=linux-host:<uplink-interface>
   and sign offers. IRP ships no default feed URL and trusts no publisher by
   default.
 - Evidence level: namespace tests with two real WireGuard peer namespaces
-  (`gateway-two-gateways.integration.test.ts`, required in CI). Physical
-  multi-gateway hardware/provider evidence is still open (#323/#463).
+  (`gateway-two-gateways.integration.test.ts`, required in CI). Dynamic
+  add/replace/remove without a daemon restart is covered by unit and composition
+  tests (`linux-gateway-enrollment.test.ts`,
+  `linux-gateway-composition.test.ts`, `gateway-enrollment-plane.test.ts`,
+  `tunnel-control-plane.test.ts`); the namespace test exercises one static
+  two-gateway enrollment. Physical multi-gateway hardware/provider evidence is
+  still open (#323/#463).
 
 ## Publisher trust bundle
 

@@ -235,6 +235,14 @@ export interface GatewayRegistrySelectionPlaneOptions {
    */
   enrolledGateways?: () => readonly EnrolledGatewayResolution[];
   /**
+   * Applies the current enrollment to the owners of the tunnel providers, their validated
+   * configurations and their route discovery (add, replace, remove). Called only after this
+   * plane released every establishment the change invalidated, so no provider is ever
+   * replaced or removed while it still owns a tunnel. Absent means the host has no separate
+   * provider lifecycle to reconcile.
+   */
+  reconcileEnrolled?: (resolutions: readonly EnrolledGatewayResolution[]) => void;
+  /**
    * The tunnel provider that establishes a given gateway's tunnel, when one provider
    * instance per gateway is registered. Unset means the tunnel plane's default provider.
    */
@@ -395,6 +403,12 @@ interface GatewayApplication {
   readonly routePlan?: RoutePlan;
   readonly underlayPlan?: RoutePlan;
   readonly previousSourceId: string | undefined;
+  /** The tunnel interface this establishment actually used. */
+  readonly interfaceName?: string;
+  /** The underlay source this establishment switched to, when it switched. */
+  readonly underlaySourceId?: string;
+  /** Endpoint, tunnel declaration and underlay this establishment was built from. */
+  readonly signature: string;
   readonly destination: RoutingDestination | undefined;
   readonly verifiedAt: string;
   /** Allocation ID for capacity tracking - unique per reservation */
@@ -432,6 +446,20 @@ export class GatewayEstablishmentError extends Error {
 }
 
 const LEFT_UPLINK = "the tunnel no longer leaves through the gateway's uplink";
+
+/**
+ * Everything one establishment derives from a gateway record. When any of it changes, the
+ * establishment was built from a declaration that no longer exists and must be released
+ * before the new one can be authorized.
+ */
+function gatewaySignature(gateway: GatewayMetadata): string {
+  return JSON.stringify({
+    endpoint: gateway.endpoint,
+    tunnel: gateway.tunnel ?? null,
+    providerId: gateway.providerId ?? null,
+    underlaySourceId: gateway.underlaySourceId ?? null,
+  });
+}
 
 const TRANSPORT_EVIDENCE: GatewayProbeEvidence = 'transport';
 
@@ -896,6 +924,11 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
   }
 
   async synchronize(): Promise<void> {
+    return this.withLock(() => this.synchronizeUnlocked());
+  }
+
+  /** Callers that already hold the plane lock use this; the public entry point serializes. */
+  private async synchronizeUnlocked(): Promise<void> {
     await this.connectivity.discoverResources();
     const sources = this.connectivity.getAvailableSources();
     for (const source of sources) {
@@ -954,7 +987,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       }
       this.establishTrust(gateway);
     }
-    this.synchronizeEnrolled();
+    await this.synchronizeEnrolled();
   }
 
   /**
@@ -964,7 +997,8 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
    * and a gateway whose underlay source is unavailable is disabled — none of them
    * can be selected while in that state.
    */
-  private synchronizeEnrolled(): void {
+  private async synchronizeEnrolled(): Promise<void> {
+    const enrolledConfigured = this.options.enrolledGateways !== undefined;
     const enrolled = this.options.enrolledGateways?.() ?? [];
     const sources = new Map(
       this.connectivity.getAvailableSources().map((source) => [source.sourceId, source]),
@@ -1064,6 +1098,58 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
       if (existing.lifecycle !== 'disabled') this.registry.transition(gatewayId, 'disabled');
     }
     for (const gatewayId of currentIds) this.enrolledGatewayIds.add(gatewayId);
+    if (!enrolledConfigured) return;
+    // An establishment that the new enrollment no longer authorizes must be gone before the
+    // host's providers may change; a provider that still owns a tunnel can be neither replaced
+    // nor removed.
+    await this.releaseUnenrolled(enrolled);
+    this.options.reconcileEnrolled?.(enrolled);
+  }
+
+  /**
+   * Releases every establishment the current enrollment no longer authorizes: the gateway left
+   * the list, its owner stopped sharing, operator trust was withdrawn, or its endpoint/tunnel
+   * declaration changed. Fails closed: when one cannot be released nothing else is reconciled.
+   */
+  private async releaseUnenrolled(
+    enrolled: readonly EnrolledGatewayResolution[],
+  ): Promise<void> {
+    const byId = new Map(enrolled.map((resolution) => [resolution.gatewayId, resolution]));
+    for (const gatewayId of [...this.applications.keys()]) {
+      const application = this.applications.get(gatewayId)!;
+      const resolution = byId.get(gatewayId);
+      const registered = this.registry.get(gatewayId);
+      const reason =
+        resolution === undefined
+          ? 'it is no longer enrolled'
+          : resolution.enabled === false
+            ? 'its owner stopped sharing'
+            : registered === undefined
+              ? 'it is no longer registered'
+              : registered.trust !== 'trusted'
+                ? `it is no longer trusted (trust: ${registered.trust})`
+                : application.signature !== gatewaySignature(registered)
+                  ? 'its endpoint or tunnel declaration changed'
+                  : undefined;
+      if (reason === undefined) continue;
+      this.lastTransition = {
+        gatewayId,
+        previousSourceId: application.previousSourceId,
+        ...(application.interfaceName ? { interfaceName: application.interfaceName } : {}),
+        ...(application.routePlan ? { routePlan: application.routePlan } : {}),
+        ...(application.underlayPlan ? { underlayPlan: application.underlayPlan } : {}),
+      };
+      const result = await this._rollback(gatewayId);
+      if (result.errors.length > 0) {
+        throw new Error(
+          `gateway ${gatewayId} changed (${reason}) and its established tunnel could not be ` +
+            `released: ${result.errors.map((error) => error.message).join('; ')}`,
+        );
+      }
+      if (this.selectedGatewayId === gatewayId) this.selectedGatewayId = undefined;
+      if (this.lastVerification?.gatewayId === gatewayId) this.lastVerification = undefined;
+      this.failedAt.delete(gatewayId);
+    }
   }
 
   /** Trust for an enrolled gateway: explicit allow-list or attestation, else pending. */
@@ -1823,6 +1909,9 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           routePlan,
           ...(underlayApplied ? { underlayPlan: underlayApplied } : {}),
           previousSourceId,
+          ...(interfaceName ? { interfaceName } : {}),
+          underlaySourceId,
+          signature: gatewaySignature(gateway),
           destination,
           verifiedAt: nowIso(),
           allocationId,
@@ -2232,7 +2321,11 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
     // establishment switched to the gateway's underlay source, which is the gateway
     // id itself in the legacy composition.
     const registered = this.registry.get(gatewayId);
-    const underlaySourceId = registered ? this.underlaySourceIdOf(registered) : gatewayId;
+    // What this establishment actually switched to, not what the registry says now: a record
+    // updated since must not move the restored source.
+    const underlaySourceId =
+      application.underlaySourceId ??
+      (registered ? this.underlaySourceIdOf(registered) : gatewayId);
     if (application.previousSourceId !== underlaySourceId) {
       try {
         if (application.previousSourceId !== undefined)
@@ -2311,7 +2404,9 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         this.lastTransition = {
           gatewayId,
           previousSourceId: application.previousSourceId,
-          ...(this.interfaceOf(gatewayId) ? { interfaceName: this.interfaceOf(gatewayId)! } : {}),
+          ...(application.interfaceName ?? this.interfaceOf(gatewayId)
+            ? { interfaceName: (application.interfaceName ?? this.interfaceOf(gatewayId))! }
+            : {}),
           ...(application.routePlan ? { routePlan: application.routePlan } : {}),
           ...(application.underlayPlan ? { underlayPlan: application.underlayPlan } : {}),
         };
@@ -2638,7 +2733,7 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
           : { outcome: 'reverted', gatewayId, reason: 'completed an interrupted operator revert' };
       }
       if (await gone()) return await revert('discarded-stale');
-      await this.synchronize();
+      await this.synchronizeUnlocked();
       const mismatch = this.configurationMismatch(record);
       if (mismatch) return await revert('reverted', mismatch);
       if (!options.adopt)
@@ -2658,12 +2753,16 @@ export class GatewayRegistrySelectionPlane implements CanonicalGatewaySelectionP
         this.options.fleetManager?.releaseCapacity(gatewayId, 1);
         throw error;
       }
+      const adopted = this.registry.get(gatewayId)!;
       this.applications.set(gatewayId, {
         gatewayId,
         tunnelId,
         ...(routePlan ? { routePlan } : {}),
         ...(underlayPlan ? { underlayPlan } : {}),
         previousSourceId,
+        ...(record.interfaceName ? { interfaceName: record.interfaceName } : {}),
+        underlaySourceId: this.underlaySourceIdOf(adopted),
+        signature: gatewaySignature(adopted),
         destination: this.options.destination,
         verifiedAt: record.updatedAt,
         allocationId: `${gatewayId}-recovered`,

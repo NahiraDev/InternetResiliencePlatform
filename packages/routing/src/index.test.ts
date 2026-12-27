@@ -75,6 +75,51 @@ describe('route normalization and destination matching', () => {
   });
 });
 
+describe('discovery provider lifecycle', () => {
+  const destination = parseDestination('8.8.8.8');
+  const provider = (id: string) => ({
+    id,
+    discoverRoutes: vi.fn(async () => []),
+  });
+
+  it('unregisters and replaces a discovery provider by id', async () => {
+    const engine = new RoutingEngine();
+    const gone = provider('gone');
+    const kept = provider('kept');
+    const replacement = provider('gone');
+    engine.registerProvider(gone);
+    engine.registerProvider(kept);
+
+    await engine.simulateRouting({ destination });
+    expect(gone.discoverRoutes).toHaveBeenCalledTimes(1);
+
+    expect(engine.unregisterProvider('missing')).toBe(false);
+    expect(engine.unregisterProvider('gone')).toBe(true);
+    await engine.simulateRouting({ destination });
+    expect(gone.discoverRoutes).toHaveBeenCalledTimes(1);
+    expect(kept.discoverRoutes).toHaveBeenCalledTimes(2);
+
+    engine.replaceProvider(replacement);
+    await engine.simulateRouting({ destination });
+    expect(replacement.discoverRoutes).toHaveBeenCalledTimes(1);
+    expect(gone.discoverRoutes).toHaveBeenCalledTimes(1);
+    expect(kept.discoverRoutes).toHaveBeenCalledTimes(3);
+  });
+
+  it('drops every provider sharing the id, so no stale instance survives', async () => {
+    const engine = new RoutingEngine();
+    const first = provider('shared');
+    const second = provider('shared');
+    engine.registerProvider(first);
+    engine.registerProvider(second);
+
+    expect(engine.unregisterProvider('shared')).toBe(true);
+    await engine.simulateRouting({ destination });
+    expect(first.discoverRoutes).not.toHaveBeenCalled();
+    expect(second.discoverRoutes).not.toHaveBeenCalled();
+  });
+});
+
 describe('routing engine decisions', () => {
   it('projects destination paths into a queryable graph with correlated failure domains', async () => {
     const engine = new RoutingEngine();

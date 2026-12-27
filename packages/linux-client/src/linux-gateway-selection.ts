@@ -261,6 +261,8 @@ export function createLinuxGatewaySelectionPlane(
       ? {
           enrolledGateways: enrolled.resolutions,
           tunnelProviderFor: enrolled.tunnelProviderFor,
+          // Called only after this plane released every establishment the change invalidated.
+          reconcileEnrolled: (resolutions) => enrolled.reconcile(resolutions),
         }
       : { endpointResolver: createLinuxGatewayEndpointResolver(configuration!) }),
     ...(options.capacityEvidenceFile

@@ -269,6 +269,113 @@ describe('GatewayRegistrySelectionPlane — enrolled gateways', () => {
     expect(plane.gateways()).toEqual([]);
   });
 
+  it('releases an established gateway that is delisted, then reconciles the host providers', async () => {
+    const events: string[] = [];
+    let current = [enrolled()];
+    const tunnelPlane = createTunnelPlane();
+    const { plane, registry } = setup({
+      enrolledGateways: () => current,
+      trustedGatewayIds: () => ['gw-fast'],
+      tunnelControlPlane: tunnelPlane,
+      reconcileEnrolled: (resolutions) =>
+        events.push(`reconcile:${resolutions.map((r) => r.gatewayId).join(',')}`),
+      probe: createProbe({ '198.51.100.10': 10 }),
+    });
+    await plane.synchronize();
+    await plane.apply('gw-fast');
+    events.push('applied');
+    expect(tunnelPlane.connect).toHaveBeenCalledTimes(1);
+    // The host providers are reconciled on every synchronize, and a reconcile that changes
+    // nothing is a no-op in the host.
+    expect(events).toEqual(['reconcile:gw-fast', 'applied']);
+
+    current = [];
+    await plane.synchronize();
+
+    // Released before the host providers change, never after.
+    expect(events).toEqual(['reconcile:gw-fast', 'applied', 'reconcile:']);
+    expect(tunnelPlane.rollback).toHaveBeenCalledTimes(1);
+    expect(registry.get('gw-fast')?.trust).toBe('revoked');
+    expect(registry.get('gw-fast')?.lifecycle).toBe('disabled');
+    const status = await plane.status();
+    expect(status.connectedGatewayId).toBeUndefined();
+    expect(status.gateways?.find((g) => g.gatewayId === 'gw-fast')?.connected).toBe(false);
+  });
+
+  it('releases an established gateway whose owner stopped sharing or whose trust was withdrawn', async () => {
+    for (const change of [
+      { enabled: false },
+      {},
+    ] as const) {
+      let current = [enrolled()];
+      let trusted = ['gw-fast'];
+      const tunnelPlane = createTunnelPlane();
+      const { plane } = setup({
+        enrolledGateways: () => current,
+        trustedGatewayIds: () => trusted,
+        tunnelControlPlane: tunnelPlane,
+        probe: createProbe({ '198.51.100.10': 10 }),
+      });
+      await plane.synchronize();
+      await plane.apply('gw-fast');
+
+      current = [enrolled(change)];
+      if (change.enabled === undefined) trusted = [];
+      await plane.synchronize();
+
+      expect(tunnelPlane.rollback).toHaveBeenCalledTimes(1);
+      const status = await plane.status();
+      expect(status.connectedGatewayId).toBeUndefined();
+      if (change.enabled === false) {
+        await expect(plane.apply('gw-fast')).rejects.toThrow(/not active/);
+      } else {
+        await expect(plane.apply('gw-fast')).rejects.toThrow(/not trusted/);
+      }
+    }
+  });
+
+  it('releases an established gateway whose tunnel declaration changed, then keeps it usable', async () => {
+    let current = [enrolled()];
+    const tunnelPlane = createTunnelPlane();
+    const { plane, registry } = setup({
+      enrolledGateways: () => current,
+      trustedGatewayIds: () => ['gw-fast'],
+      tunnelControlPlane: tunnelPlane,
+      probe: createProbe({ '198.51.100.10': 10 }),
+    });
+    await plane.synchronize();
+    await plane.apply('gw-fast');
+
+    current = [enrolled({ port: 51821, tunnel: { ...enrolled().tunnel!, interfaceName: 'irpwg9' } })];
+    await plane.synchronize();
+
+    expect(tunnelPlane.rollback).toHaveBeenCalledTimes(1);
+    expect(registry.get('gw-fast')?.tunnel?.interfaceName).toBe('irpwg9');
+    const status = await plane.status();
+    expect(status.connectedGatewayId).toBeUndefined();
+  });
+
+  it('fails closed and reconciles nothing when an invalidated establishment cannot be released', async () => {
+    let current = [enrolled()];
+    const tunnelPlane = createTunnelPlane();
+    tunnelPlane.rollback.mockResolvedValue(false);
+    const reconciled: string[] = [];
+    const { plane } = setup({
+      enrolledGateways: () => current,
+      trustedGatewayIds: () => ['gw-fast'],
+      tunnelControlPlane: tunnelPlane,
+      reconcileEnrolled: () => reconciled.push('reconcile'),
+      probe: createProbe({ '198.51.100.10': 10 }),
+    });
+    await plane.synchronize();
+    await plane.apply('gw-fast');
+    reconciled.length = 0;
+
+    current = [];
+    await expect(plane.synchronize()).rejects.toThrow(/could not be released/);
+    expect(reconciled).toEqual([]);
+  });
+
   it('selects between two enrolled gateways on one underlay and connects via its own provider', async () => {
     const slow = enrolled({
       gatewayId: 'gw-slow',
