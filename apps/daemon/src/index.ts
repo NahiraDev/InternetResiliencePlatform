@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Application, createAllBuiltinProviders, IntelligentDnsEngine } from '@irp/core';
@@ -46,6 +47,8 @@ import {
   classifyFailure,
   withOperationTimeout,
   RuntimeScheduler,
+  acquireStateDirectoryLock,
+  type StateDirectoryLockHandle,
   FileDecisionStore,
   FileIncidentStore,
   PostgresDecisionStore,
@@ -128,6 +131,21 @@ export class RuntimeDaemonHost {
   lifecycle: 'created' | 'initialized' | 'ready' | 'running' | 'stopping' | 'stopped' = 'created';
   /** Durable state root; undefined only for hermetic test runs that named no directory. */
   readonly stateDirectory = resolveStateDirectory(process.env);
+  /**
+   * Single-writer guard for the state directory (issue #734, gate G3). The durable JSON-lines
+   * stores compact from their in-memory maps, so a second process sharing this directory would
+   * silently drop this daemon's rows on its next rewrite. Taking the lock in a field initializer
+   * — before the audit log, decision store, incident store, capacity stores and rollback journals
+   * below — makes the one-writer precondition explicit: a second daemon fails closed here, naming
+   * the live holder, before any durable store can open. The directory is created first so a fresh
+   * host works; a lock left by a crashed process is reclaimed on the next start once its holder is
+   * provably dead.
+   */
+  private readonly stateLock: StateDirectoryLockHandle | undefined = (() => {
+    if (!this.stateDirectory) return undefined;
+    mkdirSync(this.stateDirectory, { recursive: true, mode: 0o700 });
+    return acquireStateDirectoryLock(this.stateDirectory);
+  })();
   /**
    * Durable capacity audit sink (issue #463 gate G10). The runtime event sink retains events
    * only in a bounded in-memory buffer for the life of the process; this persists the same
@@ -1671,6 +1689,9 @@ export class RuntimeDaemonHost {
     await this.plugins.stop();
     this.decisionStore?.close?.();
     this.incidentStore?.close?.();
+    // Release the single-writer lock only after every durable writer is closed, so a restarted
+    // daemon cannot open the directory while this process still holds it.
+    this.stateLock?.release();
     this.lifecycle = 'stopped';
   }
   /**
