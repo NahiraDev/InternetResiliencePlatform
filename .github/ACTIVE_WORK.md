@@ -1,10 +1,10 @@
 # Active Work
 
-## Live repository status — 2026-12-26
+## Live repository status — 2026-12-27
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
-- **Current main:** `a95907857763473222cba392231cfe49f07660fa`
-- **Open PRs before this implementation slice:** none.
+- **Current main:** `40c72efcf9f22b6a35c5e325e389e0716fd525fc` (PR #740 merge)
+- **Open PRs:** none.
 - **Product status:** prerelease / developer-preview; not production-certified.
 - **Primary release objective:** complete the full Linux single-device experience first. The user installs IRP, grants required OS authorization, uses ordinary Wi-Fi/Ethernet, and IRP safely discovers, measures, chooses, verifies and recovers available paths without manual DNS/route/tunnel/proxy setup.
 - **Architecture invariant:** `@irp/resilience-runtime` remains the only production orchestration/mutation authority. Retain Direct Mode, routing, DNS, tunnels, gateways, capacity acquisition, multi-uplink, intelligence, security, policy, transactions, verification, failover, recovery, telemetry, simulation and learning. Do not delete capabilities or add a competing controller.
@@ -14,29 +14,26 @@
 
 - [#730 — Linux-first Release Readiness](https://github.com/NahiraDev/InternetResiliencePlatform/issues/730): parent release tracker.
 - [#731 — exact-SHA CI, Debian package, physical Linux acceptance and artifacts](https://github.com/NahiraDev/InternetResiliencePlatform/issues/731): P0 release gate.
-- [#732 — destination-bound DNS and resolver recovery](https://github.com/NahiraDev/InternetResiliencePlatform/issues/732): current narrow implementation slice.
+- [#732 — destination-bound DNS and resolver recovery](https://github.com/NahiraDev/InternetResiliencePlatform/issues/732): fail-closed candidate DNS (no global Node fallback) merged via PR #736; remaining: TTL/negative semantics, bootstrap trust policy, namespace/physical evidence.
 - [#733 — managed community transport fallback](https://github.com/NahiraDev/InternetResiliencePlatform/issues/733): Tor/Snowflake remains incomplete and opt-in.
 - [#734 — real capacity bootstrap, provisioning, egress verification and security](https://github.com/NahiraDev/InternetResiliencePlatform/issues/734): requires a real authorized source and independent egress evidence.
-- [#735 — hosted API/PostgreSQL](https://github.com/NahiraDev/InternetResiliencePlatform/issues/735): deferred; not a gate for standalone Linux daemon release.
+- [#735 — hosted API/PostgreSQL](https://github.com/NahiraDev/InternetResiliencePlatform/issues/735): deferred; not a gate for standalone Linux daemon release. Recent documentation updates on main.
 
-## Exact-main CI — SHA `a95907857763473222cba392231cfe49f07660fa`
+## Exact-main CI — SHA `40c72efcf9f22b6a35c5e325e389e0716fd525fc`
 
-Last checked 2026-12-26:
-- System Assurance, Runtime Lab and Code Quality: success.
-- Linux Daemon Package on exact main SHA: success — `.deb` build, clean Debian 13 systemd install and packaged namespace soak all passed. Physical-host acceptance remains separate.
-- Main CI: pending at last poll; run [51853693543](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51853693543).
-- Docker Publish on predecessor SHA stopped at the stale commit ancestry guard (`0f816251...` not an ancestor of main); Trivy had zero findings before the guard. Do not bypass or publish stale SHA.
+Last checked 2026-12-27:
+- System Assurance, Runtime Lab, Code Quality, Linux Daemon Package, and Main CI: SUCCESS.
+- Linux Daemon Package: .deb build, clean Debian 13 systemd install and packaged namespace soak passed. Physical-host acceptance remains separate.
+- Docker Publish: retry only against exact current main after ancestry guard.
 
 ## Current implementation ownership
 
-**Branch:** `fix/issue-730-candidate-dns-fail-closed`  
-**Base:** `a95907857763473222cba392231cfe49f07660fa`  
-**Current slice:** candidate DNS fails closed instead of borrowing process-wide Node DNS after the bound `resolvectl` and DoH paths fail. DoH uses the configured curl binary, binds to the candidate interface, pins resolver hostnames to documented anycast bootstrap IPs using `--resolve`, and clears upper/lower-case proxy environment variables (`NO_PROXY=*`, `HTTPS_PROXY/ALL_PROXY` and HTTP variants empty). Before public DoH, the probe reads exact per-link DNS search/routing domains, blocks matching split-DNS suffixes, treats route-only `~.` as a catch-all and fails closed if scope cannot be verified. Tests cover no global DNS fallback, bootstrap/failover mappings, DoH proxy isolation, candidate interface binding, custom curl binary, arbitrary split DNS, root route-only scope, scope-inspection failure and SNI fixture. In-flight lookups are coalesced; actual response TTL propagation and authenticated/rotatable bootstrap policy remain open. Exact-head CI is required; local tests have not been run in this session.
+No active implementation branch. Next concrete slice for #732 is per-answer DNS TTL propagation and negative-answer handling in the candidate-bound probe (packages/linux-client/src/linux-https-destination-probe.ts), without inventing TTLs or falling back to process-global resolution.
 
 ## Remaining priority order
 
-1. **#731 — release CI and Debian package:** wait for exact-main workflow completion; resolve real failures, finish namespace package soak, investigate Docker Publish predecessor failure, then run all repository/package validation and produce reproducible artifact/checksum. Physical-host acceptance and long soak are separate gates.
-2. **#732 — DNS:** complete DoH/bootstrap trust and endpoint policy, A/AAAA and actual DNS TTL semantics, negative cache, coalescing/cancellation, split-DNS protection, DNS→HTTPS verification/recovery, namespace and physical evidence. The current patch only closes the global-resolver fallback misclassification.
+1. **#731 — release CI and Debian package:** exact-main CI is green; produce/verify reproducible artifact/checksum if not already attached; physical-host acceptance and long soak remain separate gates.
+2. **#732 — DNS:** complete DoH/bootstrap trust and endpoint policy, A/AAAA and actual DNS TTL semantics, negative cache, coalescing/cancellation, split-DNS protection, DNS→HTTPS verification/recovery, namespace and physical evidence. The global-resolver fallback is closed on main.
 3. **#733 — managed transport:** integrate the TorProvider behind the existing runtime/tunnel/routing owners, review Snowflake invocation/config, systemd/package dependencies, supervisor lifecycle, remote DNS/TLS and privacy; preserve TCP-only scope. Do not silently enable system-wide Tor or claim UDP/QUIC.
 4. **#734 — real capacity:** implement signed bootstrap/trust lifecycle and connect a real authorized provider/partner/consenting community source; verify live single-process file-backed allocation/entitlement/session durability and restart recovery (already implemented through strict fsynced JSONL stores), add multi-process locking/atomicity only if required by the device topology, and complete canonical transaction, real egress/throughput and security/terms evidence. No mock source or synthetic byte counters count.
 5. **#731 — physical Linux acceptance:** clean supported Debian/Linux host install, route-manager permissions, reboot/crash/interrupted-transaction recovery, sustained host soak, multi-uplink test when available. Do not run destructive tests on the owner's daily-use device.
