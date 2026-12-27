@@ -9,6 +9,8 @@ Before coding, read `PROJECT_STATE.md`, `ROADMAP.md`, the active phase document,
 
 Work on exactly one phase objective at a time. Identify the existing canonical owner before adding code. Do not create duplicate abstractions for gateway, tunnel, routing, resilience or policy behavior.
 
+Re-check the claimed gap against current `main` before implementing. For capacity acquisition, the authenticated gateway-feed signature/trust-bundle and durable file-backed allocation/entitlement/provisioning/audit primitives already exist; extend them instead of duplicating them. When acceptance depends on external operational evidence — a real authorized provider/partner/consenting-community source, independent provider-backed external egress/throughput measurement or physical-host validation — report the concrete blocker and keep the issue open. Do not substitute mocks, synthetic byte counters or duplicate code for that evidence, and do not treat a merged PR as capacity completion.
+
 For every behavior change:
 
 - preserve existing public contracts unless a breaking change is explicitly required;
