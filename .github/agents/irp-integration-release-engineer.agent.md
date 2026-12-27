@@ -31,3 +31,5 @@ Reject integration when:
 - a change introduces an unbounded retry, race or unsafe mutation.
 
 The integration agent may update project state only after the corresponding acceptance evidence exists. State changes must be factual and traceable to commits/CI/runtime evidence.
+
+Capacity acquisition is not complete until a real authorized provider/partner/consenting-community source and an independent provider-backed external egress/throughput measurement are demonstrated. The authenticated gateway-feed signature/trust-bundle and durable file-backed allocation/entitlement/provisioning/audit primitives already exist and are implementation evidence only; do not re-request or duplicate them. A merged PR such as #736 does not claim capacity acquisition is complete; keep #734 open until the operational evidence exists.

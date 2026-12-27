@@ -316,6 +316,135 @@ describe('TunnelRegistryControlPlane', () => {
     expect(plane.providerIdForTunnel('tun-a')).toBeUndefined();
     await expect(plane.verify('tun-b')).resolves.toBe(true);
   });
+  it('adds, replaces and removes authorized providers without a second manager', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      configuration: config,
+    });
+
+    const secondary = new HealthyProviderB();
+    plane.registerProvider(secondary, { ...config, endpoint: { ...endpoint, port: 9250 } });
+    const replacedB = new HealthyProviderB();
+    plane.replaceProvider(replacedB, { ...config, endpoint: { ...endpoint, port: 9251 } });
+    const connection = await plane.connect({ providerId: 'provider-b' });
+    expect(connection.providerId).toBe('provider-b');
+    // The replaced instance is gone: the connection was created by the new one.
+    expect(replacedB.createdConfigurations).toHaveLength(1);
+    expect(secondary.createdConfigurations).toHaveLength(0);
+    await plane.commit();
+
+    // A provider is removed only once it owns nothing; the tunnel is released first.
+    await expect(plane.rollback()).resolves.toBe(true);
+    plane.unregisterProvider('provider-b');
+    await expect(plane.connect({ providerId: 'provider-b' })).rejects.toThrow(/not authorized/);
+    // The primary is untouched, so the plane is still usable.
+    expect(plane.configured).toBe(true);
+  });
+
+  it('refuses to replace or remove a provider that owns the managed tunnel', async () => {
+    const plane = buildPlane();
+    await plane.connect();
+    expect(() => plane.replaceProvider(new HealthyProvider(), config)).toThrow(/cannot change/);
+    expect(() => plane.unregisterProvider('provider-a')).toThrow(/cannot change/);
+    // The managed tunnel survives the refusal.
+    await expect(plane.verify('tun-a')).resolves.toBe(true);
+    await plane.rollback();
+    plane.unregisterProvider('provider-a');
+    expect(plane.configured).toBe(false);
+  });
+
+  it('refuses to remove the previous provider a pending switch still protects', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      configuration: config,
+    });
+    plane.registerProvider(new HealthyProviderB(), config);
+    await plane.connect();
+    await plane.connect({ providerId: 'provider-b' });
+
+    // The candidate is the managed tunnel and the previous tunnel is still protected until
+    // commit, so neither provider may change.
+    expect(() => plane.unregisterProvider('provider-a')).toThrow(/cannot change/);
+    expect(() => plane.unregisterProvider('provider-b')).toThrow(/cannot change/);
+    await plane.commit();
+    expect(plane.providerIdForTunnel('tun-a')).toBeUndefined();
+    plane.unregisterProvider('provider-a');
+    await expect(plane.verify('tun-b')).resolves.toBe(true);
+  });
+
+  it('never lets a remaining provider inherit a removed provider configuration', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    registry.register(new HealthyProviderB());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-b'],
+      // Only the primary has a configuration; provider-b has none of its own.
+      configuration: config,
+    });
+    plane.unregisterProvider('provider-a');
+
+    expect(plane.configured).toBe(false);
+    await expect(plane.connect()).rejects.toThrow(/not configured/);
+    await expect(plane.connect({ providerId: 'provider-b' })).rejects.toThrow(/not configured/);
+    // The plane becomes usable again only when the remaining provider is given its own
+    // validated configuration through the canonical registration path.
+    plane.replaceProvider(new HealthyProviderB(), { ...config, endpoint: { ...endpoint, port: 9250 } });
+    expect(plane.configured).toBe(true);
+    await expect(plane.connect({ providerId: 'provider-b' })).resolves.toMatchObject({
+      providerId: 'provider-b',
+    });
+  });
+
+  it('refuses an invalid provider id and an unauthorized replacement', () => {
+    const plane = buildPlane();
+    expect(() => plane.registerProvider(new HealthyProvider(), config)).toThrow(/already registered/);
+    expect(() => plane.replaceProvider(new HealthyProviderB(), config)).toThrow(/not authorized/);
+  });
+
+  it('keeps the kill-switch policy of the provider that owns the tunnel', async () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    registry.register(new HealthyProviderB());
+    const plane = new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: 'provider-a',
+      providerIds: ['provider-a', 'provider-b'],
+      providerConfigurations: new Map([
+        ['provider-a', config],
+        ['provider-b', { ...config, endpoint: { ...endpoint, port: 9250 } }],
+      ]),
+      providerKillSwitchOptions: new Map([
+        ['provider-a', { tunnelInterface: 'wg-a', allowedUdpPorts: [51820] }],
+        ['provider-b', { tunnelInterface: 'wg-b', allowedUdpPorts: [51821] }],
+      ]),
+    });
+    await plane.connect({ providerId: 'provider-b' });
+    await plane.commit();
+    expect(plane.providerIdForTunnel('tun-b')).toBe('provider-b');
+  });
+
+  it('rejects an invalid kill-switch policy at composition instead of at the firewall', () => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(new HealthyProvider());
+    expect(
+      () =>
+        new TunnelRegistryControlPlane(registry, {
+          enabled: true,
+          providerId: 'provider-a',
+          configuration: config,
+          killSwitchOptions: { tunnelInterface: 'invalid interface name that is too long' },
+        }),
+    ).toThrow(/tunnel interface name is invalid/);
+  });
+
   it('refuses duplicate provider registration instead of silently replacing the registry owner', () => {
     const plane = buildPlane();
     expect(() => plane.registerProvider(new HealthyProvider(), config)).toThrow(/already registered/);

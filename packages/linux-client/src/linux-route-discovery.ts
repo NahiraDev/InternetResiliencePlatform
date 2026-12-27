@@ -160,7 +160,13 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
           options: { timeoutMs: number },
         ): Promise<{ stdout: string; stderr: string; exitCode: number }>;
       };
-      readonly interfaceMonitors?: readonly LinuxRouteInterfaceMonitor[];
+      /**
+       * Managed-interface health sources. A function is re-read on every discovery, so a host
+       * whose tunnel interfaces come and go with enrollment never keeps a stale monitor.
+       */
+      readonly interfaceMonitors?:
+        | readonly LinuxRouteInterfaceMonitor[]
+        | (() => readonly LinuxRouteInterfaceMonitor[]);
       /**
        * Drops discovered routes another provider reports instead, so one default route is never
        * offered twice under two identities.
@@ -215,7 +221,11 @@ export class LinuxRouteDiscoveryProvider implements RouteDiscoveryProvider {
         .map((entry) => ipRouteToDiscovered(entry as IpRouteJson))
         .filter((route) => !exclude?.(route));
       return await Promise.all(routes.map(async (route) => {
-        const monitor = this.options.interfaceMonitors?.find(
+        const monitors =
+          typeof this.options.interfaceMonitors === 'function'
+            ? this.options.interfaceMonitors()
+            : this.options.interfaceMonitors;
+        const monitor = monitors?.find(
           (candidate) => candidate.interfaceName === route.interfaceName,
         );
         if (!monitor) return route;

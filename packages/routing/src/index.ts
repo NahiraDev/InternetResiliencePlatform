@@ -753,6 +753,25 @@ export class RoutingEngine {
   registerProvider(provider: RouteDiscoveryProvider): void {
     this.providers.push(provider);
   }
+  /**
+   * Removes every discovery/verification provider registered under `providerId`.
+   * This is lifecycle plumbing only: it never selects, applies or removes a route.
+   */
+  unregisterProvider(providerId: string): boolean {
+    const remaining = this.providers.filter((provider) => provider.id !== providerId);
+    if (remaining.length === this.providers.length) return false;
+    this.providers.splice(0, this.providers.length, ...remaining);
+    return true;
+  }
+  /** Replaces one provider identity without leaving the previous instance registered. */
+  replaceProvider(provider: RouteDiscoveryProvider): void {
+    this.unregisterProvider(provider.id);
+    this.providers.push(provider);
+  }
+  /** The ids of the discovery/verification providers currently registered, in order. */
+  registeredProviderIds(): readonly string[] {
+    return this.providers.map((provider) => provider.id);
+  }
   registerPolicy(policy: RoutingPolicyProvider): void {
     this.policies.push(policy);
   }

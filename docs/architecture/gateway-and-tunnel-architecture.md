@@ -153,7 +153,20 @@ the plane connects the selected gateway through its own provider and keeps the
 physical underlay as the active connectivity source. The enrollment file is
 re-read on every synchronize: removal revokes the gateway, `trusted: false`
 de-trusts it, `enabled: false` (owner stop-sharing) disables it, and an
-unreadable file fails closed with the error surfaced in status. This is the
+unreadable file fails closed with the error surfaced in status.
+
+The enrollment is reconciled into the running daemon rather than a startup
+snapshot: the same canonical `TunnelRegistryControlPlane` gains, replaces and
+loses authorized providers (with their validated configurations and kill-switch
+policies) and the canonical `RoutingEngine` gains and loses the matching
+route-discovery providers, while the kernel route reader asks for the current
+interface monitors on every discovery. No second tunnel manager, provider
+registry, route-discovery owner or interface-monitor list is created. The
+ordering is fixed: the gateway plane first releases every establishment the new
+enrollment no longer authorizes (delisted, owner stop-sharing, trust withdrawn,
+or declaration changed), and only then reconciles the host providers; when a
+release cannot be proven complete the synchronize fails and nothing is
+reconciled. This is the
 transport-provider extension point for Layer C: a future transport implements
 the same `TunnelProvider` contract and registers as another authorized provider
 instance; no second transport binary is integrated yet (AmneziaWG/Hysteria2 are
@@ -208,6 +221,7 @@ Stopping the **daemon** keeps a committed gateway. Stopping the **Linux client**
 | Local failover of the host IPv6 default route between existing uplinks (no tunnel; `IRP_UPLINK_FAILOVER_IPV6_*`) | Implemented and wired to the same runtime path; unit/wiring tests only, no namespace or physical-hardware evidence yet; optional failback via `IRP_UPLINK_FAILBACK_IPV6_*`; see `docs/operations/linux-uplink-failover.md` |
 | Operator inspect / revert / resume of a committed gateway (`irp gateway status                                   | revert                                                                                                                                                                                                                     | resume`, daemon control API) | Operational in network namespaces |
 | Enrolled multiple gateway servers (enrollment file, per-gateway WireGuard providers, revocation on removal)      | Operational in network namespaces (required CI: `gateway-two-gateways.integration.test.ts`); not physical hardware                                                                                                         |
+| Dynamic enrollment add / replace / remove / delist / disable / de-trust without a daemon restart                  | Unit and composition tested (provider, configuration, kill-switch policy, route discovery and interface monitors follow the enrollment; invalidated establishments are released first); no namespace or physical-hardware evidence for the dynamic path yet |
 | Full-tunnel routing                                                                                              | Not implemented                                                                                                                                                                                                            |
 
 In gateway mode only the tunnel moves between uplinks. The host's default route is not changed, and nothing is done until the destination is unreachable without the tunnel. Uplink failover is a separate, mutually exclusive mode that does change the default route.
