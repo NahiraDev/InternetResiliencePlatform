@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseDestination, RoutingEngine } from '@irp/routing';
-import { TorProvider, type TorProviderOptions } from '@irp/tunnel';
-import { LinuxTorFallback } from './linux-tor-fallback.js';
+import { TunnelRegistryControlPlane } from '@irp/resilience-runtime';
+import { TorProvider, TunnelProviderRegistry, type TorProviderOptions } from '@irp/tunnel';
+import { LinuxTorFallback, torTunnelConfiguration } from './linux-tor-fallback.js';
 import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
 
 const installed = (() => {
@@ -55,14 +56,41 @@ describe.skipIf(!installed)('tor fallback with real binaries and an unreachable 
       ...options,
     });
 
+  const canonicalPlane = (tor: TorProvider) => {
+    const registry = new TunnelProviderRegistry();
+    registry.register(tor);
+    return new TunnelRegistryControlPlane(registry, {
+      enabled: true,
+      providerId: tor.id,
+      configuration: torTunnelConfiguration(39251),
+    });
+  };
+
+  it('requires a configured canonical tunnel plane and does not create a fallback authority', () => {
+    const tor = provider();
+    const registry = new TunnelProviderRegistry();
+    registry.register(tor);
+    const disabled = new TunnelRegistryControlPlane(registry, { enabled: false, providerId: tor.id,
+      configuration: torTunnelConfiguration(39251) });
+    expect(() => new LinuxTorFallback({
+      socksPort: 39251,
+      dataDirectoryRoot: root,
+      provider: tor,
+      controlPlane: disabled,
+    })).toThrow(/enabled canonical tunnel control plane/);
+  });
+
   it('retries with growing delay, offers no path, and cleans up', async () => {
     const statuses: Array<Record<string, unknown>> = [];
     const routing = new RoutingEngine();
+    const tor = provider({ startupTimeoutMs: 1500 });
+    const controlPlane = canonicalPlane(tor);
     const fallback = new LinuxTorFallback({
       socksPort: 39251,
       dataDirectoryRoot: root,
+      controlPlane,
       routing,
-      provider: provider({ startupTimeoutMs: 1500 }),
+      provider: tor,
       retryDelayMs: 100,
       onStatus: (_status, detail) => statuses.push(detail),
     });
@@ -78,10 +106,12 @@ describe.skipIf(!installed)('tor fallback with real binaries and an unreachable 
   }, 30_000);
 
   it('stops promptly in the middle of a bootstrap', async () => {
+    const tor = provider({ startupTimeoutMs: 120_000 });
     const fallback = new LinuxTorFallback({
       socksPort: 39251,
       dataDirectoryRoot: root,
-      provider: provider({ startupTimeoutMs: 120_000 }),
+      provider: tor,
+      controlPlane: canonicalPlane(tor),
     });
     fallback.start();
     await vi.waitFor(() => expect(readdirSync(root).length).toBe(1), { timeout: 10_000 });

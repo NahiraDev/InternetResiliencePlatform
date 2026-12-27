@@ -3,9 +3,9 @@
  * Linux daemon now composes Tor into the shared canonical tunnel control plane and does not
  * instantiate this supervisor. No route, DNS or system proxy setting is changed.
  */
-import { TunnelRegistryControlPlane } from '@irp/resilience-runtime';
+import type { CanonicalTunnelControlPlane } from '@irp/resilience-runtime';
 import type { RoutingEngine } from '@irp/routing';
-import { TorProvider, TunnelProviderRegistry, type TunnelConfiguration } from '@irp/tunnel';
+import { TorProvider, type TunnelConfiguration } from '@irp/tunnel';
 import { LinuxTorRouteProvider } from './linux-tor-route-provider.js';
 
 export const DEFAULT_TOR_FALLBACK_SOCKS_PORT = 9250;
@@ -13,10 +13,12 @@ export const DEFAULT_TOR_FALLBACK_SOCKS_PORT = 9250;
 export interface LinuxTorFallbackOptions {
   readonly socksPort: number;
   readonly dataDirectoryRoot: string;
+  /** Existing canonical tunnel plane. This supervisor never creates a tunnel authority. */
+  readonly controlPlane: CanonicalTunnelControlPlane;
   readonly routing?: RoutingEngine;
   readonly onStatus?: (status: 'ready' | 'retrying', detail: Record<string, unknown>) => void;
-  /** Test seam. */
-  readonly provider?: TorProvider;
+  /** Provider already registered in `controlPlane` by the canonical composition. */
+  readonly provider: TorProvider;
   readonly retryDelayMs?: number;
   readonly maxRetryDelayMs?: number;
   readonly monitorIntervalMs?: number;
@@ -24,7 +26,7 @@ export interface LinuxTorFallbackOptions {
 
 export class LinuxTorFallback {
   private readonly provider: TorProvider;
-  private readonly controlPlane: TunnelRegistryControlPlane;
+  private readonly controlPlane: CanonicalTunnelControlPlane;
   private tunnelId: string | undefined;
   private timer: NodeJS.Timeout | undefined;
   private inFlight: Promise<void> | undefined;
@@ -33,19 +35,14 @@ export class LinuxTorFallback {
   private stopped = false;
 
   constructor(private readonly options: LinuxTorFallbackOptions) {
-    this.provider =
-      options.provider ??
-      new TorProvider({
-        socksPort: options.socksPort,
-        dataDirectoryRoot: options.dataDirectoryRoot,
-      });
-    const registry = new TunnelProviderRegistry();
-    registry.register(this.provider);
-    this.controlPlane = new TunnelRegistryControlPlane(registry, {
-      enabled: true,
-      providerId: this.provider.id,
-      configuration: torTunnelConfiguration(options.socksPort),
-    });
+    if (!options.controlPlane.configured) {
+      throw new Error('managed Tor requires an enabled canonical tunnel control plane');
+    }
+    this.provider = options.provider;
+    this.controlPlane = options.controlPlane;
+    if (this.controlPlane.managedTunnel) {
+      throw new Error('managed Tor fallback requires an idle canonical tunnel control plane');
+    }
     options.routing?.registerProvider(
       new LinuxTorRouteProvider(this.provider, () => this.tunnelId),
     );
