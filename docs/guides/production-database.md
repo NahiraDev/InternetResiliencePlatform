@@ -664,3 +664,25 @@ after recovery.
 
 Migrations were applied with `psql` in that run because the Prisma schema engine could not be
 downloaded. CI applies them with `prisma migrate deploy`.
+
+## Hosted state check (issue #735, 2026-12-27, read-only)
+
+Observed through the Supabase and Vercel connectors. Nothing was changed and no secret value was read.
+
+**Supabase `irp-production`** (eu-central-1, PostgreSQL 17.12, healthy):
+
+- All 12 migrations in `_prisma_migrations` are finished and none rolled back, through `20261222000000_device_policies`. `DeviceCommand`, `DeviceTelemetry` and `DevicePolicy` exist. Row-level security is enabled on every public table.
+- `SubscriptionPlan` has 2 rows. Every other table is empty, so there is no production traffic yet.
+- `irp_runtime` exists: not superuser, no CREATEROLE, no CREATEDB, no BYPASSRLS, no REPLICATION.
+- `irp_migrator` does not exist, so migrations were applied by the `postgres` role. The separate migration credential is not in place.
+- Server `ssl` is on. `max_connections` is 60 with 14 sessions open at the time of the check.
+- The only security advisory is informational: `_prisma_migrations` has RLS enabled and no policies.
+- No staging project exists.
+
+**Vercel `internet-resilience-platform-api` (Production):**
+
+- Variables present (names only): `DATABASE_URL`, `DATABASE_CA_CERT`, `IRP_DB_POOL_MAX`, `IRP_EMAIL_WEBHOOK_URL`, `IRP_PUBLIC_BASE_URL`, `JWT_SECRET`, `REMOTE_CLIENT_CREDENTIAL_KEY`, `REMOTE_CLIENT_REFRESH_KEY`.
+- The latest production deployment is READY from `main` at `522189f2`.
+- Not verified: the host, port and role inside `DATABASE_URL` (needs decryption), and `/api/v1/ready` (not reachable from the check environment).
+
+**Still open on #735:** create `irp_migrator` and move migrations to it, staging database, backup and retention settings, restore rehearsal on the real provider, readiness 200 and degraded checks against the deployment, load test and alerts. #735 stays open.
