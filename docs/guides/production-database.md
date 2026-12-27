@@ -686,3 +686,15 @@ Observed through the Supabase and Vercel connectors. Nothing was changed and no 
 - Not verified: the host, port and role inside `DATABASE_URL` (needs decryption), and `/api/v1/ready` (not reachable from the check environment).
 
 **Still open on #735:** create `irp_migrator` and move migrations to it, staging database, backup and retention settings, restore rehearsal on the real provider, readiness 200 and degraded checks against the deployment, load test and alerts. #735 stays open.
+
+## Live readiness check (issue #735, 2026-12-27, read-only)
+
+Observed live against `https://internet-resilience-platform-api.vercel.app`. Nothing was changed and no secret value was read or printed.
+
+- `GET /api/v1/ready` → **503** `{"state":"degraded","checks":{"api":"healthy","database":"degraded"}}`. `GET /api/v1/health` and `GET /api/v1/live` → 200 (api/process healthy; only the database degraded).
+- `GET /api/v1/metrics` → `irp_dependency_ready{dependency="postgresql"} 0`; 22 readiness failures recorded, all with `category="authentication"`; failure latency ~1.3 s average per probe (sum 28.5 s over 22 failures); `irp_dependency_pool_max{dependency="postgresql"} 3` with pool total 0 / waiting 0 at scrape time. No failure carries a URL, host, user, password or CA text.
+- Bounded load test (`scripts/ops/db-connection-load-test.mjs`): 8 concurrent workers x 48 requests against `/api/v1/ready` → all 48 **503**, latency p50 1.6 s / p95 3.8 s / max 3.9 s (budget 15 s, none hung), pool reported max 3, per-instance total peak 3, waiting peak 1, server-side peak 0 (no observer URL available). Output: `{"check":"connection_load_test","status":"fail",...,"problems":["no request succeeded"]}` — every request failed because the database is unreachable, which is the expected bounded behaviour while the database is down.
+
+Interpretation: the deployment is not healthy. The readiness path degrades correctly (503 + `irp_dependency_ready` 0 + the failure counter), but for an **authentication** failure, not for an outage: the `DATABASE_URL` credentials in the Vercel Production environment do not authenticate against `irp-production` (wrong password/role/host in the URL, or the role password was rotated since the URL was set). The exact value is not known here and is not read or printed; the Vercel CLI in this environment answers `Not authorized` and the Vercel/Supabase MCP connectors are not connected, so the fix is owner-gated.
+
+**Owner action needed:** re-check `DATABASE_URL` in the hosting provider's secret-management UI (transaction-pooler host, port 6543, `irp_runtime.<project-ref>` user, `sslmode=verify-full`, no `sslrootcert`) or rotate the `irp_runtime` password to match, then re-run this check: `/api/v1/ready` must return 200 `database: healthy`, and the degraded path must return 503 while the database is stopped or credentials are wrong. Until that is done, issue #735 stays open.
