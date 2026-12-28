@@ -79,6 +79,7 @@ const provisioning: GatewayProvisioningMetadata = {
 
 const createHarness = (options: {
   readonly ids?: readonly string[];
+  readonly authorizedGatewayIds?: readonly string[] | (() => readonly string[]);
   readonly verifier?: SharedInfrastructureEgressVerifier;
   readonly profiles?: Readonly<Record<string, Partial<NonNullable<GatewayMetadata['serviceCapacity']>>>>;
 } = {}) => {
@@ -109,7 +110,7 @@ const createHarness = (options: {
 
   const adapter = new SharedInfrastructureAdapter({
     adapterId: 'test-shared-infrastructure',
-    authorizedGatewayIds: ids,
+    authorizedGatewayIds: options.authorizedGatewayIds ?? ids,
     registry,
     fleetManager,
     verifyEgress: verifier,
@@ -373,6 +374,69 @@ describe('SharedInfrastructureAdapter', () => {
       egressVerified: true,
       measuredThroughputMbps: 40,
       failureReason: 'measured throughput did not meet the capacity offer minimum',
+    });
+  });
+
+  it('re-reads its authorization source so newly trusted gateways become acquirable without rebuilding the adapter', async () => {
+    let authorized: readonly string[] = ['gw-1'];
+    const { adapter } = createHarness({
+      ids: ['gw-1', 'gw-2'],
+      authorizedGatewayIds: () => authorized,
+    });
+
+    const before = await adapter.discoverOffers();
+    expect(before.map((offer) => offer.providerMetadata.gatewayId)).toEqual(['gw-1']);
+
+    authorized = ['gw-1', 'gw-2'];
+    const after = await adapter.discoverOffers();
+    expect(after.map((offer) => offer.providerMetadata.gatewayId).sort()).toEqual(['gw-1', 'gw-2']);
+
+    authorized = ['gw-1'];
+    const offer = firstOffer(await adapter.discoverOffers());
+    const entitlement = entitlementFor(offer);
+    const allocation = allocationFor(offer, entitlement);
+    const acquisition = await adapter.acquire(offer, entitlement, allocation);
+    authorized = [];
+    await expect(adapter.verify(acquisition.acquisitionId)).resolves.toMatchObject({
+      verified: false,
+      failureReason: 'gateway authorization, trust or capacity evidence is no longer valid',
+    });
+  });
+
+  it('fails closed on discovery, acquisition and verification when the authorization source throws or is invalid', async () => {
+    let authorized: readonly string[] = ['gw-1'];
+    let fail = false;
+    const { adapter } = createHarness({
+      ids: ['gw-1'],
+      authorizedGatewayIds: () => {
+        if (fail) throw new Error('enrollment source unreadable');
+        return authorized;
+      },
+    });
+    const offer = firstOffer(await adapter.discoverOffers());
+    const entitlement = entitlementFor(offer);
+    const allocation = allocationFor(offer, entitlement);
+    const acquisition = await adapter.acquire(offer, entitlement, allocation);
+
+    fail = true;
+    expect(await adapter.discoverOffers()).toEqual([]);
+    await expect(adapter.acquire(offer, entitlement, allocation)).rejects.toThrow(
+      'gateway gw-1 is not authorized for this adapter',
+    );
+    await expect(adapter.verify(acquisition.acquisitionId)).resolves.toMatchObject({
+      verified: false,
+      failureReason: 'gateway authorization, trust or capacity evidence is no longer valid',
+    });
+
+    fail = false;
+    authorized = ['gw-1', 'gw-1'];
+    expect(await adapter.discoverOffers()).toEqual([]);
+    await expect(adapter.acquire(offer, entitlement, allocation)).rejects.toThrow(
+      'gateway gw-1 is not authorized for this adapter',
+    );
+    await expect(adapter.verify(acquisition.acquisitionId)).resolves.toMatchObject({
+      verified: false,
+      failureReason: 'gateway authorization, trust or capacity evidence is no longer valid',
     });
   });
 
