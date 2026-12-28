@@ -536,8 +536,12 @@ export interface CapacityDaemonIntegrationConfig {
   readonly runtimeId?: string;
   /** Network namespace for interface counter reads. */
   readonly netns: string | undefined;
-  /** Authorized gateway IDs for shared-infrastructure acquisition. */
-  readonly authorizedGatewayIds: readonly string[];
+  /**
+   * Authorized gateway IDs for shared-infrastructure acquisition, or a source re-read on every
+   * discovery, acquisition and verification so a newly enrolled gateway becomes acquirable and a
+   * withdrawn trust/consent decision takes effect without a daemon restart.
+   */
+  readonly authorizedGatewayIds: readonly string[] | (() => readonly string[]);
   /** Optional custom usage counter reader (for testing). Defaults to Linux interface counters. */
   readonly usageCounterReader?: UsageCounterReader;
   /**
@@ -671,6 +675,21 @@ export function createCapacityDaemonIntegration(
     );
   }
 
+  // One authorization answer per operation. A source that throws or returns something unusable
+  // authorizes nothing, so discovery, acquisition and entitlement import all fail closed instead
+  // of reusing a decision taken at startup.
+  const currentAuthorizedGatewayIds = (): readonly string[] => {
+    let ids: readonly string[];
+    try {
+      ids = typeof authorizedGatewayIds === 'function' ? authorizedGatewayIds() : authorizedGatewayIds;
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(ids)) return [];
+    const values = ids.filter((id): id is string => typeof id === 'string' && id.trim() !== '');
+    return [...new Set(values)];
+  };
+
   const tunnelRecords = new Map<string, TunnelRecord>();
   const entitlementStore = stateDirectory
     ? new FileEntitlementStore(join(stateDirectory, 'capacity-entitlements.jsonl'))
@@ -686,7 +705,7 @@ export function createCapacityDaemonIntegration(
   if (registry && fleetManager) {
     sharedInfrastructureAdapter = new SharedInfrastructureAdapter({
       adapterId: 'shared-infrastructure',
-      authorizedGatewayIds,
+      authorizedGatewayIds: currentAuthorizedGatewayIds,
       registry,
       fleetManager,
       verifyEgress: async (
@@ -1164,7 +1183,8 @@ export function createCapacityDaemonIntegration(
       const source = createFileEntitlementSource(entitlementFile);
       const unavailable: string[] = [];
       let imported = 0;
-      for (const gatewayId of authorizedGatewayIds) {
+      // Re-read here too, so a gateway enrolled after startup can have its issuer record imported.
+      for (const gatewayId of currentAuthorizedGatewayIds()) {
         const evidence = source(gatewayId);
         if ('unavailable' in evidence) {
           unavailable.push(evidence.unavailable);

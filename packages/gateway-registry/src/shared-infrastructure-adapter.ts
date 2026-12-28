@@ -51,10 +51,21 @@ export type SharedInfrastructureEgressVerifier = (
   context: SharedInfrastructureVerificationContext,
 ) => Promise<VerificationResult>;
 
+/**
+ * Reads the gateway ids that may be acquired right now. A function is re-read on every
+ * discovery, acquisition and verification, so an operator who withdraws trust or an owner who
+ * withdraws consent takes effect without a restart. The set may shrink at any time; discovery
+ * never expands it beyond what the source currently authorizes.
+ */
+export type SharedInfrastructureAuthorizationSource = () => readonly string[];
+
 export interface SharedInfrastructureConfig {
   readonly adapterId: string;
-  /** Gateway IDs explicitly authorized for this adapter; discovery never expands this set. */
-  readonly authorizedGatewayIds: readonly string[];
+  /**
+   * Gateway IDs explicitly authorized for this adapter, or a source that is re-read on every
+   * decision. Discovery never expands this set.
+   */
+  readonly authorizedGatewayIds: readonly string[] | SharedInfrastructureAuthorizationSource;
   /** The canonical gateway registry; no second inventory is maintained. */
   readonly registry: GatewayRegistry;
   /** The canonical fleet manager used for live capacity checks and reservations. */
@@ -82,22 +93,52 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
   readonly adapterId: string;
   readonly model: CapacityAcquisitionModel = 'shared-infrastructure';
 
-  private readonly authorizedGatewayIds: readonly string[];
+  private readonly authorizationSource: SharedInfrastructureAuthorizationSource;
   private readonly maxEvidenceAgeMs: number;
   private readonly now: () => Date;
   private readonly acquisitions = new Map<string, ActiveAcquisition>();
 
   constructor(private readonly config: SharedInfrastructureConfig) {
     if (!config.adapterId.trim()) throw new Error('adapterId is required');
-    if (new Set(config.authorizedGatewayIds).size !== config.authorizedGatewayIds.length)
-      throw new Error('authorizedGatewayIds must be unique');
-    if (config.authorizedGatewayIds.some((id) => !id.trim()))
-      throw new Error('authorizedGatewayIds must not contain empty values');
+    const staticIds = typeof config.authorizedGatewayIds === 'function' ? undefined : config.authorizedGatewayIds;
+    if (staticIds) this.assertAuthorizedIds(staticIds);
     this.adapterId = config.adapterId;
-    this.authorizedGatewayIds = [...config.authorizedGatewayIds];
+    this.authorizationSource =
+      typeof config.authorizedGatewayIds === 'function'
+        ? config.authorizedGatewayIds
+        : () => [...staticIds!];
     this.maxEvidenceAgeMs = config.maxEvidenceAgeMs ?? DEFAULT_MAX_EVIDENCE_AGE_MS;
     assertEvidenceAgeBounds(this.maxEvidenceAgeMs);
     this.now = config.now ?? (() => new Date());
+  }
+
+  private assertAuthorizedIds(ids: readonly string[]): void {
+    if (new Set(ids).size !== ids.length) throw new Error('authorizedGatewayIds must be unique');
+    if (ids.some((id) => !id.trim()))
+      throw new Error('authorizedGatewayIds must not contain empty values');
+  }
+
+  /**
+   * The gateway ids authorized for acquisition right now.
+   *
+   * A source that fails or returns something invalid authorizes nothing: authorization is never
+   * inferred from a stale or unusable answer, so discovery, acquisition and verification all fail
+   * closed instead of carrying a previous decision forward.
+   */
+  private authorizedGatewayIds(): readonly string[] {
+    let ids: readonly string[];
+    try {
+      ids = this.authorizationSource();
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(ids)) return [];
+    try {
+      this.assertAuthorizedIds(ids);
+    } catch {
+      return [];
+    }
+    return ids;
   }
 
   /** Build a fresh offer from registry evidence without asserting spare capacity. */
@@ -120,7 +161,7 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
     if (!Number.isFinite(nowMs)) throw new Error('adapter clock must return a valid date');
 
     const offers: CapacityOffer[] = [];
-    for (const gatewayId of this.authorizedGatewayIds) {
+    for (const gatewayId of this.authorizedGatewayIds()) {
       const gateway = this.config.registry.get(gatewayId);
       if (!gateway) continue;
       const admission = evaluateGatewayCapacityAdmission(gateway, {
@@ -283,7 +324,10 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
     const fleet = this.config.fleetManager.get(acquisition.gatewayId);
     const now = this.now();
     const currentOffer = gateway ? this.offerFromGateway(gateway, now) : undefined;
+    // Authorization is re-read here too: an operator who withdrew trust, or an owner who withdrew
+    // consent, ends this acquisition at verification instead of at the next restart.
     if (
+      !this.authorizedGatewayIds().includes(acquisition.gatewayId) ||
       !gateway ||
       gateway.lifecycle !== 'active' ||
       gateway.trust !== 'trusted' ||
@@ -298,7 +342,7 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
         verified: false,
         egressVerified: false,
         verifiedAt,
-        failureReason: 'gateway trust or capacity evidence is no longer valid',
+        failureReason: 'gateway authorization, trust or capacity evidence is no longer valid',
       };
     }
 
@@ -374,7 +418,7 @@ export class SharedInfrastructureAdapter implements AcquisitionAdapter {
     const gatewayId = offer.providerMetadata.gatewayId;
     if (typeof gatewayId !== 'string' || gatewayId.trim() === '')
       throw new Error('capacity offer is missing its canonical gateway ID');
-    if (!this.authorizedGatewayIds.includes(gatewayId))
+    if (!this.authorizedGatewayIds().includes(gatewayId))
       throw new Error(`gateway ${gatewayId} is not authorized for this adapter`);
     return gatewayId;
   }
