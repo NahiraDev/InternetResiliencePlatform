@@ -18,7 +18,7 @@ const productionEnv = {
   IRP_PUBLIC_BASE_URL: 'https://app.example.test',
 };
 
-describe('Vercel production API environment preflight', () => {
+describe('production API environment preflight (provider-agnostic)', () => {
   it('runs from the root build command before Turbo can restore a cached task', () => {
     const rootPackage = JSON.parse(
       readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'),
@@ -32,6 +32,13 @@ describe('Vercel production API environment preflight', () => {
   it('does not block local or preview builds', () => {
     expect(validateProductionApiEnvironment({ NODE_ENV: 'production' })).toEqual([]);
     expect(validateProductionApiEnvironment({ VERCEL: '1', VERCEL_ENV: 'preview' })).toEqual([]);
+  });
+
+  it('also gates a self-hosted production deployment', () => {
+    expect(() =>
+      validateProductionApiEnvironment({ IRP_DEPLOYMENT_ENV: 'production' }),
+    ).toThrow(/DATABASE_URL is required/);
+    expect(validateProductionApiEnvironment({ IRP_DEPLOYMENT_ENV: 'staging' })).toEqual([]);
   });
 
   it('accepts complete production configuration without exposing values', () => {
@@ -58,7 +65,7 @@ describe('Vercel production API environment preflight', () => {
 
     expect(message).toContain('IRP_EMAIL_WEBHOOK_URL is required');
     expect(message).toContain('IRP_PUBLIC_BASE_URL is required');
-    expect(message).toContain('managed database');
+    expect(message).toContain('loopback host');
     expect(message).not.toContain(databasePassword);
     expect(message).not.toContain(databaseUrl);
   });
@@ -89,11 +96,43 @@ describe('Vercel production API environment preflight', () => {
     })).toThrow(/least-privilege irp_runtime role/);
   });
 
-  it('requires the Supabase transaction pooler endpoint', () => {
-    expect(() => validateProductionApiEnvironment({
+  it('accepts any self-hosted PostgreSQL host and port (no provider lock-in)', () => {
+    expect(validateProductionApiEnvironment({
       ...productionEnv,
-      DATABASE_URL: 'postgresql://irp_runtime.project:secret@db.project.supabase.co:5432/postgres?sslmode=verify-full&sslrootcert=%2Fvar%2Ftask%2Froot.crt',
-    })).toThrow(/Supabase transaction pooler/);
+      DATABASE_URL: 'postgresql://irp_runtime:secret@db.internal.example.test:5432/irp?sslmode=verify-full',
+    })).toEqual([]);
+  });
+
+  it('accepts a pooler-style role name on a non-managed host', () => {
+    expect(validateProductionApiEnvironment({
+      ...productionEnv,
+      DATABASE_URL: 'postgresql://irp_runtime.project:secret@pooler.internal.example.test:6543/irp?sslmode=verify-full',
+    })).toEqual([]);
+  });
+
+  it('honours an operator-declared runtime role', () => {
+    const env = {
+      ...productionEnv,
+      IRP_DB_RUNTIME_ROLE: 'irp_app',
+      DATABASE_URL: 'postgresql://irp_app:secret@db.internal.example.test:5432/irp?sslmode=verify-full',
+    };
+    expect(validateProductionApiEnvironment(env)).toEqual([]);
+    expect(() => validateProductionApiEnvironment({
+      ...env,
+      DATABASE_URL: 'postgresql://irp_runtime:secret@db.internal.example.test:5432/irp?sslmode=verify-full',
+    })).toThrow(/least-privilege irp_app role/);
+  });
+
+  it('refuses a loopback database unless the single-host deployment is declared', () => {
+    const loopback = {
+      ...productionEnv,
+      DATABASE_URL: 'postgresql://irp_runtime:secret@127.0.0.1:5432/irp?sslmode=verify-full',
+    };
+    expect(() => validateProductionApiEnvironment(loopback)).toThrow(/IRP_ALLOW_LOOPBACK_DATABASE/);
+    expect(validateProductionApiEnvironment({
+      ...loopback,
+      IRP_ALLOW_LOOPBACK_DATABASE: 'true',
+    })).toEqual([]);
   });
 
   it('rejects insecure email and public URLs', () => {
@@ -104,7 +143,7 @@ describe('Vercel production API environment preflight', () => {
     })).toThrow(/must use https/);
   });
 
-  it('requires the database root CA as PEM text because sslrootcert files are not bundled on Vercel', () => {
+  it('requires the database root CA as PEM text because sslrootcert files are not in a serverless bundle', () => {
     const { DATABASE_CA_CERT: _omitted, ...withoutCa } = productionEnv;
     expect(() => validateProductionApiEnvironment({
       ...withoutCa,

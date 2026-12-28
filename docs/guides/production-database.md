@@ -10,6 +10,33 @@ credentials lose `CONNECT`, and when the schema is not deployed. Vercel Producti
 [docs/audits/evidence/2026-12-24-issue-411-db-verification.md](../audits/evidence/2026-12-24-issue-411-db-verification.md)
 and the owner actions below. No credential, URL or certificate value appears in this file or in CI output.
 
+## No external server or VPS is required (2026-12-28)
+
+Owner direction: the project must not depend on an external server or VPS. The repository now enforces
+that in the code, not only in prose:
+
+- **The device is self-contained.** The standalone Linux daemon keeps its durable state on the device and
+  only talks to a control plane when the operator opts in (`IRP_CLOUD_API_URL`, `IRP_CLOUD_CREDENTIAL_ID`
+  and a systemd credential). With those unset, every cloud path reports `enabled: false` and nothing
+  external is contacted.
+- **The API is provider-agnostic.** `scripts/validate-production-api-env.mjs` no longer requires a
+  specific managed provider: any PostgreSQL host and port are accepted (managed pooler, self-hosted
+  server or a database on the same machine). What it still requires is the security posture — PostgreSQL,
+  `sslmode=verify-full`, the root CA as PEM text, and a dedicated least-privilege runtime role. The
+  expected role name is configurable (`IRP_DB_RUNTIME_ROLE`, default `irp_runtime`), and a loopback
+  database is refused unless the operator declares a single-host deployment with
+  `IRP_ALLOW_LOOPBACK_DATABASE=true`.
+- **The preflight also gates self-hosted production.** It runs for a Vercel production build *and* for any
+  deployment that sets `IRP_DEPLOYMENT_ENV=production`; local and preview builds stay unblocked.
+- **Third-party analytics is opt-in.** `injectAnalyticsIntoHtml` / `injectSpeedInsightsIntoHtml` return the
+  HTML unchanged unless `IRP_ANALYTICS_ENABLED=true`, so no external script or analytics provider is
+  contacted by default.
+
+Vercel and Supabase remain supported deployment choices; they are no longer requirements. The one
+remaining deliberate external dependency is the verification-email relay (`IRP_EMAIL_WEBHOOK_URL`),
+which issue #412 requires to fail closed rather than silently pretend email was delivered — that is a
+separate contract and is not relaxed here.
+
 ## Provisioning is code, secrets are not
 
 [infra/postgres/README.md](../../infra/postgres/README.md) indexes the executable artefacts:

@@ -54,7 +54,18 @@ describe('Analytics Module', () => {
   });
 
   describe('injectAnalyticsIntoHtml', () => {
+    afterEach(() => {
+      delete process.env.IRP_ANALYTICS_ENABLED;
+    });
+
+    it('should not inject anything unless analytics is explicitly enabled', () => {
+      delete process.env.IRP_ANALYTICS_ENABLED;
+      const html = '<html><head><title>Test</title></head><body>Content</body></html>';
+      expect(injectAnalyticsIntoHtml(html)).toBe(html);
+    });
+
     it('should inject script into HTML with head tag', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<html><head><title>Test</title></head><body>Content</body></html>';
       const result = injectAnalyticsIntoHtml(html);
       expect(result).toContain('<!-- Vercel Web Analytics -->');
@@ -63,6 +74,7 @@ describe('Analytics Module', () => {
     });
 
     it('should inject script before body tag if no head tag exists', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<html><body>Content</body></html>';
       const result = injectAnalyticsIntoHtml(html);
       expect(result).toContain('<!-- Vercel Web Analytics -->');
@@ -71,6 +83,7 @@ describe('Analytics Module', () => {
     });
 
     it('should append script to end if no head or body tags exist', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<div>Simple content</div>';
       const result = injectAnalyticsIntoHtml(html);
       expect(result).toContain('<!-- Vercel Web Analytics -->');
@@ -78,6 +91,7 @@ describe('Analytics Module', () => {
     });
 
     it('should pass configuration to script generator', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<html><head></head><body></body></html>';
       const config = { scriptSrc: 'https://custom.example.com/script.js' };
       const result = injectAnalyticsIntoHtml(html, config);
