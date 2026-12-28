@@ -89,6 +89,10 @@ export function generateAnalyticsScript(config?: AnalyticsConfig): string {
  * Usage: Call this with HTML content to get HTML with Analytics injected
  */
 export function injectAnalyticsIntoHtml(html: string, config?: AnalyticsConfig): string {
+  // Third-party analytics is strictly opt-in. No external script is added to any response unless the
+  // operator explicitly enables it, so a self-hosted deployment never depends on an external
+  // analytics provider (or on any external server at all).
+  if (process.env.IRP_ANALYTICS_ENABLED !== 'true') return html;
   const script = generateAnalyticsScript(config);
 
   // Try to inject before closing </head> tag (preferred)
