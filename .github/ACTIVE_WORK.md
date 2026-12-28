@@ -17,7 +17,7 @@
 - [#732 — destination-bound DNS and resolver recovery](https://github.com/NahiraDev/InternetResiliencePlatform/issues/732): current narrow implementation slice.
 - [#733 — managed community transport fallback](https://github.com/NahiraDev/InternetResiliencePlatform/issues/733): Tor/Snowflake remains incomplete and opt-in.
 - [#734 — real capacity bootstrap, provisioning, egress verification and security](https://github.com/NahiraDev/InternetResiliencePlatform/issues/734): requires a real authorized source and independent egress evidence.
-- [#735 — hosted API/PostgreSQL](https://github.com/NahiraDev/InternetResiliencePlatform/issues/735): deferred; not a gate for standalone Linux daemon release.
+- [#735 — API/PostgreSQL certification](https://github.com/NahiraDev/InternetResiliencePlatform/issues/735): closed 2026-12-28 as self-hosted certification (no external server or VPS dependency; a hosted deployment is optional and uncertified); never a gate for the standalone Linux daemon release.
 
 ## Exact-main CI — SHA `a95907857763473222cba392231cfe49f07660fa`
 

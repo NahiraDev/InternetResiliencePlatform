@@ -4,7 +4,7 @@
 
 **Authoritative main:** `a95907857763473222cba392231cfe49f07660fa`.
 
-**Release coordination:** Linux-first release is tracked by parent issue [#730](https://github.com/NahiraDev/InternetResiliencePlatform/issues/730), with execution issues #731 (CI/package/host acceptance), #732 (candidate-bound DNS), #733 (managed alternative transport), and #734 (authorized real capacity/egress). #735 is deferred hosted API/PostgreSQL work and is not a gate for the standalone Linux-device release. Older trackers #272, #323, #411, #463, #701 and #702 were closed as superseded and their requirements transferred; their issue history is retained.
+**Release coordination:** Linux-first release is tracked by parent issue [#730](https://github.com/NahiraDev/InternetResiliencePlatform/issues/730), with execution issues #731 (CI/package/host acceptance), #732 (candidate-bound DNS), #733 (managed alternative transport), and #734 (authorized real capacity/egress). #735 was re-scoped to self-hosted API/PostgreSQL certification and closed on 2026-12-28: the project must not depend on an external server or VPS, so a hosted deployment is optional and is not a gate for the standalone Linux-device release. Older trackers #272, #323, #411, #463, #701 and #702 were closed as superseded and their requirements transferred; their issue history is retained.
 
 **Product status:** prerelease / developer-preview; not production-certified. All existing subsystems remain required under the single canonical `@irp/resilience-runtime`. No second controller, policy engine, safety engine, provider registry or transaction executor is permitted.
 
