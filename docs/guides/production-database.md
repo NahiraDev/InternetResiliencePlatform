@@ -32,10 +32,33 @@ that in the code, not only in prose:
   HTML unchanged unless `IRP_ANALYTICS_ENABLED=true`, so no external script or analytics provider is
   contacted by default.
 
-Vercel and Supabase remain supported deployment choices; they are no longer requirements. The one
-remaining deliberate external dependency is the verification-email relay (`IRP_EMAIL_WEBHOOK_URL`),
-which issue #412 requires to fail closed rather than silently pretend email was delivered — that is a
-separate contract and is not relaxed here.
+- **The email relay is optional too.** `IRP_EMAIL_WEBHOOK_URL` is no longer a production requirement and
+  is no longer part of the preflight's required set (when it is set it must still be https). Without a
+  relay the API starts normally and `resolveEmailSender` returns `UnavailableEmailSender`, whose every
+  `send()` throws: registration answers `emailDelivery: "failed"`, the account stays `pending` with no
+  privileges, and `email.delivery_failed` is audited. Issue #412's property — never pretend an email was
+  delivered — is preserved; what changed is that a missing relay no longer stops the deployment from
+  running.
+
+Vercel and Supabase remain supported deployment choices; they are no longer requirements, and neither is
+any other external service: a deployment can run entirely on one machine with a local PostgreSQL.
+
+### Verified local self-hosted run (2026-12-28, no external service)
+
+PostgreSQL 16.16 in a local container with TLS and a locally generated CA, `roles.sql` +
+`prisma migrate deploy` (12 migrations) + `runtime-grants.sql` (36 tables, 35 runtime SELECT grants,
+migration history hidden), then the API built and started with
+`IRP_DEPLOYMENT_ENV=production`, a loopback `DATABASE_URL`, `IRP_ALLOW_LOOPBACK_DATABASE=true`,
+`DATABASE_CA_CERT` and **no** email relay:
+
+- preflight: PASS (values redacted)
+- `GET /api/v1/ready` → 200 `database: healthy` (~13 ms); `/api/v1/health` and `/api/v1/live` → 200
+- metrics: `irp_dependency_ready{dependency="postgresql"} 1`, `irp_dependency_pool_max 3`, no failures
+- bounded load test (`scripts/ops/db-connection-load-test.mjs`, 8 x 120): all 200, p50 23 ms / p95 158 ms,
+  pool peak exactly 3
+- database stopped → `ready` 503 `database: degraded` while `health` stayed 200; database restarted → 200
+  `healthy` again
+- no non-loopback socket was observed on the API process
 
 ## Provisioning is code, secrets are not
 

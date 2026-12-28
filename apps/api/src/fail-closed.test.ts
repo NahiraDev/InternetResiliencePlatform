@@ -9,10 +9,12 @@ describe('production fails closed', () => {
         /DATABASE_URL is required/,
       );
     });
-    it(`${env}: refuses to run without a real email relay`, () => {
-      expect(() => resolveEmailSender({ NODE_ENV: env })).toThrow(
-        /IRP_EMAIL_WEBHOOK_URL is required/,
-      );
+    it(`${env}: without a relay every send fails closed instead of pretending to deliver`, async () => {
+      const sender = resolveEmailSender({ NODE_ENV: env });
+      expect(sender.mode).toBe('unavailable');
+      await expect(
+        sender.send({ to: 'a@b.co', kind: 'email_verification', subject: 's', text: 't', token: 't' }),
+      ).rejects.toThrow(/refusing to report this message as delivered/);
       expect(() =>
         resolveEmailSender({ NODE_ENV: env, IRP_EMAIL_WEBHOOK_URL: 'http://relay.local' }),
       ).toThrow(/https/);
