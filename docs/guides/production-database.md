@@ -735,7 +735,7 @@ Observed through the Supabase and Vercel connectors. Nothing was changed and no 
 - The latest production deployment is READY from `main` at `522189f2`.
 - Not verified: the host, port and role inside `DATABASE_URL` (needs decryption), and `/api/v1/ready` (not reachable from the check environment).
 
-**Still open on #735:** create `irp_migrator` and move migrations to it, staging database, backup and retention settings, restore rehearsal on the real provider, readiness 200 and degraded checks against the deployment, load test and alerts. #735 stays open.
+**Superseded on 2026-12-28:** issue #735 was re-scoped to self-hosted certification and closed. A hosted deployment is optional; if one is ever wanted again, its provider-specific items (separate migration credential on the provider, staging database, provider backup/retention, restore rehearsal against the real provider, readiness/load/alerts on that deployment) belong in a new issue.
 
 ## Live readiness check (issue #735, 2026-12-27, read-only)
 
@@ -747,4 +747,4 @@ Observed live against `https://internet-resilience-platform-api.vercel.app`. Not
 
 Interpretation: the deployment is not healthy. The readiness path degrades correctly (503 + `irp_dependency_ready` 0 + the failure counter), but for an **authentication** failure, not for an outage: the `DATABASE_URL` credentials in the Vercel Production environment do not authenticate against `irp-production` (wrong password/role/host in the URL, or the role password was rotated since the URL was set). The exact value is not known here and is not read or printed; the Vercel CLI in this environment answers `Not authorized` and the Vercel/Supabase MCP connectors are not connected, so the fix is owner-gated.
 
-**Owner action needed:** re-check `DATABASE_URL` in the hosting provider's secret-management UI (transaction-pooler host, port 6543, `irp_runtime.<project-ref>` user, `sslmode=verify-full`, no `sslrootcert`) or rotate the `irp_runtime` password to match, then re-run this check: `/api/v1/ready` must return 200 `database: healthy`, and the degraded path must return 503 while the database is stopped or credentials are wrong. Until that is done, issue #735 stays open.
+**Owner action needed:** re-check `DATABASE_URL` in the hosting provider's secret-management UI (transaction-pooler host, port 6543, `irp_runtime.<project-ref>` user, `sslmode=verify-full`, no `sslrootcert`) or rotate the `irp_runtime` password to match, then re-run this check: `/api/v1/ready` must return 200 `database: healthy`, and the degraded path must return 503 while the database is stopped or credentials are wrong. Issue #735 was closed on 2026-12-28 as self-hosted certification; the hosted deployment remains uncertified and optional.
