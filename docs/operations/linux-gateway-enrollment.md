@@ -156,7 +156,8 @@ IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID=linux-host:<uplink-interface>
   enrollment fields (minus `underlaySourceId`/`trusted`, which are client-local)
   plus `identityAttestation` and `artifactAttestation` (Ed25519, canonical
   `GatewaySecurityVerifier` payloads; the artifact digest binds the exact offer
-  bytes). Publishers sign with `node:crypto` `sign(null, canonicalPayload, key)`.
+  bytes). Publishers sign offers with `scripts/gateway-offer.mjs` (see
+  "Publishing a gateway feed (publisher side)" below).
 - Only offers signed by a **pinned** trusted key, within their attestation
   window, are ingested; everything else is rejected with a recorded reason.
 - New entries are written with `trusted: false` — **a feed never grants trust**.
@@ -214,4 +215,83 @@ node scripts/gateway-trust.mjs sign root.pem root-1 payload.json > trust-bundle.
 - A rejected or unreachable bundle stops the feed refresh and leaves existing enrollment as it is.
   Expiry therefore does not remove gateways already enrolled.
 - No root key ships with IRP. Whoever distributes it has to create, guard and publish one.
+
+## Publishing a gateway feed (publisher side)
+
+Operating a community gateway and publishing offers requires a publisher key, signed
+offers per gateway, and an HTTPS feed URL that clients pin. Publishing does not
+manufacture capacity: only publish gateways you actually operate and can serve.
+Run these tools after `pnpm build` (they import the built `@irp/gateway-registry`).
+
+**1. Publisher key.** The private key never leaves the publisher; `keygen` writes it
+mode-0600 and prints the public key as base64 DER (SPKI), the form clients pin and
+trust bundles list:
+
+```bash
+node scripts/gateway-trust.mjs keygen publisher.pem   # prints <base64-der-spki>
+```
+
+**2. Offer core.** Write `offer.json` with the enrollment fields minus the
+client-local `underlaySourceId`/`trusted` and minus attestations:
+
+```json
+{
+  "gatewayId": "gw-community-1",
+  "ownerId": "owner-1",
+  "endpointHost": "203.0.113.10",
+  "endpointPort": 51820,
+  "peerPublicKey": "<base64 WireGuard public key of the gateway tunnel peer>",
+  "credentialRef": "irp-wireguard-key",
+  "interfaceName": "irpwg0",
+  "addressCidr": "10.90.0.2/32",
+  "allowedIPs": ["198.51.100.0/24"],
+  "keepaliveSeconds": 25,
+  "enabled": true,
+  "providerId": "owner-1",
+  "region": "eu-central"
+}
+```
+
+`enabled` is the owner's signed consent to serve. `allowedIPs` is split-tunnel
+only — default-route entries (`0.0.0.0/0`, `::/0`) are rejected. `credentialRef`
+references a credential held by each client host; never put credential material
+in a feed. The client's feed parser is the fail-closed authority on wire shape;
+the signing tool validates structure and fails closed on anything malformed.
+
+**3. Sign.** Identity and artifact attestations are produced under the publisher
+key; the artifact digest binds the exact canonical offer bytes:
+
+```bash
+node scripts/gateway-offer.mjs sign publisher.pem publisher-1 offer.json --out offer-signed.json
+```
+
+**4. Assemble and publish.** A feed is a `schemaVersion: 1` document of signed
+offers (at most 64, served over HTTPS, at most 512 KiB):
+
+```bash
+node scripts/gateway-offer.mjs feed offer-signed.json more-signed.json --out gateways.json
+# serve gateways.json at https://feed.example.org/gateways.json
+```
+
+Clients pin the publisher either directly
+(`IRP_GATEWAY_FEED_TRUSTED_KEYS=publisher-1=<base64-der-spki>`) or through a
+publisher trust bundle listing `publisher-1` with the same public key.
+
+**5. Withdraw consent / delist.**
+
+```bash
+node scripts/gateway-offer.mjs revoke publisher.pem publisher-1 offer-signed.json --out offer-revoked.json
+```
+
+- `revoke` re-signs the offer with `enabled: false`: clients mark the enrolled
+  entry consent-withdrawn on the next refresh and stop selecting it.
+- To delist outright, remove the offer from the feed (clients remove the entry on
+  the next refresh) and revoke the publisher key in a higher trust-bundle version
+  (or drop it from the pinned keys) if the key itself is compromised or retired.
+
+**6. Freshness.** Clients reject attestations older than 31 days regardless of
+`expiresAt`, and offers that fail verification are removed from enrollment on the
+next refresh. Re-sign offers and republish the feed at least every 31 days
+(`sign` defaults to a 30-day attestation window). A publisher that stops
+refreshing effectively delists its gateways.
 

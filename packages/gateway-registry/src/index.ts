@@ -361,6 +361,7 @@ export * from './selection.js';
 export * from './failover.js';
 export * from './fleet.js';
 export * from './security.js';
+export * from './publisher.js';
 export * from './starlink-resources.js';
 export * from './probe.js';
 export * from './capacity-contracts.js';

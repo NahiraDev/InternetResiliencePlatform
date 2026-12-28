@@ -4,7 +4,13 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { canonicalSecurityPayload, sha256Hex } from '@irp/gateway-registry';
+import {
+  buildGatewayFeedDocument,
+  canonicalSecurityPayload,
+  revokeGatewayOfferConsent,
+  sha256Hex,
+  signGatewayOffer,
+} from '@irp/gateway-registry';
 import {
   LinuxGatewayFeedIngester,
   selectDefaultLinuxHostUnderlaySourceId,
@@ -591,5 +597,95 @@ describe('feed with a root-signed trust bundle', () => {
     expect(errors({ IRP_GATEWAY_TRUST_ROOT_KEYS: `root-1=${root.derBase64}` })).toContain(
       'set together',
     );
+  });
+});
+
+describe('Publisher tooling interop (canonical @irp/gateway-registry publisher)', () => {
+  const toolingKey = (publisher: Publisher) => ({
+    keyId: publisher.keyId,
+    privateKey: publisher.privateKey,
+  });
+
+  it('enrolls an offer signed with the canonical publisher tooling', async () => {
+    const publisher = makePublisher('publisher-tooling');
+    const path = tempEnrollmentPath();
+    const document = buildGatewayFeedDocument([
+      signGatewayOffer(offerCore(), toolingKey(publisher)),
+    ]);
+    const ingester = ingesterFor(path, publisher, async () => JSON.stringify(document), {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    const result = await ingester.refresh();
+    expect(result).toMatchObject({ verified: 1, enrolled: 1, updated: 0, rejected: [] });
+    const enrollment = readLinuxGatewayEnrollmentFile(path);
+    expect(enrollment.gateways).toHaveLength(1);
+    expect(enrollment.gateways[0]).toMatchObject({
+      gatewayId: 'gw-community-1',
+      trusted: false,
+      enabled: true,
+      underlaySourceId: 'linux-host:eth0',
+      endpointHost: '198.51.100.10',
+    });
+  });
+
+  it('marks the entry consent-withdrawn when the publisher signs a revocation', async () => {
+    const publisher = makePublisher('publisher-tooling');
+    const path = tempEnrollmentPath();
+    const signed = signGatewayOffer(offerCore(), toolingKey(publisher));
+    let document = buildGatewayFeedDocument([signed]);
+    const ingester = ingesterFor(path, publisher, async () => JSON.stringify(document), {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    expect((await ingester.refresh()).enrolled).toBe(1);
+    document = buildGatewayFeedDocument([
+      revokeGatewayOfferConsent(signed, toolingKey(publisher)),
+    ]);
+    const result = await ingester.refresh();
+    expect(result).toMatchObject({
+      verified: 1,
+      updated: 1,
+      enrolled: 0,
+      removed: 0,
+      rejected: [],
+    });
+    const enrollment = readLinuxGatewayEnrollmentFile(path);
+    expect(enrollment.gateways).toHaveLength(1);
+    expect(enrollment.gateways[0]).toMatchObject({
+      gatewayId: 'gw-community-1',
+      enabled: false,
+    });
+  });
+
+  it('delists the entry when the publisher removes the offer from the feed', async () => {
+    const publisher = makePublisher('publisher-tooling');
+    const path = tempEnrollmentPath();
+    let document = buildGatewayFeedDocument([
+      signGatewayOffer(offerCore(), toolingKey(publisher)),
+    ]);
+    const ingester = ingesterFor(path, publisher, async () => JSON.stringify(document), {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    expect((await ingester.refresh()).enrolled).toBe(1);
+    document = buildGatewayFeedDocument([]);
+    const result = await ingester.refresh();
+    expect(result).toMatchObject({ verified: 0, removed: 1 });
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it('rejects a tampered publisher-tooling offer and enrolls nothing', async () => {
+    const publisher = makePublisher('publisher-tooling');
+    const path = tempEnrollmentPath();
+    const signed = signGatewayOffer(offerCore(), toolingKey(publisher));
+    // Simulates an intermediary editing the feed after publication: the artifact
+    // digest no longer binds the (tampered) offer bytes the client recomputes.
+    const tampered = { ...signed, endpointHost: '203.0.113.9' };
+    const ingester = ingesterFor(path, publisher, async () => feedJson([tampered]), {
+      defaultUnderlaySourceId: 'linux-host:eth0',
+    });
+    const result = await ingester.refresh();
+    expect(result).toMatchObject({ verified: 0, enrolled: 0 });
+    expect(result.rejected).toHaveLength(1);
+    expect(result.rejected[0]?.reason).toMatch(/digest/);
+    expect(existsSync(path)).toBe(false);
   });
 });
