@@ -6,6 +6,7 @@ import {
   CapturingEmailSender,
   resolveEmailSender,
   resolvePublicBaseUrl,
+  UnavailableEmailSender,
   WebhookEmailSender,
 } from './identity/mailer.js';
 import { buildServer } from './index.js';
@@ -30,9 +31,18 @@ const stores = () => ({
 describe('production email fail-closed', () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  it.each(['production', 'staging'])('%s: no relay URL refuses to resolve a sender', (NODE_ENV) => {
-    expect(() => resolveEmailSender({ NODE_ENV } as NodeJS.ProcessEnv)).toThrow(/IRP_EMAIL_WEBHOOK_URL is required/);
-  });
+  it.each(['production', 'staging'])(
+    '%s: no relay URL resolves an unavailable sender that fails closed per message',
+    async (NODE_ENV) => {
+      const sender = resolveEmailSender({ NODE_ENV } as NodeJS.ProcessEnv);
+      expect(sender).toBeInstanceOf(UnavailableEmailSender);
+      expect(sender.mode).toBe('unavailable');
+      expect(sender).not.toBeInstanceOf(CapturingEmailSender);
+      await expect(
+        sender.send({ to: 'a@b.co', kind: 'email_verification', subject: 's', text: 't', token: 'tok' }),
+      ).rejects.toThrow(/refusing to report this message as delivered/);
+    },
+  );
   it('production: a plain-http relay is refused and the capture sender is never used', () => {
     expect(() => resolveEmailSender({ ...prod, IRP_EMAIL_WEBHOOK_URL: 'http://relay.example' })).toThrow(/https/);
     expect(resolveEmailSender({ ...prod, IRP_EMAIL_WEBHOOK_URL: 'https://relay.example/send' })).toBeInstanceOf(
@@ -51,17 +61,29 @@ describe('production email fail-closed', () => {
     expect(resolvePublicBaseUrl({ ...prod, IRP_PUBLIC_BASE_URL: 'https://irp.example' })).toBe('https://irp.example');
     expect(resolvePublicBaseUrl({ NODE_ENV: 'development' } as NodeJS.ProcessEnv)).toBeUndefined();
   });
-  it('buildServer in production refuses to start without relay or without base URL', async () => {
+  it('buildServer in production still refuses to start without a public base URL', async () => {
     vi.stubEnv('NODE_ENV', 'production');
     vi.stubEnv('JWT_SECRET', 'j'.repeat(48));
     vi.stubEnv('REMOTE_CLIENT_CREDENTIAL_KEY', 'c'.repeat(48));
     vi.stubEnv('REMOTE_CLIENT_REFRESH_KEY', 'r'.repeat(48));
-    vi.stubEnv('IRP_EMAIL_WEBHOOK_URL', '');
-    vi.stubEnv('IRP_PUBLIC_BASE_URL', 'https://irp.example');
-    await expect(buildServer(stores())).rejects.toThrow(/IRP_EMAIL_WEBHOOK_URL/);
     vi.stubEnv('IRP_EMAIL_WEBHOOK_URL', 'https://relay.example/send');
     vi.stubEnv('IRP_PUBLIC_BASE_URL', '');
     await expect(buildServer(stores())).rejects.toThrow(/IRP_PUBLIC_BASE_URL/);
+  });
+
+  it('registration with no relay configured never reports a delivered email', async () => {
+    const app = await buildServer({
+      identity: createMemoryIdentityRepositories(),
+      mailer: new UnavailableEmailSender(),
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      remoteAddress: '10.4.4.5',
+      payload: { email: 'no-relay@example.com', name: 'N', password: 'Production12345' },
+    });
+    expect(JSON.stringify(res.json())).not.toContain('"emailDelivery":"sent"');
+    await app.close();
   });
 });
 

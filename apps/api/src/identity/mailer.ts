@@ -8,8 +8,11 @@ export interface EmailMessage {
   token: string;
 }
 export interface EmailSender {
-  /** `webhook` really hands the message to an external relay; `development-capture` delivers nothing. */
-  readonly mode: 'webhook' | 'development-capture';
+  /**
+   * `webhook` really hands the message to an external relay; `development-capture` delivers nothing;
+   * `unavailable` means no relay is configured and every send fails closed.
+   */
+  readonly mode: 'webhook' | 'development-capture' | 'unavailable';
   /** Must throw if the message was not accepted for delivery. There is no silent-success path. */
   send(message: EmailMessage): Promise<void>;
 }
@@ -49,10 +52,31 @@ export class WebhookEmailSender implements EmailSender {
   }
 }
 
+/**
+ * Production/staging without a relay: the deployment still runs, but no email can be delivered.
+ *
+ * Issue #412 requires authentication to fail closed without real email infrastructure, and that property is
+ * preserved: every `send()` throws, so verification and password-reset tokens are never claimed as
+ * delivered, the account stays `pending` with no privileges, and the audit trail records
+ * `email.delivery_failed`. What changes is that a missing relay no longer makes the whole API refuse to
+ * start — an external email provider is an optional integration, not a runtime dependency.
+ */
+export class UnavailableEmailSender implements EmailSender {
+  readonly mode = 'unavailable' as const;
+  async send(): Promise<void> {
+    throw new Error(
+      'No email relay is configured (IRP_EMAIL_WEBHOOK_URL is unset): refusing to report this message as delivered.',
+    );
+  }
+}
+
 const isProduction = (env: NodeJS.ProcessEnv) =>
   ['production', 'staging'].includes((env.NODE_ENV ?? '').toLowerCase());
 
-/** Fails closed: production/staging without a real relay refuses to start rather than pretending to send mail. */
+/**
+ * Resolves the sender for this environment. Production/staging without a relay gets `UnavailableEmailSender`
+ * (fail closed per message) instead of refusing to boot; a configured relay must still be https.
+ */
 export const resolveEmailSender = (env: NodeJS.ProcessEnv = process.env): EmailSender => {
   const url = env.IRP_EMAIL_WEBHOOK_URL;
   if (url) {
@@ -60,10 +84,7 @@ export const resolveEmailSender = (env: NodeJS.ProcessEnv = process.env): EmailS
       throw new Error('IRP_EMAIL_WEBHOOK_URL must use https:// in production or staging.');
     return new WebhookEmailSender(url, env.IRP_EMAIL_WEBHOOK_TOKEN);
   }
-  if (isProduction(env))
-    throw new Error(
-      'IRP_EMAIL_WEBHOOK_URL is required for production or staging: refusing to run without real email delivery.',
-    );
+  if (isProduction(env)) return new UnavailableEmailSender();
   return new CapturingEmailSender();
 };
 

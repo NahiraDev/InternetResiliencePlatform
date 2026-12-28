@@ -63,8 +63,9 @@ describe('production API environment preflight (provider-agnostic)', () => {
       message = error instanceof Error ? error.message : String(error);
     }
 
-    expect(message).toContain('IRP_EMAIL_WEBHOOK_URL is required');
     expect(message).toContain('IRP_PUBLIC_BASE_URL is required');
+    // The email relay is optional: it must never appear as a missing hard requirement.
+    expect(message).not.toContain('IRP_EMAIL_WEBHOOK_URL is required');
     expect(message).toContain('loopback host');
     expect(message).not.toContain(databasePassword);
     expect(message).not.toContain(databaseUrl);
@@ -133,6 +134,14 @@ describe('production API environment preflight (provider-agnostic)', () => {
       ...loopback,
       IRP_ALLOW_LOOPBACK_DATABASE: 'true',
     })).toEqual([]);
+  });
+
+  it('treats the email relay as optional and validates it only when it is set', () => {
+    const { IRP_EMAIL_WEBHOOK_URL: _omitted, ...withoutRelay } = productionEnv;
+    expect(validateProductionApiEnvironment(withoutRelay)).toEqual([]);
+    expect(() =>
+      validateProductionApiEnvironment({ ...productionEnv, IRP_EMAIL_WEBHOOK_URL: 'http://relay.example.test' }),
+    ).toThrow(/must use https/);
   });
 
   it('rejects insecure email and public URLs', () => {
