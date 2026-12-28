@@ -836,7 +836,7 @@ describe('RuntimeDaemonHost capacity control', () => {
         { mode: 0o600 },
       );
       const host = createRuntimeDaemonHost();
-      expect(host.authorizedGatewayIds).toEqual(['gw-1']);
+      expect(host.authorizedGatewayIds()).toEqual(['gw-1']);
       host.lifecycle = 'running';
       (host as unknown as { authorization: HostAuthorization }).authorization = {
         ...host.authorization,

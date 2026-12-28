@@ -273,11 +273,18 @@ export class RuntimeDaemonHost {
     this.gatewaySelection?.gatewayFleetManager ??
     new InMemoryGatewayFleetManager(this.gatewayRegistry);
   /**
-   * Authorized gateway IDs for shared-infrastructure acquisition. Parsed from
-   * IRP_GATEWAY_TRUSTED_SOURCE_IDS. Empty means no authorized gateway; provisioning
-   * fails closed at acquisition.
+   * Authorized gateway IDs for shared-infrastructure acquisition, read at the moment a decision
+   * needs them instead of frozen at startup.
+   *
+   * The operator's `IRP_GATEWAY_TRUSTED_SOURCE_IDS` list is configuration and never changes while
+   * the process runs. The enrolled set does: the canonical enrollment source is re-read on every
+   * call, so a gateway the operator newly trusts becomes acquirable without a daemon restart, and
+   * withdrawing trust or an owner withdrawing consent removes it from acquisition immediately.
+   * A source that cannot be read authorizes no enrolled gateway at all — the previous answer is
+   * never reused — so an unreadable enrollment file fails closed rather than keeping a withdrawn
+   * authorization alive.
    */
-  readonly authorizedGatewayIds: readonly string[] = (() => {
+  readonly authorizedGatewayIds = (): readonly string[] => {
     const raw = process.env.IRP_GATEWAY_TRUSTED_SOURCE_IDS;
     const fromEnv = raw?.trim()
       ? raw
@@ -287,11 +294,10 @@ export class RuntimeDaemonHost {
       : [];
     // Enrolled gateways the operator trusts and whose owner consent is active are
     // authorized for shared-capacity acquisition by the same explicit decision.
-    const fromEnrollment = (this.networking.gatewaySelection?.gatewayEnrollment?.gateways ?? [])
-      .filter((gateway) => gateway.trusted && gateway.enabled)
-      .map((gateway) => gateway.gatewayId);
+    const enrolled = this.linuxPlane?.enrolledGateways;
+    const fromEnrollment = enrolled ? enrolled.trustedGatewayIds() : [];
     return [...new Set([...fromEnv, ...fromEnrollment])];
-  })();
+  };
   /**
    * Capacity-provisioning integration wired to the canonical Linux control planes.
    * Initialized in the constructor after the runtime composition exists so it can
@@ -1253,7 +1259,7 @@ export class RuntimeDaemonHost {
       capacityEvidenceConfigured:
         this.networking.gatewaySelection?.capacityEvidenceFile !== undefined,
       entitlementFileConfigured: this.networking.gatewaySelection?.entitlementFile !== undefined,
-      authorizedGateways: this.authorizedGatewayIds.length,
+      authorizedGateways: this.authorizedGatewayIds().length,
       total: sessions.length,
       byState,
       active: byState.ACTIVE ?? 0,
