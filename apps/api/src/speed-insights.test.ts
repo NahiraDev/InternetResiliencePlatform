@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   generateSpeedInsightsScript,
   injectSpeedInsightsIntoHtml,
@@ -64,7 +64,18 @@ describe('Speed Insights Utilities', () => {
   });
 
   describe('injectSpeedInsightsIntoHtml', () => {
+    afterEach(() => {
+      delete process.env.IRP_ANALYTICS_ENABLED;
+    });
+
+    it('injects nothing unless analytics is explicitly enabled', () => {
+      delete process.env.IRP_ANALYTICS_ENABLED;
+      const html = '<html><head><title>Test</title></head><body>Content</body></html>';
+      expect(injectSpeedInsightsIntoHtml(html)).toBe(html);
+    });
+
     it('injects script before closing head tag', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<html><head><title>Test</title></head><body>Content</body></html>';
       const result = injectSpeedInsightsIntoHtml(html);
       expect(result).toContain('window.si');
@@ -72,6 +83,7 @@ describe('Speed Insights Utilities', () => {
     });
 
     it('injects script before closing body tag if no head tag', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<html><body><h1>Test</h1></body></html>';
       const result = injectSpeedInsightsIntoHtml(html);
       expect(result).toContain('window.si');
@@ -79,6 +91,7 @@ describe('Speed Insights Utilities', () => {
     });
 
     it('appends script if no head or body tags', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<div>Simple HTML</div>';
       const result = injectSpeedInsightsIntoHtml(html);
       expect(result).toContain('window.si');
@@ -86,6 +99,7 @@ describe('Speed Insights Utilities', () => {
     });
 
     it('passes config to script generation', () => {
+      process.env.IRP_ANALYTICS_ENABLED = 'true';
       const html = '<html><head></head><body></body></html>';
       const config = { sampleRate: 0.3, debug: false };
       const result = injectSpeedInsightsIntoHtml(html, config);

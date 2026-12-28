@@ -122,6 +122,10 @@ ${beforeSendScript}
  * Usage: Call this with HTML content to get HTML with Speed Insights injected
  */
 export function injectSpeedInsightsIntoHtml(html: string, config?: SpeedInsightsConfig): string {
+  // Strictly opt-in, exactly like `injectAnalyticsIntoHtml`: without IRP_ANALYTICS_ENABLED=true no
+  // third-party script is injected, so the API serves self-contained HTML and needs no external
+  // provider.
+  if (process.env.IRP_ANALYTICS_ENABLED !== 'true') return html;
   const script = generateSpeedInsightsScript(config);
 
   // Try to inject before closing </head> tag
