@@ -1,14 +1,15 @@
 # Active Work
 
-## Live repository status — 2026-12-26
+## Live repository status — 2026-12-29
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
-- **Current main:** `a95907857763473222cba392231cfe49f07660fa`
-- **Open PRs before this implementation slice:** none.
+- **Current main:** `54cfcca644728b4b4bf2b5aa0cad9576d06543a2`
+- **Open PRs:** none at reconciliation time.
 - **Product status:** prerelease / developer-preview; not production-certified.
 - **Primary release objective:** complete the full Linux single-device experience first. The user installs IRP, grants required OS authorization, uses ordinary Wi-Fi/Ethernet, and IRP safely discovers, measures, chooses, verifies and recovers available paths without manual DNS/route/tunnel/proxy setup.
 - **Architecture invariant:** `@irp/resilience-runtime` remains the only production orchestration/mutation authority. Retain Direct Mode, routing, DNS, tunnels, gateways, capacity acquisition, multi-uplink, intelligence, security, policy, transactions, verification, failover, recovery, telemetry, simulation and learning. Do not delete capabilities or add a competing controller.
 - **Physical constraint:** no software can create an upstream route or bandwidth when all legitimate peers/providers are unreachable. Never fabricate capacity, throughput, credentials or success.
+- **Recent progress:** signed feed bootstrap (PR #751) and publisher tooling (PR #750) advanced #734; exact-SHA CI for current main still required.
 
 ## Canonical release issue map
 
