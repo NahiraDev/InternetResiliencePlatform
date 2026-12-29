@@ -1,8 +1,10 @@
 /** The one composition every Linux host uses. No test here creates or changes anything. */
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buildGatewayFeedDocument, signGatewayOffer } from '@irp/gateway-registry';
 import { FileGatewayTransactionStore } from './gateway-transaction-store.js';
 import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
 import { createLinuxNetworkControlPlane } from './linux-network-control-plane.js';
@@ -10,6 +12,7 @@ import {
   createLinuxEnrolledGatewayIntegration,
   enrollmentResolutions,
   parseLinuxGatewayEnrollment,
+  readLinuxGatewayEnrollmentFile,
 } from './linux-gateway-enrollment.js';
 
 const directories: string[] = [];
@@ -223,6 +226,33 @@ describe('enrolled gateway composition follows enrollment without a restart', ()
   const resolutions = (gateways: unknown[]) =>
     enrollmentResolutions(parseLinuxGatewayEnrollment({ schemaVersion: 1, gateways }));
 
+  it('wires an environment-read enrollment file into the canonical control plane', async () => {
+    const path = join(temp(), 'gateways.json');
+    writeFileSync(path, JSON.stringify({ schemaVersion: 1, gateways: [entry()] }));
+    const networking = readLinuxNetworkingEnvironment({
+      IRP_GATEWAY_SELECTION_ENABLED: '1',
+      IRP_GATEWAY_ENROLLMENT_FILE: path,
+      IRP_GATEWAY_DESTINATION_HOST: '198.51.100.10',
+      IRP_GATEWAY_DESTINATION_PORT: '443',
+    });
+    expect(networking.errors).toEqual([]);
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      registerHostConnectivity: false,
+      gatewaySelection: {
+        ...networking.gatewaySelection!,
+        enrollmentDependencies: {
+          credentialStore: { getPrivateKey: async () => `${'B'.repeat(43)}=` },
+        },
+      },
+    });
+    expect(composed.enrolledGateways?.providers.map((provider) => provider.id)).toEqual([
+      'wireguard:gw-fast',
+    ]);
+    await composed.gatewayPlane!.synchronize();
+    expect(composed.gatewayPlane!.gatewayRegistry.get('gw-fast')?.trust).toBe('trusted');
+  });
+
   it('registers and removes route discovery owners with the enrollment', () => {
     const integration = createLinuxEnrolledGatewayIntegration(
       parseLinuxGatewayEnrollment({ schemaVersion: 1, gateways: [entry()] }),
@@ -266,5 +296,96 @@ describe('enrolled gateway composition follows enrollment without a restart', ()
       'linux-wireguard-route-discovery:gw-fast',
     ]);
     expect(composed.enrolledGateways?.controlPlane.configured).toBe(true);
+  });
+});
+
+describe('fresh host signed-feed bootstrap', () => {
+  it('starts with no enrollment file, ingests the signed feed and registers the gateway untrusted', async () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const publisherKey = {
+      keyId: 'publisher-1',
+      privateKey,
+      derBase64: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    };
+    const feed = JSON.stringify(
+      buildGatewayFeedDocument([
+        signGatewayOffer(
+          {
+            gatewayId: 'gw-community-1',
+            ownerId: 'community-owner-1',
+            endpointHost: '198.51.100.10',
+            endpointPort: 51820,
+            peerPublicKey: `${'A'.repeat(43)}=`,
+            credentialRef: 'irp-wireguard-key',
+            interfaceName: 'irpwg0',
+            addressCidr: '10.90.0.2/32',
+            allowedIPs: ['198.51.100.200/32'],
+            keepaliveSeconds: 25,
+            enabled: true,
+            providerId: 'community-owner-1',
+          },
+          { keyId: publisherKey.keyId, privateKey: publisherKey.privateKey },
+        ),
+      ]),
+    );
+    const enrollmentPath = join(temp(), 'gateways.json');
+    const networking = readLinuxNetworkingEnvironment({
+      IRP_GATEWAY_SELECTION_ENABLED: '1',
+      IRP_GATEWAY_ENROLLMENT_FILE: enrollmentPath,
+      IRP_GATEWAY_DESTINATION_HOST: '198.51.100.200',
+      IRP_GATEWAY_DESTINATION_PORT: '443',
+      IRP_GATEWAY_FEED_URL: 'https://feed.example.test/gateways.json',
+      IRP_GATEWAY_FEED_TRUSTED_KEYS: `publisher-1=${publisherKey.derBase64}`,
+      IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID: 'linux-host:eth-test',
+    });
+    expect(networking.errors).toEqual([]);
+    expect(networking.gatewaySelection?.gatewayEnrollment).toBeUndefined();
+    expect(networking.gatewaySelection?.gatewayFeed?.url).toBe(
+      'https://feed.example.test/gateways.json',
+    );
+
+    const composed = createLinuxNetworkControlPlane({
+      registerStarlink: false,
+      registerHostConnectivity: false,
+      gatewaySelection: {
+        ...networking.gatewaySelection!,
+        enrollmentDependencies: {
+          credentialStore: { getPrivateKey: async () => `${'B'.repeat(43)}=` },
+        },
+        gatewayFeed: {
+          ...networking.gatewaySelection!.gatewayFeed!,
+          fetch: async () => feed,
+        },
+      },
+    });
+    expect(composed.gatewayFeedIngester).toBeDefined();
+    expect(composed.enrolledGateways?.providers).toEqual([]);
+    expect(composed.gatewayPlane?.configured).toBe(true);
+
+    const result = await composed.gatewayFeedIngester!.refresh();
+    expect(result).toMatchObject({
+      verified: 1,
+      enrolled: 1,
+      updated: 0,
+      removed: 0,
+      rejected: [],
+    });
+    expect(existsSync(enrollmentPath)).toBe(true);
+    expect(readLinuxGatewayEnrollmentFile(enrollmentPath).gateways[0]).toMatchObject({
+      gatewayId: 'gw-community-1',
+      enabled: true,
+      trusted: false,
+      underlaySourceId: 'linux-host:eth-test',
+    });
+
+    await composed.gatewayPlane!.synchronize();
+    expect(composed.enrolledGateways?.providers.map((provider) => provider.id)).toEqual([
+      'wireguard:gw-community-1',
+    ]);
+    expect(
+      composed.enrolledGateways?.routeDiscoveryProviders.map((provider) => provider.id),
+    ).toEqual(['linux-wireguard-route-discovery:gw-community-1']);
+    expect(composed.enrolledGateways?.controlPlane.configured).toBe(true);
+    expect(composed.gatewayPlane!.gatewayRegistry.get('gw-community-1')?.trust).toBe('pending');
   });
 });
