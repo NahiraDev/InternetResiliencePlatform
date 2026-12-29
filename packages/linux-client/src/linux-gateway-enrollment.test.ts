@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ import {
   parseLinuxGatewayEnrollment,
   providerIdForEnrolledGateway,
   readLinuxGatewayEnrollmentFile,
+  readLinuxGatewayEnrollmentFileIfExists,
 } from './linux-gateway-enrollment.js';
 import { readLinuxNetworkingEnvironment } from './linux-gateway-selection.js';
 
@@ -33,10 +35,13 @@ const entry = (overrides: Record<string, unknown> = {}) => ({
 const enrollment = (gateways: unknown[] = [entry()]) => ({ schemaVersion: 1, gateways });
 
 const directories: string[] = [];
-const writeEnrollment = (content: unknown): string => {
+const emptyDirectory = (): string => {
   const dir = mkdtempSync(join(tmpdir(), 'irp-enrollment-'));
   directories.push(dir);
-  const path = join(dir, 'gateways.json');
+  return dir;
+};
+const writeEnrollment = (content: unknown): string => {
+  const path = join(emptyDirectory(), 'gateways.json');
   writeFileSync(path, typeof content === 'string' ? content : JSON.stringify(content));
   return path;
 };
@@ -272,6 +277,25 @@ describe('dynamic enrollment reconciliation (no daemon restart)', () => {
     expect(integration.tunnelProviderFor('gw-broken')).toBeUndefined();
   });
 
+  it('can await a signed-feed bootstrap when the enrollment file does not exist yet', () => {
+    const path = join(emptyDirectory(), 'gateways.json');
+    const source = new FileLinuxGatewayEnrollmentSource(path, undefined, { allowMissing: true });
+    expect(source.resolutions()).toEqual([]);
+    expect(source.trustedGatewayIds()).toEqual([]);
+    expect(source.lastError()).toBeUndefined();
+
+    writeFileSync(path, JSON.stringify(enrollment([entry()])));
+    expect(source.resolutions().map((resolution) => resolution.gatewayId)).toEqual(['gw-fast']);
+    expect(source.trustedGatewayIds()).toEqual(['gw-fast']);
+  });
+
+  it('still fails closed on an absent file when no feed bootstrap is allowed', () => {
+    const path = join(emptyDirectory(), 'gateways.json');
+    const source = new FileLinuxGatewayEnrollmentSource(path);
+    expect(source.resolutions()).toEqual([]);
+    expect(source.lastError()).toContain('cannot be read');
+  });
+
   it('follows the file source through the same integration object', () => {
     const path = writeEnrollment(enrollment([entry()]));
     const integration = integrationFor([entry()], path);
@@ -343,5 +367,45 @@ describe('readLinuxNetworkingEnvironment with enrollment', () => {
     );
     const path = writeEnrollment('not json');
     expect(() => readLinuxGatewayEnrollmentFile(path)).toThrow('not valid JSON');
+  });
+
+  it('distinguishes an absent file from invalid content and accepts absence only with a feed', () => {
+    const path = join(emptyDirectory(), 'gateways.json');
+    expect(readLinuxGatewayEnrollmentFileIfExists(path)).toBeUndefined();
+    expect(readLinuxGatewayEnrollmentFileIfExists(writeEnrollment(enrollment()))?.gateways).toHaveLength(1);
+    expect(() => readLinuxGatewayEnrollmentFileIfExists(writeEnrollment('not json'))).toThrow(
+      'not valid JSON',
+    );
+
+    const publisher = generateKeyPairSync('ed25519').publicKey;
+    const der = publisher.export({ type: 'spki', format: 'der' }).toString('base64');
+    const feedEnvironment = {
+      ...baseEnv,
+      IRP_GATEWAY_ENROLLMENT_FILE: path,
+      IRP_GATEWAY_FEED_URL: 'https://feed.example.test/gateways.json',
+      IRP_GATEWAY_FEED_TRUSTED_KEYS: `publisher-1=${der}`,
+      IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID: 'linux-host:eth0',
+    };
+    const withoutFeed = readLinuxNetworkingEnvironment({
+      ...baseEnv,
+      IRP_GATEWAY_ENROLLMENT_FILE: path,
+    });
+    expect(withoutFeed.gatewaySelection).toBeUndefined();
+    expect(withoutFeed.errors.join(' ')).toContain('cannot be read');
+
+    const withFeed = readLinuxNetworkingEnvironment(feedEnvironment);
+    expect(withFeed.errors).toEqual([]);
+    expect(withFeed.gatewaySelection?.gatewayEnrollment).toBeUndefined();
+    expect(withFeed.gatewaySelection?.gatewayFeed?.url).toBe(
+      'https://feed.example.test/gateways.json',
+    );
+
+    const corrupt = writeEnrollment('not json');
+    const corruptWithFeed = readLinuxNetworkingEnvironment({
+      ...feedEnvironment,
+      IRP_GATEWAY_ENROLLMENT_FILE: corrupt,
+    });
+    expect(corruptWithFeed.gatewaySelection).toBeUndefined();
+    expect(corruptWithFeed.errors.join(' ')).toContain('not valid JSON');
   });
 });

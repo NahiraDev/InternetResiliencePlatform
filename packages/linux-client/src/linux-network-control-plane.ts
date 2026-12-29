@@ -67,6 +67,7 @@ import {
   createLinuxEnrolledGatewayIntegration,
   FileLinuxGatewayEnrollmentSource,
   readLinuxGatewayEnrollmentFile,
+  readLinuxGatewayEnrollmentFileIfExists,
   type LinuxEnrolledGatewayIntegration,
 } from './linux-gateway-enrollment.js';
 import {
@@ -206,9 +207,10 @@ export interface LinuxNetworkControlPlaneOptions {
      * file this composition reads (startup snapshot, re-read on every synchronize).
      */
     readonly enrolled?: LinuxEnrolledGatewayIntegration;
-    readonly enrollmentFile?: string;
+    /** Host-held gateway enrollment file; named as in the environment reader so composition wires it directly. */
+    readonly gatewayEnrollmentFile?: string;
     readonly enrollmentDependencies?: LinuxWireGuardIntegrationDependencies;
-    /** Authenticated gateway feed ingested into the enrollment file (requires enrollmentFile after startup snapshot). */
+    /** Authenticated gateway feed ingested into the enrollment file (requires gatewayEnrollmentFile after startup snapshot). */
     readonly gatewayFeed?: GatewayFeedConfig;
   };
 }
@@ -379,12 +381,13 @@ export function createLinuxNetworkControlPlane(
     current: undefined,
   };
 
-  if (options.gatewaySelection?.enrolled && options.gatewaySelection?.enrollmentFile)
+  const gatewayEnrollmentFile = options.gatewaySelection?.gatewayEnrollmentFile;
+  if (options.gatewaySelection?.enrolled && gatewayEnrollmentFile)
     throw new Error('gateway enrollment must be supplied either prebuilt or as a file, not both');
   const feedIngester =
-    options.gatewaySelection?.gatewayFeed && options.gatewaySelection?.enrollmentFile
+    options.gatewaySelection?.gatewayFeed && gatewayEnrollmentFile
       ? new LinuxGatewayFeedIngester(
-          options.gatewaySelection.enrollmentFile,
+          gatewayEnrollmentFile,
           options.gatewaySelection.gatewayFeed,
           {
             resolveDefaultUnderlaySourceId: async () => {
@@ -406,17 +409,22 @@ export function createLinuxNetworkControlPlane(
           },
         )
       : undefined;
-  if (options.gatewaySelection?.gatewayFeed && !options.gatewaySelection?.enrollmentFile)
+  if (options.gatewaySelection?.gatewayFeed && !gatewayEnrollmentFile)
     throw new Error('gateway feed requires an enrollment file to ingest into');
   const enrolledGateways: LinuxEnrolledGatewayIntegration | undefined =
     options.gatewaySelection?.enrolled ??
-    (options.gatewaySelection?.enrollmentFile
+    (gatewayEnrollmentFile
       ? createLinuxEnrolledGatewayIntegration(
-          readLinuxGatewayEnrollmentFile(options.gatewaySelection.enrollmentFile),
+          // On a fresh host with a signed feed, the enrollment file does not exist yet; the
+          // feed populates it on first refresh. Any other read/parse failure still fails closed.
+          feedIngester
+            ? readLinuxGatewayEnrollmentFileIfExists(gatewayEnrollmentFile) ?? { gateways: [] }
+            : readLinuxGatewayEnrollmentFile(gatewayEnrollmentFile),
           options.gatewaySelection.enrollmentDependencies ?? {},
           new FileLinuxGatewayEnrollmentSource(
-            options.gatewaySelection.enrollmentFile,
+            gatewayEnrollmentFile,
             feedIngester ? () => feedIngester.maybeRefresh() : undefined,
+            { allowMissing: feedIngester !== undefined },
           ),
           feedIngester,
         )

@@ -492,7 +492,7 @@ describe('feed environment wiring', () => {
     IRP_GATEWAY_ENROLLMENT_FILE: '/etc/irp/gateways.json',
   };
 
-  it('parses a complete feed configuration', () => {
+  it('parses a complete feed configuration and allows the enrollment file to be absent yet', () => {
     const publisher = makePublisher();
     const networking = readLinuxNetworkingEnvironment({
       ...baseEnv,
@@ -500,10 +500,11 @@ describe('feed environment wiring', () => {
       IRP_GATEWAY_FEED_TRUSTED_KEYS: `publisher-1=${publisher.derBase64}`,
       IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID: 'linux-host:eth0',
     });
-    // Enrollment file itself is absent on this host, so gateway selection is
-    // reported via configurationErrors — but the feed config must parse.
-    const feedErrors = networking.errors.filter((e) => e.includes('FEED'));
-    expect(feedErrors).toEqual([]);
+    expect(networking.errors).toEqual([]);
+    expect(networking.gatewaySelection?.gatewayEnrollment).toBeUndefined();
+    expect(networking.gatewaySelection?.gatewayFeed?.url).toBe(
+      'https://feed.example.test/gateways.json',
+    );
   });
 
   it('requires trusted keys and https when a feed URL is set', () => {

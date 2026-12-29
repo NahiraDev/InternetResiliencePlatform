@@ -60,7 +60,7 @@ import { createFileEntitlementSource } from './linux-entitlement.js';
 import { createLinuxInterfaceCounterReader } from './linux-interface-counters.js';
 import { FileGatewayUsageLedger } from './gateway-usage-ledger.js';
 import {
-  readLinuxGatewayEnrollmentFile,
+  readLinuxGatewayEnrollmentFileIfExists,
   type LinuxEnrolledGatewayIntegration,
   type LinuxGatewayEnrollment,
 } from './linux-gateway-enrollment.js';
@@ -688,9 +688,17 @@ export function readLinuxNetworkingEnvironment(
         'gateway enrollment: IRP_GATEWAY_ENROLLMENT_FILE requires IRP_GATEWAY_SELECTION_ENABLED=1',
       );
     let gatewayEnrollment: LinuxGatewayEnrollment | undefined;
+    let enrollmentFileMissing = false;
     if (selection.enabled && selection.gatewayEnrollmentFile) {
       try {
-        gatewayEnrollment = readLinuxGatewayEnrollmentFile(selection.gatewayEnrollmentFile);
+        gatewayEnrollment = readLinuxGatewayEnrollmentFileIfExists(selection.gatewayEnrollmentFile);
+        enrollmentFileMissing = gatewayEnrollment === undefined;
+        // A missing file is a valid empty bootstrap only with a signed feed configured
+        // to populate it; without a feed it stays a configuration error.
+        if (enrollmentFileMissing && !selection.gatewayFeed)
+          errors.push(
+            `gateway enrollment: gateway enrollment file '${selection.gatewayEnrollmentFile}' cannot be read`,
+          );
       } catch (error) {
         errors.push(`gateway enrollment: ${message(error)}`);
       }
@@ -704,7 +712,7 @@ export function readLinuxNetworkingEnvironment(
         ...(usingEnrollment || selection.trustedSourceIds.length
           ? []
           : ['IRP_GATEWAY_TRUSTED_SOURCE_IDS']),
-        ...(gatewayEnrollment || !usingEnrollment
+        ...(gatewayEnrollment || !usingEnrollment || (enrollmentFileMissing && selection.gatewayFeed)
           ? []
           : ['a readable IRP_GATEWAY_ENROLLMENT_FILE']),
         ...(selection.destination

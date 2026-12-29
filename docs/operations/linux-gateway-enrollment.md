@@ -11,8 +11,13 @@ gateways and their tunnel declarations.
 ## Enrollment file
 
 `/etc/irp/gateways.json` (schema version 1), an absolute path configured with
-`IRP_GATEWAY_ENROLLMENT_FILE`. The daemon account must be able to read it. The
-file is re-read on every gateway synchronize cycle:
+`IRP_GATEWAY_ENROLLMENT_FILE`. For a manually maintained enrollment the daemon
+account only needs read access (`root:irp`, mode `0640`). A **feed-maintained**
+enrollment file must also be writable by the service account plus room for its
+sidecar state files; the packaged unit runs `User=irp` with `ProtectSystem=strict`
+and cannot write `/etc/irp`, so use a daemon-writable path such as
+`/var/lib/irp/gateways.json`. The file is re-read on every gateway synchronize
+cycle:
 
 - removing an entry **revokes** that gateway (trust `revoked`, lifecycle
   `disabled`) — it can never be selected again in that daemon process;
@@ -146,11 +151,21 @@ Instead of hand-writing entries, an operator can point IRP at a signed gateway
 feed; ingestion maintains the same enrollment file:
 
 ```ini
-IRP_GATEWAY_ENROLLMENT_FILE=/etc/irp/gateways.json
+IRP_GATEWAY_ENROLLMENT_FILE=/var/lib/irp/gateways.json
 IRP_GATEWAY_FEED_URL=https://feed.example.org/gateways.json
 IRP_GATEWAY_FEED_TRUSTED_KEYS=<keyId>=<base64-der-spki-publisher-key>
 IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID=linux-host:<uplink-interface>
 ```
+
+The feed-maintained path must be writable by the daemon (`User=irp`); in the
+packaged `ProtectSystem=strict` unit that means under `/var/lib/irp`, not
+`/etc/irp`. A clean host may start with no enrollment file at all when a feed is
+configured: the daemon begins with zero gateways and the first feed refresh
+creates the file. Without a feed, a missing enrollment file remains a
+configuration error, and an unreadable or invalid existing file always fails
+closed even with a feed. The first synchronize cycle triggers the refresh
+asynchronously, so `irp gateway list` may briefly be empty; `irp gateway status`
+reports the enrollment/feed error if a refresh fails.
 
 - The feed is a JSON document (`schemaVersion: 1`) of offers. Each offer has the
   enrollment fields (minus `underlaySourceId`/`trusted`, which are client-local)

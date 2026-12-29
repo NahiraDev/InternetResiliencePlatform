@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, afterEach, vi } from 'vitest';
@@ -436,6 +437,44 @@ describe('daemon network composition', () => {
       expect(host.gatewaySelection).toBe(host.linuxPlane?.gatewayPlane);
       expect(host.tunnelPlane).toBe(host.linuxPlane?.wireGuard?.controlPlane);
       expect(host.tunnelPlane).toBeDefined();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('wires a missing feed-maintained enrollment file into the daemon gateway plane for fresh-host bootstrap', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'irp-daemon-feed-bootstrap-'));
+    const enrollmentPath = join(directory, 'gateways.json');
+    const publisher = generateKeyPairSync('ed25519').publicKey;
+    const publisherDer = publisher.export({ type: 'spki', format: 'der' }).toString('base64');
+    for (const [name, value] of Object.entries({
+      CREDENTIALS_DIRECTORY: directory,
+      IRP_GATEWAY_SELECTION_ENABLED: '1',
+      IRP_GATEWAY_ENROLLMENT_FILE: enrollmentPath,
+      IRP_GATEWAY_DESTINATION_HOST: '198.51.100.10',
+      IRP_GATEWAY_DESTINATION_PORT: '443',
+      IRP_GATEWAY_FEED_URL: 'https://feed.example.test/gateways.json',
+      IRP_GATEWAY_FEED_TRUSTED_KEYS: `publisher-1=${publisherDer}`,
+      IRP_GATEWAY_FEED_UNDERLAY_SOURCE_ID: 'linux-host:eth-test',
+    }))
+      vi.stubEnv(name, value);
+    try {
+      const host = createRuntimeDaemonHost();
+      expect(host.networking.gatewaySelection?.gatewayEnrollmentFile).toBe(enrollmentPath);
+      expect(host.networking.gatewaySelection?.gatewayFeed?.url).toBe(
+        'https://feed.example.test/gateways.json',
+      );
+      expect(host.linuxPlane?.gatewayFeedIngester).toBeDefined();
+      expect(host.linuxPlane?.enrolledGateways?.providers).toEqual([]);
+      expect(host.gatewaySelection).toBe(host.linuxPlane?.gatewayPlane);
+      host.lifecycle = 'running';
+      await expect(host.controlPort().gatewayStatus()).resolves.toMatchObject({
+        requested: true,
+        configured: true,
+        configurationErrors: [],
+        enrollment: { error: null },
+      });
     } finally {
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });

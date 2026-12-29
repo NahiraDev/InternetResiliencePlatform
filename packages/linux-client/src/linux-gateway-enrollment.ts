@@ -236,6 +236,33 @@ export function readLinuxGatewayEnrollmentFile(path: string): LinuxGatewayEnroll
   return parseLinuxGatewayEnrollment(parsed);
 }
 
+function isMissingFileError(error: unknown): boolean {
+  const cause = error instanceof Error ? error.cause : undefined;
+  return (
+    typeof cause === 'object' &&
+    cause !== null &&
+    'code' in cause &&
+    (cause as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
+/**
+ * Reads the enrollment file when it exists, returning `undefined` only when the path
+ * is absent. Any other read or validation failure still throws. A missing enrollment
+ * file is a valid empty bootstrap only when a signed feed is configured to populate
+ * it; callers without a feed must use {@link readLinuxGatewayEnrollmentFile} and fail.
+ */
+export function readLinuxGatewayEnrollmentFileIfExists(
+  path: string,
+): LinuxGatewayEnrollment | undefined {
+  try {
+    return readLinuxGatewayEnrollmentFile(path);
+  } catch (error) {
+    if (isMissingFileError(error)) return undefined;
+    throw error;
+  }
+}
+
 /**
  * The file-backed enrollment source the gateway plane re-reads on every synchronize.
  * A read/parse failure yields no resolutions (fail-closed: enrolled gateways are
@@ -248,7 +275,14 @@ export class FileLinuxGatewayEnrollmentSource {
     readonly path: string,
     /** Fire-and-forget hook run on each resolutions() read (feed refresh trigger). */
     private readonly onRead?: () => void,
+    /** Treat an absent file as an empty enrollment (fresh host awaiting feed bootstrap). */
+    private readonly options: { readonly allowMissing?: boolean } = {},
   ) {}
+
+  private readForSource(): LinuxGatewayEnrollment | undefined {
+    if (this.options.allowMissing) return readLinuxGatewayEnrollmentFileIfExists(this.path);
+    return readLinuxGatewayEnrollmentFile(this.path);
+  }
 
   read(): LinuxGatewayEnrollment {
     const enrollment = readLinuxGatewayEnrollmentFile(this.path);
@@ -259,7 +293,9 @@ export class FileLinuxGatewayEnrollmentSource {
   resolutions(): readonly EnrolledGatewayResolution[] {
     this.onRead?.();
     try {
-      return enrollmentResolutions(this.read());
+      const enrollment = this.readForSource();
+      this.error = undefined;
+      return enrollment ? enrollmentResolutions(enrollment) : [];
     } catch (error) {
       this.error = error instanceof Error ? error.message : String(error);
       return [];
@@ -268,9 +304,11 @@ export class FileLinuxGatewayEnrollmentSource {
 
   trustedGatewayIds(): readonly string[] {
     try {
-      return this.read()
-        .gateways.filter((gateway) => gateway.trusted && gateway.enabled)
-        .map((gateway) => gateway.gatewayId);
+      return (
+        this.readForSource()
+          ?.gateways.filter((gateway) => gateway.trusted && gateway.enabled)
+          .map((gateway) => gateway.gatewayId) ?? []
+      );
     } catch {
       return [];
     }
