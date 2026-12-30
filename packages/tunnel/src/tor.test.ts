@@ -609,6 +609,33 @@ describe('TorProvider supervised connect lifecycle', () => {
     expect(readdirSync(root)).toEqual([]);
   });
 
+  it('fails closed when egress verification itself errors (resolver/DNS failure)', async () => {
+    const child = new FakeChild();
+    const { provider, root } = makeProvider(
+      {
+        verifyEgress: async () => {
+          throw Object.assign(new Error('getaddrinfo ENOTFOUND check.torproject.org'), {
+            code: 'ENOTFOUND',
+          });
+        },
+        startupTimeoutMs: 2_000,
+      },
+      [child],
+    );
+    const tunnel = await provider.create(config());
+    const promise = provider.connect(tunnel);
+    await waitFor(() => child.stderr.listenerCount('data') > 0);
+    child.emitBootstrap(100);
+    // A resolver failure during verification is an unverified egress, never a ready tunnel.
+    await expect(promise).rejects.toMatchObject({
+      code: 'TorEgressVerificationFailed',
+      retryable: true,
+    });
+    expect(provider.getRuntimeStatus(tunnel.id)).toBeUndefined();
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM');
+    expect(readdirSync(root)).toEqual([]);
+  });
+
   it('reports crash during bootstrap with sanitized, redacted stderr tail', async () => {
     const child = new FakeChild();
     const { provider } = makeProvider({ startupTimeoutMs: 2_000 }, [child]);
