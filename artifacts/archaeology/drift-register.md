@@ -9,6 +9,7 @@
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/capacity/file-capacity-stores.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MAJOR | orphaned-test:packages/resilience-runtime/src/incidents/incidents.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
+| MAJOR | orphaned-test:packages/resilience-runtime/src/persistence/state-directory-lock.test.ts | testing | @irp/resilience-runtime | pnpm --filter @irp/resilience-runtime test |
 | MINOR | duplicate-contract:AddressFamily | contract-duplication | packages/network-intelligence | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:AgentRecommendation | contract-duplication | packages/internet-intelligence-agent | pnpm run architecture:archaeology |
 | MINOR | duplicate-contract:AllocResult | contract-duplication | packages/macos-client | pnpm run architecture:archaeology |

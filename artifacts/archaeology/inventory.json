@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "d8ccd62773fd406821273dc4c3eb620468faf4e171def3c6130a213cb4573d55",
+  "generatedAt": "7153f66bc56aa3696216f5ed4236af055999448a55fa86b7a70797d3a4394eb2",
   "packages": [
     {
       "group": "apps",
@@ -287,8 +287,8 @@
         "typecheck"
       ],
       "dependencies": [],
-      "sourceFiles": 26,
-      "testFiles": 13,
+      "sourceFiles": 28,
+      "testFiles": 14,
       "hasTests": true
     },
     {
@@ -365,8 +365,8 @@
         "@irp/telemetry",
         "@irp/tunnel"
       ],
-      "sourceFiles": 81,
-      "testFiles": 40,
+      "sourceFiles": 89,
+      "testFiles": 44,
       "hasTests": true
     },
     {
@@ -689,8 +689,8 @@
         "@irp/tunnel",
         "@irp/utils"
       ],
-      "sourceFiles": 181,
-      "testFiles": 100,
+      "sourceFiles": 183,
+      "testFiles": 101,
       "hasTests": true
     },
     {
@@ -814,8 +814,8 @@
         "@irp/shared",
         "@irp/telemetry"
       ],
-      "sourceFiles": 14,
-      "testFiles": 7,
+      "sourceFiles": 16,
+      "testFiles": 9,
       "hasTests": true
     },
     {
@@ -912,7 +912,7 @@
     "nativeClients": 2,
     "packagesWithoutTests": 0,
     "workflows": 16,
-    "docs": 254,
+    "docs": 255,
     "phaseDocs": 115
   },
   "infrastructure": {
@@ -955,6 +955,8 @@
       "scripts/examples-smoke.mjs",
       "scripts/full-system-assurance.mjs",
       "scripts/full-system-assurance.test.mjs",
+      "scripts/gateway-offer.mjs",
+      "scripts/gateway-trust.mjs",
       "scripts/healthcheck.mjs",
       "scripts/integration-baseline.mjs",
       "scripts/integration-graph.mjs",
@@ -1264,6 +1266,7 @@
       "docs/release/finalization-delivery-report-2026-10-12.md",
       "docs/release/full-system-assurance.md",
       "docs/release/integration-baseline.md",
+      "docs/release/issue-731-implementation-plan.md",
       "docs/release/linux-bundle-README.md",
       "docs/release/linux-enduser-prerelease-notes.md",
       "docs/release/linux-primary-platform.md",
