@@ -1,10 +1,10 @@
 # Active Work
 
-## Live repository status — 2026-12-26
+## Live repository status — 2026-12-30
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
-- **Current main:** `a95907857763473222cba392231cfe49f07660fa`
-- **Open PRs before this implementation slice:** none.
+- **Current main:** `bd48c6f87790bc95fb8b902f8acf8f02590cf010`
+- **Open PRs:** #753 (feature/issue-733-tor-fallback-hardening, head aa7b4d2a; Validate repository check failed on head).
 - **Product status:** prerelease / developer-preview; not production-certified.
 - **Primary release objective:** complete the full Linux single-device experience first. The user installs IRP, grants required OS authorization, uses ordinary Wi-Fi/Ethernet, and IRP safely discovers, measures, chooses, verifies and recovers available paths without manual DNS/route/tunnel/proxy setup.
 - **Architecture invariant:** `@irp/resilience-runtime` remains the only production orchestration/mutation authority. Retain Direct Mode, routing, DNS, tunnels, gateways, capacity acquisition, multi-uplink, intelligence, security, policy, transactions, verification, failover, recovery, telemetry, simulation and learning. Do not delete capabilities or add a competing controller.
@@ -14,24 +14,44 @@
 
 - [#730 — Linux-first Release Readiness](https://github.com/NahiraDev/InternetResiliencePlatform/issues/730): parent release tracker.
 - [#731 — exact-SHA CI, Debian package, physical Linux acceptance and artifacts](https://github.com/NahiraDev/InternetResiliencePlatform/issues/731): P0 release gate.
-- [#732 — destination-bound DNS and resolver recovery](https://github.com/NahiraDev/InternetResiliencePlatform/issues/732): current narrow implementation slice.
-- [#733 — managed community transport fallback](https://github.com/NahiraDev/InternetResiliencePlatform/issues/733): Tor/Snowflake remains incomplete and opt-in.
-- [#734 — real capacity bootstrap, provisioning, egress verification and security](https://github.com/NahiraDev/InternetResiliencePlatform/issues/734): requires a real authorized source and independent egress evidence.
+- [#732 — destination-bound DNS and resolver recovery](https://github.com/NahiraDev/InternetResiliencePlatform/issues/732): open.
+- [#733 — managed community transport fallback](https://github.com/NahiraDev/InternetResiliencePlatform/issues/733): open; PR #753 in progress.
+- [#734 — real capacity bootstrap, provisioning, egress verification and security](https://github.com/NahiraDev/InternetResiliencePlatform/issues/734): open; requires a real authorized source and independent egress evidence.
 - [#735 — API/PostgreSQL certification](https://github.com/NahiraDev/InternetResiliencePlatform/issues/735): closed 2026-12-28 as self-hosted certification (no external server or VPS dependency; a hosted deployment is optional and uncertified); never a gate for the standalone Linux daemon release.
 
-## Exact-main CI — SHA `a95907857763473222cba392231cfe49f07660fa`
+## Exact-main CI — SHA `bd48c6f87790bc95fb8b902f8acf8f02590cf010`
 
-Last checked 2026-12-26:
-- System Assurance, Runtime Lab and Code Quality: success.
-- Linux Daemon Package on exact main SHA: success — `.deb` build, clean Debian 13 systemd install and packaged namespace soak all passed. Physical-host acceptance remains separate.
-- Main CI: pending at last poll; run [51853693543](https://github.com/NahiraDev/InternetResiliencePlatform/actions/runs/51853693543).
-- Docker Publish on predecessor SHA stopped at the stale commit ancestry guard (`0f816251...` not an ancestor of main); Trivy had zero findings before the guard. Do not bypass or publish stale SHA.
+Last checked 2026-12-30:
+- System Assurance, Runtime Lab, Code Quality, Linux Daemon Package: SUCCESS on recent main workflows.
+- Main CI: SUCCESS on the #752 merge.
+- Docker Publish: not published on this SHA (ancestry/skip patterns observed).
 
 ## Current implementation ownership
 
-**Branch:** `fix/issue-730-candidate-dns-fail-closed`  
-**Base:** `a95907857763473222cba392231cfe49f07660fa`  
-**Current slice:** candidate DNS fails closed instead of borrowing process-wide Node DNS after the bound `resolvectl` and DoH paths fail. DoH uses the configured curl binary, binds to the candidate interface, pins resolver hostnames to documented anycast bootstrap IPs using `--resolve`, and clears upper/lower-case proxy environment variables (`NO_PROXY=*`, `HTTPS_PROXY/ALL_PROXY` and HTTP variants empty). Before public DoH, the probe reads exact per-link DNS search/routing domains, blocks matching split-DNS suffixes, treats route-only `~.` as a catch-all and fails closed if scope cannot be verified. Tests cover no global DNS fallback, bootstrap/failover mappings, DoH proxy isolation, candidate interface binding, custom curl binary, arbitrary split DNS, root route-only scope, scope-inspection failure and SNI fixture. In-flight lookups are coalesced; actual response TTL propagation and authenticated/rotatable bootstrap policy remain open. Exact-head CI is required; local tests have not been run in this session.
+**Branch:** `feature/issue-733-tor-fallback-hardening` (PR #753)  
+**Base:** `bd48c6f87790bc95fb8b902f8acf8f02590cf010`  
+**Current slice:** hardens managed Tor fallback binding, consent gate and failure-path tests. Strict provider binding on canonical tunnel plane; explicit consent required; hermetic tests for failure paths. "Validate repository" failed on head; other checks mostly green. Physical evidence and package-level consent remain open.
+
+## Remaining priority order
+
+1. **#731 — release CI and Debian package:** ensure exact-main workflows green; produce reproducible artifact/checksum. Physical-host acceptance and long soak are separate gates.
+2. **#732 — DNS:** complete DoH/bootstrap trust and endpoint policy, A/AAAA and actual DNS TTL semantics, negative cache, coalescing/cancellation, split-DNS protection, DNS→HTTPS verification/recovery, namespace and physical evidence.
+3. **#733 — managed transport:** complete integration, package consent, real TCP egress evidence after #753 lands.
+4. **#734 — real capacity:** implement signed bootstrap/trust lifecycle and connect a real authorized provider/partner/consenting community source; verify live single-process file-backed allocation/entitlement/session durability and restart recovery, add multi-process locking/atomicity only if required, and complete canonical transaction, real egress/throughput and security/terms evidence. No mock source or synthetic byte counters count.
+5. **#731 — physical Linux acceptance:** clean supported Debian/Linux host install, route-manager permissions, reboot/crash/interrupted-transaction recovery, sustained host soak, multi-uplink test when available. Do not run destructive tests on the owner's daily-use device.
+6. **#730 — release certification:** version, reproducible artifact, checksum/provenance, known limitations and acceptance report. Publish a GitHub Release only with explicit owner approval.
+
+## Coordination and safety rules
+
+- Re-read live main, open PRs, branch heads and exact-SHA CI before every implementation slice.
+- Extend existing canonical package/domain owners; search for existing contracts, adapters, tests and runtime consumers before adding abstractions.
+- Candidate discovery/scoring is read-only. Privileged network changes require policy, authorization, security, safety, transaction, actual destination verification, commit/rollback and rollback verification.
+- Do not change the owner's daily-host routes, DNS, firewall, Wi-Fi or VPN without explicit authorization. Prefer namespace/container/harness tests.
+- No fake green: no skipped required tests, weakened assertions, hidden failures, mock success described as egress, or simulation presented as physical/provider evidence.
+- AI, plugins, API, CLI and UI remain interfaces/advisors; none bypasses canonical mutation boundaries.
+- No merge, release, tag, production deployment, production-secret change, paid infrastructure activation or provider purchase without explicit owner approval.
+- Local tests must be reported only when actually executed. If execution is unavailable, state the limitation and use exact-head CI after opening a PR.
+- Every handoff includes current base SHA, branch/PR/head SHA, changed files, tests run, exact-SHA CI, runtime/hardware/provider evidence, limitations and the next concrete action.
 
 ## Remaining priority order
 
