@@ -19,6 +19,13 @@ export interface LinuxTorFallbackOptions {
   readonly onStatus?: (status: 'ready' | 'retrying', detail: Record<string, unknown>) => void;
   /** Provider already registered in `controlPlane` by the canonical composition. */
   readonly provider: TorProvider;
+  /**
+   * Explicit operator consent for managed community egress. Refused unless exactly
+   * `{ communityEgress: true }`; there is no implicit default. Mirrors the
+   * `IRP_TOR_FALLBACK_ENABLED` configuration gate in code so a caller can never
+   * enable community relays silently.
+   */
+  readonly consent?: { readonly communityEgress: boolean };
   readonly retryDelayMs?: number;
   readonly maxRetryDelayMs?: number;
   readonly monitorIntervalMs?: number;
@@ -35,6 +42,11 @@ export class LinuxTorFallback {
   private stopped = false;
 
   constructor(private readonly options: LinuxTorFallbackOptions) {
+    if (options.consent?.communityEgress !== true) {
+      throw new Error(
+        'managed Tor fallback requires explicit community-egress consent; it is never enabled by default',
+      );
+    }
     if (!options.controlPlane.configured) {
       throw new Error('managed Tor requires an enabled canonical tunnel control plane');
     }
@@ -44,7 +56,7 @@ export class LinuxTorFallback {
       throw new Error('managed Tor fallback requires an idle canonical tunnel control plane');
     }
     options.routing?.registerProvider(
-      new LinuxTorRouteProvider(this.provider, () => this.tunnelId),
+      new LinuxTorRouteProvider(this.provider, () => this.ownedTunnelId()),
     );
   }
 
@@ -65,7 +77,7 @@ export class LinuxTorFallback {
     // Ends a bootstrap in progress; the control plane then releases its tunnel.
     await this.provider.shutdown();
     await this.inFlight;
-    await this.controlPlane.rollback();
+    await this.rollbackOwnedTunnel();
   }
 
   private run(step: () => Promise<void>): void {
@@ -74,12 +86,43 @@ export class LinuxTorFallback {
 
   private async connect(): Promise<void> {
     if (this.stopped) return;
-    const { tunnelId } = await this.controlPlane.connect();
+    // Bind strictly to the registered provider on the canonical plane: never let the
+    // plane's primary/first-authorized provider answer for this supervisor.
+    const result = await this.controlPlane.connect({ providerId: this.provider.id });
+    if (result.providerId !== this.provider.id) {
+      throw new Error(
+        `canonical tunnel plane connected an unexpected provider: ${result.providerId}`,
+      );
+    }
     if (this.stopped) return;
-    this.tunnelId = tunnelId;
+    this.tunnelId = result.tunnelId;
     this.failures = 0;
     this.options.onStatus?.('ready', { socksPort: this.options.socksPort });
     this.schedule(this.options.monitorIntervalMs ?? 30_000, () => this.monitor());
+  }
+
+  /**
+   * The tunnel is advertised to routing only while the canonical plane still attributes the
+   * managed tunnel to this supervisor's provider. Ownership cannot be proven (the plane does
+   * not name owners, or names another provider): no path is offered. TCP-only scope is
+   * preserved because an unattributed tunnel never becomes a route.
+   */
+  private ownedTunnelId(): string | undefined {
+    const id = this.tunnelId;
+    if (id === undefined) return undefined;
+    return this.controlPlane.providerIdForTunnel?.(id) === this.provider.id ? id : undefined;
+  }
+
+  /**
+   * Rolls back only a managed tunnel the canonical plane attributes to this provider. A tunnel
+   * owned by another provider (or of unprovable ownership) is never torn down by this
+   * supervisor: releasing it belongs to its own owner's lifecycle.
+   */
+  private async rollbackOwnedTunnel(): Promise<void> {
+    const managed = this.controlPlane.managedTunnel;
+    if (managed === undefined) return;
+    if (this.controlPlane.providerIdForTunnel?.(managed) !== this.provider.id) return;
+    await this.controlPlane.rollback().catch(() => false);
   }
 
   /** The provider restarts Tor itself; this rebuilds the tunnel once it has given up. */
@@ -95,7 +138,7 @@ export class LinuxTorFallback {
   private async retry(error: unknown): Promise<void> {
     this.tunnelId = undefined;
     if (this.stopped) return;
-    await this.controlPlane.rollback().catch(() => false);
+    await this.rollbackOwnedTunnel();
     const delay = Math.min(
       this.options.maxRetryDelayMs ?? 300_000,
       (this.options.retryDelayMs ?? 5_000) * 2 ** Math.min(this.failures, 16),
