@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "d8ccd62773fd406821273dc4c3eb620468faf4e171def3c6130a213cb4573d55",
+  "generatedAt": "7153f66bc56aa3696216f5ed4236af055999448a55fa86b7a70797d3a4394eb2",
   "vitestIncludeGlobs": [
     "packages/resilience-runtime/tests/**/*.test.ts",
     "packages/resilience-runtime/tests/**/*.integration.test.ts",
@@ -15,7 +15,8 @@
     "packages/resilience-runtime/src/capacity/capacity-provisioning.test.ts",
     "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
     "packages/resilience-runtime/src/capacity/file-capacity-stores.test.ts",
-    "packages/resilience-runtime/src/incidents/incidents.test.ts"
+    "packages/resilience-runtime/src/incidents/incidents.test.ts",
+    "packages/resilience-runtime/src/persistence/state-directory-lock.test.ts"
   ],
   "orphanModules": [
     "packages/resilience-runtime/src/adapters/adapters.test.ts",
@@ -27,6 +28,7 @@
     "packages/resilience-runtime/src/capacity/capacity-runtime-integration.test.ts",
     "packages/resilience-runtime/src/capacity/file-capacity-stores.test.ts",
     "packages/resilience-runtime/src/incidents/incidents.test.ts",
+    "packages/resilience-runtime/src/persistence/state-directory-lock.test.ts",
     "packages/resilience-runtime/src/platform/index.ts",
     "packages/resilience-runtime/src/resilience/index.ts",
     "packages/resilience-runtime/src/scenario-lab/golden-scenarios.ts"
@@ -1106,8 +1108,8 @@
   ],
   "persistenceModels": [],
   "summary": {
-    "orphanTests": 9,
-    "orphanModules": 12,
+    "orphanTests": 10,
+    "orphanModules": 13,
     "orphanExports": 58,
     "duplicateContracts": 110,
     "unreferencedPersistenceModels": 0
