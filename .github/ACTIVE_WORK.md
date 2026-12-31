@@ -1,5 +1,27 @@
 # Active Work
 
+## Live repository status — 2026-12-31
+
+- **Repository:** `NahiraDev/InternetResiliencePlatform`
+- **Current main:** `1d9286f39d307aac76568008bade348051568cba`
+- **Open PRs:** none at reconciliation time.
+- **Product status:** prerelease / developer-preview; not production-certified.
+- **Open release issues:** #731 (P0), #732, #733, #734.
+- **Architecture invariant:** `@irp/resilience-runtime` sole production mutation authority.
+- **Recent merged slices:** PR #753 (Tor fallback provider binding/consent), #752 (archaeology refresh), #751 (signed feed bootstrap), and prior #732/#734/#731 slices since a9590785.
+
+## Remaining priority order (unchanged in substance)
+
+1. **#731 P0:** exact-SHA CI green on current main, Debian package reproducibility, physical Linux acceptance, artifacts/checksums. Namespace results ≠ physical.
+2. **#732:** finish remaining DNS TTL/negative/coalesce/cancellation semantics with evidence; DoH trust policy.
+3. **#733:** complete Tor/Snowflake package integration, lifecycle, real TCP egress under consent; never default-on.
+4. **#734:** connect real authorized source; measured egress; security/terms. Single-writer and signed bootstrap advanced.
+5. Physical soak and release certification only with owner approval for publish.
+
+Historical status (2026-12-26) retained below.
+
+# Active Work
+
 ## Live repository status — 2026-12-26
 
 - **Repository:** `NahiraDev/InternetResiliencePlatform`
