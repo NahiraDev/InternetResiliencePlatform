@@ -14,7 +14,7 @@
  * resolvectl query is preferred, followed by interface-bound DoH for public names. If both fail,
  * the probe does not borrow an answer from the process-wide host resolver. A pure DNS failure
  * remains deliberately neutral so it is not misclassified as an uplink failure; remaining
- * resolver bootstrap and TTL work is tracked by #732.
+ * resolver bootstrap policy remains tracked by #732. Positive per-answer TTL caching is used when the resolver reports a TTL.
  */
 
 import type {
